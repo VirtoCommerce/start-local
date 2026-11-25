@@ -56,6 +56,23 @@ Describe 'Compose helper' -Tag 'Unit' {
             }
         }
 
+        It 'returns an empty string, and does not throw, when docker exists but cannot run' -Skip:$IsWindows {
+            $originalPath = $env:PATH
+            $brokenDocker = Join-Path $TestDrive 'docker'
+            try {
+                # An executable file the OS cannot start: PowerShell throws ApplicationFailedException.
+                Set-Content -LiteralPath $brokenDocker -Value 'not an executable' -NoNewline
+                & chmod +x $brokenDocker
+                $env:PATH = $TestDrive
+                Get-Command docker -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty -Because 'the test needs a docker file on PATH'
+
+                Get-ComposeVersionOrEmpty | Should -BeExactly ''
+            }
+            finally {
+                $env:PATH = $originalPath
+            }
+        }
+
         It 'lets an unexpected exception propagate' {
             function docker { throw [System.ArgumentException]::new('unexpected') }
 

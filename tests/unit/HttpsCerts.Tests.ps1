@@ -269,4 +269,27 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
 
         Get-CertsVolumeName -Document (Read-EnvFile -Path $path) -SolutionFolder (Join-Path 'TestDrive:' 'My-Stack') | Should -Be 'virto_certs'
     }
+
+    It 'Get-CertsVolumeName in a platform stack is the services stack''s volume, from the merged table (P6)' {
+        $path = Join-Path 'TestDrive:' "env-$([guid]::NewGuid().ToString('N'))"
+        Set-Content -LiteralPath $path -Value @('STACK_ROLE=platform', 'VOLUME_PREFIX=tenant')
+        $merged = @{ STACK_ROLE = 'platform'; VOLUME_PREFIX = 'tenant'; SERVICES_CERTS_VOLUME = 'svc_certs' }
+
+        Get-CertsVolumeName -Document (Read-EnvFile -Path $path) -SolutionFolder (Join-Path 'TestDrive:' 'tenant') -EnvValues $merged | Should -Be 'svc_certs'
+    }
+
+    It 'Get-CertsVolumeName in a platform stack whose services stack has written no volume name throws' {
+        $path = Join-Path 'TestDrive:' "env-$([guid]::NewGuid().ToString('N'))"
+        Set-Content -LiteralPath $path -Value @('STACK_ROLE=platform')
+
+        { Get-CertsVolumeName -Document (Read-EnvFile -Path $path) -SolutionFolder (Join-Path 'TestDrive:' 'tenant') -EnvValues @{ STACK_ROLE = 'platform' } } |
+            Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage '*SERVICES_CERTS_VOLUME*'
+    }
+
+    It 'Get-CertsVolumeName ignores a merged table of another role: the prefix of the folder decides' {
+        $path = Join-Path 'TestDrive:' "env-$([guid]::NewGuid().ToString('N'))"
+        Set-Content -LiteralPath $path -Value @('STACK_ROLE=services', 'VOLUME_PREFIX=svc')
+
+        Get-CertsVolumeName -Document (Read-EnvFile -Path $path) -SolutionFolder (Join-Path 'TestDrive:' 'svc') -EnvValues @{ STACK_ROLE = 'services'; VOLUME_PREFIX = 'svc'; SERVICES_CERTS_VOLUME = 'old_certs' } | Should -Be 'svc_certs'
+    }
 }

@@ -147,6 +147,46 @@ server.serve_forever()
             $results['404'] | Should -Not -Be 0
         }
     }
+
+    # S7: a platform stack's container listens on its own PLATFORM_PORT, not the standalone default, and the check probes
+    # that port. The stand-in listens on the stack's PLATFORM_PORT, so nothing here rewrites the port.
+    Context 'a platform stack, <Mode>' -ForEach @(
+        @{
+            Mode = 'HTTP mode'; Tls = $false
+            ServicesFiles = @('docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/services-network.yml', 'docker-compose/services-database.yml')
+            PlatformFiles = @('docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/platform.yml', 'docker-compose/platform-shared.yml', 'docker-compose/platform-shared-postgres.yml')
+        }
+        @{
+            Mode = 'HTTPS mode'; Tls = $true
+            ServicesFiles = @('docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/services-network.yml', 'docker-compose/services-database.yml')
+            PlatformFiles = @('docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/shared-certs.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/platform.yml', 'docker-compose/platform.https.yml', 'docker-compose/platform-shared.yml', 'docker-compose/platform-shared.https.yml', 'docker-compose/platform-shared-postgres.yml')
+        }
+    ) {
+        BeforeAll {
+            $fixture = New-SharedStackFixture -ServicesFiles $ServicesFiles -PlatformFiles $PlatformFiles -PlatformEnv @{ PLATFORM_PORT = $script:Port }
+            try {
+                $script:Check = (Invoke-ComposeConfigJson $fixture.PlatformFolder).services.'vc-platform-web'.healthcheck.test[-1].Replace('$$', '$')
+            }
+            finally {
+                Remove-Item -LiteralPath $fixture.Root -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It 'probes the stack''s PLATFORM_PORT, not the standalone default' {
+            $script:Check | Should -Match "127\.0\.0\.1[:/]$($script:Port)\b"
+            $script:Check | Should -Not -Match "127\.0\.0\.1[:/]$(Get-PortDefault 'PLATFORM_PORT')\b"
+        }
+
+        It 'is unhealthy while nothing listens, and healthy for 200 only' {
+            Invoke-HealthCheck -Command $script:Check -Port $script:Port | Should -Not -Be 0
+
+            $results = Get-CheckResults -Check $script:Check -Tls:$Tls
+
+            $results['200'] | Should -Be 0
+            $results['503'] | Should -Not -Be 0
+            $results['404'] | Should -Not -Be 0
+        }
+    }
 }
 
 Describe 'es-setup kibana_system loop' -Tag 'Compose' -Skip:(-not $script:hasTools) {

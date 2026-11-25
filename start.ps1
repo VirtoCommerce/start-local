@@ -1,6 +1,8 @@
 #Requires -Version 7.4
 # Starts the solution folder's Docker stack. Configuration lives in .env; the first-class parameters below are saved
 # into it (SPEC §8). -solutionFolder and the per-run switches (-installSampleData, -nonInteractive) are not.
+# The stack's STACK_ROLE shapes the run: a standalone stack runs its own servers, a services stack runs the servers only,
+# and a platform stack runs a platform and a storefront on the servers of its services stack (shared services design).
 param (
     [string]$solutionFolder = $PSScriptRoot,
     [ValidateSet('postgres', 'mysql', 'sqlserver')]
@@ -26,6 +28,8 @@ $solutionPath = (Resolve-Path -LiteralPath $solutionFolder -ErrorAction Stop).Pa
 # A relative path typed at a prompt is relative to where the user ran start, not to the solution folder.
 $callerDirectory = (Get-Location).ProviderPath
 Push-Location -LiteralPath $solutionPath
+# Held from a platform stack's Redis database pick to its registration (P15); released there, or on any exit.
+$registryLock = $null
 try {
     Invoke-StartLocalMigration $solutionPath | Out-Null
 
@@ -38,6 +42,14 @@ try {
 
     $isNonInteractive = Test-NonInteractive -Switch $nonInteractive.IsPresent -InputRedirected ([Console]::IsInputRedirected) -CiValue ([string]$env:CI)
 
+    # The role's keys first (P16): the project name, the isolation keys and a platform stack's first COMPOSE_FILE. Then the
+    # parameters, which apply to the list the role gave. Nothing reaches .env before the preflight passes.
+    $templatePath = Join-Path $solutionPath '.env.example'
+    if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) {
+        $templatePath = Join-Path $PSScriptRoot '.env.example'
+    }
+    $null = Update-EnvForRole -Document $document -SolutionFolder $solutionPath -Template (Read-EnvFile -Path $templatePath)
+    $role = Get-StackRole -EnvValues (Get-EnvTable -Document $document)
     foreach ($warning in (Update-EnvFromOptions -Document $document -Bound $PSBoundParameters)) {
         Write-Warning $warning
     }
@@ -49,43 +61,115 @@ try {
     }
 
     $separator = Get-ComposeSeparator $document
+    $projectName = Get-SolutionProjectName -Document $document -SolutionFolder $solutionPath
+
+    # A platform stack's services stack. Everything up to the preflight survives a services folder that is missing or
+    # unreadable ($servicesInfo stays $null): the preflight names the cause.
+    $servicesInfo = $null
+    if ($role -ceq 'platform' -and -not [string]::IsNullOrWhiteSpace((Get-EnvValue -Document $document -Key 'SERVICES_FOLDER'))) {
+        $servicesInfo = (Get-ServicesStackOrProblem -EnvValues (Get-EnvTable -Document $document) -SolutionFolder $solutionPath).Info
+    }
+    if ($servicesInfo) {
+        # P15: the stacks that start at once pick their Redis database from the registry and register it, so one lock
+        # holds from the pick to the registration, the preflight in between included.
+        $registryLock = Open-StackRegistryLock -ServicesFolder $servicesInfo.Folder
+        if ((Get-ComposeFeatures -ComposeFiles (Get-EnvComposeFiles $document)).Redis -and [string]::IsNullOrWhiteSpace((Get-EnvValue -Document $document -Key 'REDIS_DATABASE'))) {
+            $registrations = Get-StackRegistrations -ServicesFolder $servicesInfo.Folder
+            $freeDatabase = Get-FreeRedisDatabase -Registrations $registrations -ProjectName $projectName
+            # No free index: the document keeps the key empty, and the preflight says so.
+            if ($null -ne $freeDatabase) {
+                Set-EnvValue -Document $document -Key 'REDIS_DATABASE' -Value ([string]$freeDatabase)
+            }
+        }
+    }
+
     # The preflight reads the values as the user left them: normalizing an empty COMPOSE_FILE would hide that it is missing.
     $envValues = Get-EnvTable -Document $document
     $listedFiles = Get-EnvComposeFiles $document
+    # A platform stack's list follows its services stack (S5): the anchor, the provider marker, the HTTPS mode.
+    if ($servicesInfo) {
+        $listedFiles = Sync-PlatformComposeFiles -ComposeFiles $listedFiles -ServicesInfo $servicesInfo -SolutionFolder $solutionPath
+    }
     # The mount plan, the link plan and the modules check all read this one classification of the source modules.
     $moduleClassification = Get-ModuleSourceKind -Paths (Split-ModuleSourcePaths ([string]$envValues['MODULE_SOURCE_PATHS']))
     # P16: the source modules' bind mounts live in a generated compose file, written or removed on every run. Only a
     # Docker platform mounts them; a mixed or invalid MODULE_SOURCE_PATHS gives no mounts here and is reported by the preflight.
     # The plan is computed here, but the file changes only together with COMPOSE_FILE below: Compose fails at project load
-    # when .env lists a missing file, so a deletion before the preflight could strand a running stack.
+    # when .env lists a missing file, so a deletion before the preflight could strand a running stack. The same holds for the
+    # peers file (S8) and the extra CA file (S13): their plans are computed here, and the files are written after the preflight.
+    $dockerPlatformListed = $listedFiles -ccontains (Get-ComposeFileName 'platform.yml')
     $mountPlan = @()
-    if ($listedFiles -ccontains (Get-ComposeFileName 'platform.yml')) {
+    $peerHostnames = [string[]]@()
+    $extraCaPlan = @()
+    if ($dockerPlatformListed) {
         $mountPlan = Get-ModuleMountPlan -Classification $moduleClassification
+        $extraCaPlan = Get-ExtraCaMountPlan -Value ([string]$envValues['EXTRA_CA_CERTS']) -BaseDirectory $solutionPath
+        if ($role -ceq 'platform') {
+            $peerHostnames = Get-PeerHostnames -Value ([string]$envValues['PEER_PLATFORMS_FROM_SOURCE'])
+        }
     }
-    $composeFiles = Update-ComposeFileList -ComposeFiles $listedFiles -HasSourceModules ($mountPlan.Count -gt 0)
+    # The extra CA file's SSL_CERT_DIR replaces the Elasticsearch overlay's, so it names that CA again (S13).
+    $listedFeatures = Get-ComposeFeatures -ComposeFiles $listedFiles
+    $generatedFiles = @(
+        if ($extraCaPlan.Count -gt 0) { $script:ComposeExtraCaFile }
+        if ($peerHostnames.Count -gt 0) { $script:ComposePeersFile }
+    )
+    # P19: only a platform stack lists a file that needs a Compose version; '' (Compose does not answer) is the preflight's to report.
+    $composeVersion = if ($role -ceq 'platform') { Get-ComposeVersionOrEmpty } else { '' }
+    $composeFiles = Update-ComposeFileList -ComposeFiles $listedFiles -HasSourceModules ($mountPlan.Count -gt 0) -Role $role `
+        -ServicesAnchor $(if ($role -ceq 'platform') { Get-ListedServicesAnchor $listedFiles } else { '' }) -GeneratedFiles $generatedFiles -ComposeVersion $composeVersion
 
-    $projectName = Get-SolutionProjectName -Document $document -SolutionFolder $solutionPath
     Write-Host 'Checking the environment...' -ForegroundColor Yellow
-    $preflightErrors = Invoke-Preflight -EnvValues $envValues -ComposeFiles $composeFiles -NonInteractive $isNonInteractive -ProjectName $projectName -KeysWithVariables (Get-EnvVariableKeys -Document $document)
+    $preflightErrors = Invoke-Preflight -EnvValues $envValues -ComposeFiles $composeFiles -NonInteractive $isNonInteractive -ProjectName $projectName -KeysWithVariables (Get-EnvVariableKeys -Document $document) -SolutionFolder $solutionPath
     if ($preflightErrors.Count -gt 0) {
         foreach ($preflightError in $preflightErrors) {
             Write-ScriptError $preflightError
         }
         exit 1
     }
+    $stackWarnings = Get-StackPreflightWarnings -EnvValues $envValues -ComposeFiles $composeFiles -SolutionFolder $solutionPath
+    foreach ($stackWarning in $stackWarnings) {
+        Write-Warning $stackWarning
+    }
     Write-Host '... environment is ready' -ForegroundColor Green
 
     Write-ModulesComposeFile -SolutionFolder $solutionPath -MountPlan $mountPlan
+    Write-PeersComposeFile -SolutionFolder $solutionPath -Hostnames $peerHostnames
+    Write-ExtraCaComposeFile -SolutionFolder $solutionPath -MountPlan $extraCaPlan -WithElasticsearchCa ($listedFeatures.Https -and $listedFeatures.Elasticsearch)
     Set-EnvValue -Document $document -Key 'COMPOSE_FILE' -Value (ConvertTo-ComposeFileValue $composeFiles $separator)
+    # P17: the services stack's two names are written only now, after the preflight passed.
+    if ($role -ceq 'services') {
+        $null = Set-ServicesStackKeys -Document $document -SolutionFolder $solutionPath
+    }
     Write-EnvFile -Document $document -Path $envPath
     $features = Get-ComposeFeatures -ComposeFiles $composeFiles
+    # What Compose sees: a platform stack's values over its services stack's.
+    $stackValues = Get-StackEnvTable -Document $document -SolutionFolder $solutionPath
+    if ($servicesInfo) {
+        # S10: the registration holds the index the preflight checked. It is the last step under the lock.
+        $registration = New-StackRegistration -EnvValues $stackValues -ComposeFiles $composeFiles -SolutionFolder $solutionPath -ProjectName $projectName
+        Write-StackRegistration -ServicesFolder $servicesInfo.Folder -Registration $registration
+        $registryLock.Dispose()
+        $registryLock = $null
+    }
 
-    $usesDevCertificate = $features.Https
+    # A services stack has no consumer of the development certificate: its Elasticsearch has a CA of its own.
+    $usesDevCertificate = $features.Https -and $role -cne 'services'
     $certificateChanged = $false
     if ($usesDevCertificate) {
-        # Before up: the platform and the storefront read the certificate from the certificates volume.
+        # Before up: the platform and the storefront read the certificate from the certificates volume. A platform stack
+        # puts it into the services stack's volume (P6), so the labels name the services project.
         Write-Host 'Copying the development certificate into the certificates volume...' -ForegroundColor Yellow
-        $certificateChanged = Sync-DevCertificate -SolutionFolder $solutionPath -VolumeName (Get-CertsVolumeName -Document $document -SolutionFolder $solutionPath) -ProjectName $projectName
+        $certificatesProject = if ($servicesInfo) { $servicesInfo.ProjectName } else { $projectName }
+        $certificateChanged = Sync-DevCertificate -SolutionFolder $solutionPath -VolumeName (Get-CertsVolumeName -Document $document -SolutionFolder $solutionPath -EnvValues $stackValues) -ProjectName $certificatesProject
+        if ($role -ceq 'platform') {
+            # S11: checked on the file just exported, which never leaves this folder; the private key stays out of any shared temp folder.
+            $certificateError = Get-DevCertificateCoverageError -SolutionFolder $solutionPath -Hostname ([string]$stackValues['PLATFORM_HOSTNAME']).Trim()
+            if ($certificateError) {
+                Write-ScriptError $certificateError
+                exit 1
+            }
+        }
         Write-Host '... Development certificate ready' -ForegroundColor Green
     }
 
@@ -93,7 +177,8 @@ try {
     # The mode: 'docker', 'source' (launched here), or 'skipped' (the user runs it; a source path still gets its
     # settings file and module links prepared, B6).
     $platformMode = Get-PlatformMode -EnvValues $envValues
-    $hasSourcePath = -not [string]::IsNullOrWhiteSpace([string]$envValues['PLATFORM_SOURCE_PATH'])
+    # A services stack runs no platform (P13): a PLATFORM_SOURCE_PATH in its .env is not used.
+    $hasSourcePath = $platformMode -ne 'none' -and -not [string]::IsNullOrWhiteSpace([string]$envValues['PLATFORM_SOURCE_PATH'])
     $sourceLogDir = Get-SourcePlatformLogDir -SolutionFolder $solutionPath
     # On Windows stderr has its own file; a startup crash may be only there.
     $sourceLogFiles = @(Join-Path $sourceLogDir $script:SourcePlatformLogFileName) + @(if ($IsWindows) { Join-Path $sourceLogDir $script:SourcePlatformErrorLogFileName })
@@ -114,17 +199,30 @@ try {
             exit 1
         }
 
-        # E11: the setup container of the Elasticsearch HTTPS overlay writes the CA fingerprint the platform trusts.
+        # E11: the setup container of the Elasticsearch HTTPS overlay writes the CA fingerprint the platform trusts. In a
+        # platform stack that container belongs to the services stack: Compose runs in its folder, as its project (S14).
         $caFingerprint = $null
         if ($features.Https -and $features.Elasticsearch) {
-            $caFingerprint = Get-ElasticsearchCaFingerprint
+            if ($role -ceq 'platform') {
+                Push-Location -LiteralPath $servicesInfo.Folder
+                try {
+                    $caFingerprint = Get-ElasticsearchCaFingerprint
+                }
+                finally {
+                    Pop-Location
+                }
+            }
+            else {
+                $caFingerprint = Get-ElasticsearchCaFingerprint
+            }
         }
         # The storefront in Docker reaches this platform through host.docker.internal, which native Docker Engine
-        # resolves to the bridge address, not loopback: listen there too (only containers and the host reach it).
+        # resolves to the bridge address, not loopback: listen there too (only containers and the host reach it). So do the
+        # platforms in Docker of a platform stack, which reach it through host-gateway (S8).
         $bindAddress = Get-EnvSettingValue -EnvValues $envValues -Key 'BIND_ADDRESS' -Default '127.0.0.1'
-        $needsBridge = $composeFiles -ccontains (Get-ComposeFileName 'frontend-hostplatform.yml') -and -not (Test-WildcardBindAddress $bindAddress)
+        $needsBridge = ($role -ceq 'platform' -or $composeFiles -ccontains (Get-ComposeFileName 'frontend-hostplatform.yml')) -and -not (Test-WildcardBindAddress $bindAddress)
         $bridgeAddress = if ($needsBridge) { Get-DockerBridgeBindAddress }
-        $platformSettings = Get-PlatformSettings -EnvValues (Get-EnvTable -Document $document) -ComposeFiles $composeFiles -Topology Host -CaFingerprint $caFingerprint -BridgeAddress $bridgeAddress
+        $platformSettings = Get-PlatformSettings -EnvValues $stackValues -ComposeFiles $composeFiles -Topology Host -CaFingerprint $caFingerprint -BridgeAddress $bridgeAddress
         $settingsPath = Get-SettingsFilePath -PlatformPath $platformPath -Kind $platformKind
         Write-PlatformSettingsFile -Path $settingsPath -Flat $platformSettings
         Write-Host "... Settings written to $settingsPath" -ForegroundColor Green
@@ -145,11 +243,16 @@ try {
         }
     }
 
-    Write-Host 'Starting VC solution...' -ForegroundColor Yellow
-    Invoke-DockerCompose up -d --remove-orphans
-    if ($LASTEXITCODE -ne 0) {
-        Write-ScriptError "docker compose up failed with exit code $LASTEXITCODE."
-        exit 1
+    # P12: a platform stack whose platform runs from source and which lists no storefront has no Compose service, and `up`
+    # fails with "no service selected".
+    $hasComposeServices = $role -cne 'platform' -or $features.Platform -or $features.Frontend
+    if ($hasComposeServices) {
+        Write-Host 'Starting VC solution...' -ForegroundColor Yellow
+        Invoke-DockerCompose up -d --remove-orphans
+        if ($LASTEXITCODE -ne 0) {
+            Write-ScriptError "docker compose up failed with exit code $LASTEXITCODE."
+            exit 1
+        }
     }
     # up -d leaves a running container alone when only a file in its volume changed: restart the ones that serve the
     # development certificate, so they load the new one.
@@ -165,7 +268,12 @@ try {
             exit 1
         }
     }
-    Write-Host '... VC solution started' -ForegroundColor Green
+    if ($hasComposeServices) {
+        Write-Host '... VC solution started' -ForegroundColor Green
+    }
+    else {
+        Write-Host 'No Docker service is listed in this stack: nothing to start in Docker.' -ForegroundColor Yellow
+    }
 
     $sourceCommand = $null
     if ($hasSourcePath) {
@@ -181,13 +289,16 @@ try {
         Write-Host "... Platform started (pid $platformProcessId, log: $($sourceLogFiles -join ', '))" -ForegroundColor Green
     }
 
-    $serviceUrls = Get-ServiceUrls -EnvValues (Get-EnvTable -Document $document) -ComposeFiles $composeFiles
+    $serviceUrls = Get-ServiceUrls -EnvValues $stackValues -ComposeFiles $composeFiles
+    # The probes use localhost whatever the role (S19); the URL printed at the end is the platform's public one.
     $platformUrl = ($serviceUrls | Where-Object { $_.Name -eq 'Platform' }).Url
+    $platformPublicUrl = Get-PlatformPublicUrl -EnvValues $stackValues -ComposeFiles $composeFiles
     $platformReady = $false
     # What went wrong after up. The services keep running either way; a non-interactive run exits 1 on any of them, so an
     # unattended caller (CI, a cloud routine, a wrapper) does not go on with a stand that is not what it asked for.
     $failures = [System.Collections.Generic.List[string]]::new()
-    if ($platformMode -ne 'skipped') {
+    # A services stack has no platform ('none'), and a skipped one is the user's.
+    if ($platformMode -in 'docker', 'source') {
         $platformLogTail = if ($platformMode -eq 'source') {
             { foreach ($logFile in $sourceLogFiles) { Get-Content -LiteralPath $logFile -Tail 50 -ErrorAction Ignore } }
         }
@@ -287,7 +398,14 @@ try {
             # B6: a skipped platform gets its own note below instead of a URL that nothing answers yet.
             continue
         }
-        Write-Host ('  {0,-14} {1}' -f $service.Name, $service.Url)
+        $url = if ($service.Name -eq 'Platform') { $platformPublicUrl } else { $service.Url }
+        Write-Host ('  {0,-14} {1}' -f $service.Name, $url)
+    }
+    if ($role -ceq 'platform' -and $stackWarnings.Count -gt 0) {
+        # S19: the name is this platform's alias and URL; the hosts file is the user's, so the line is only printed.
+        Write-Host ''
+        Write-Host "Add this line to your hosts file (once), so that $platformPublicUrl works from the browser and from the platforms run from source:" -ForegroundColor Yellow
+        Write-Host "  $(Get-HostsLine -Hostnames @(([string]$stackValues['PLATFORM_HOSTNAME']).Trim()))"
     }
     if ($platformMode -eq 'skipped') {
         Write-Host ''
@@ -306,7 +424,9 @@ try {
         Write-Host ''
         Write-Host (Get-TrustInstructions) -ForegroundColor Yellow
         if ($features.Elasticsearch) {
-            Write-Host 'Elasticsearch uses its own setup CA. To trust it the same way, copy it out of the setup container first:' -ForegroundColor Yellow
+            # In a platform stack es-setup belongs to the services stack: its folder is where Compose finds it.
+            $inServicesFolder = if ($role -ceq 'platform') { " (in the services folder, $($servicesInfo.Folder))" } else { '' }
+            Write-Host "Elasticsearch uses its own setup CA. To trust it the same way, copy it out of the setup container first${inServicesFolder}:" -ForegroundColor Yellow
             Write-Host '     docker compose cp es-setup:/usr/share/elasticsearch/config/certs/ca/ca.crt ./ca.crt' -ForegroundColor Yellow
         }
     }
@@ -322,5 +442,8 @@ catch {
     exit 1
 }
 finally {
+    if ($registryLock) {
+        $registryLock.Dispose()
+    }
     Pop-Location
 }

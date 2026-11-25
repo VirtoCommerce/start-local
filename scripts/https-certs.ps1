@@ -198,13 +198,23 @@ function Get-TrustInstructions {
 }
 
 function Get-CertsVolumeName {
-    # The certificates volume of a solution folder, named as docker-compose/https.yml names it.
+    # The certificates volume of a solution folder, named as docker-compose/https.yml names it. A platform stack uses the
+    # services stack's volume (P6): -EnvValues is the merged table (Get-StackEnvTable), whose SERVICES_CERTS_VOLUME the
+    # services start wrote. Throws InvalidOperationException when that is empty: the services stack has not started.
     [CmdletBinding()]
     [OutputType([string])]
     param(
         [Parameter(Mandatory, Position = 0)][psobject]$Document,
-        [Parameter(Mandatory, Position = 1)][string]$SolutionFolder
+        [Parameter(Mandatory, Position = 1)][string]$SolutionFolder,
+        [System.Collections.IDictionary]$EnvValues
     )
 
+    if ($EnvValues -and (Get-StackRole -EnvValues $EnvValues) -ceq 'platform') {
+        $volume = ([string]$EnvValues['SERVICES_CERTS_VOLUME']).Trim()
+        if (-not $volume) {
+            throw [System.InvalidOperationException]::new("SERVICES_CERTS_VOLUME is empty in the services stack's .env: the services stack has not been started. Run ./start.ps1 in its folder first.")
+        }
+        return $volume
+    }
     "$(Get-VolumePrefix -Document $Document -SolutionFolder $SolutionFolder)_certs"
 }

@@ -1,6 +1,8 @@
 /VirtoLocal/
 .env
 /logs/
+# A services stack's registry of the platform stacks on it (the repository root can be a services folder).
+/stacks/
 /backend/publish/
 /backend/certs/
 /backend/*-packages.json

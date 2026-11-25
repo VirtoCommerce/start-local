@@ -1,5 +1,6 @@
 BeforeAll {
     . "$PSScriptRoot/../../scripts/_init.ps1"
+    . "$PSScriptRoot/../support/TestHelpers.ps1"
 
     $script:ServicesFileList = @(
         'docker-compose.yml', 'docker-compose/services-network.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/services-database.yml',
@@ -114,14 +115,6 @@ BeforeAll {
         $path = Join-Path $Folder 'localhost.pem'
         Set-Content -LiteralPath $path -Value $certificate.ExportCertificatePem()
         $path
-    }
-
-    function script:Write-ExportedCertificate {
-        # What Export-DevCertificate leaves in $Destination: localhost.pem with the given DNS names, and a localhost.key.
-        param([string]$Destination, [string[]]$DnsNames)
-
-        $null = New-CertificateFile $Destination $DnsNames
-        Set-Content -LiteralPath (Join-Path $Destination 'localhost.key') -Value 'key'
     }
 }
 
@@ -335,52 +328,6 @@ Describe 'Test-DevCertificateCoversHostname' -Tag 'Unit' {
     }
 }
 
-Describe 'Get-CurrentDevCertificate' -Tag 'Unit' {
-    It 'returns the certificate dotnet exports now, and deletes the folder it exported into' {
-        Mock Export-DevCertificate { $script:ExportFolder = $Destination; Write-ExportedCertificate $Destination @('localhost', '*.dev.internal'); $true }
-
-        $certificate = Get-CurrentDevCertificate
-
-        $certificate | Should -BeOfType ([System.Security.Cryptography.X509Certificates.X509Certificate2])
-        # Assigned first: the function returns its array wrapped (unary comma), and the assignment unwraps it.
-        $dnsNames = Get-CertificateDnsNames -Certificate $certificate
-        $dnsNames | Should -Be @('localhost', '*.dev.internal')
-        $script:ExportFolder | Should -Not -BeNullOrEmpty
-        Test-Path -LiteralPath $script:ExportFolder | Should -BeFalse
-    }
-
-    It 'exports outside the solution folder, into a folder of its own each time' {
-        Mock Export-DevCertificate { $script:ExportFolders += @($Destination); Write-ExportedCertificate $Destination @('localhost'); $true }
-        $script:ExportFolders = @()
-
-        $null = Get-CurrentDevCertificate
-        $null = Get-CurrentDevCertificate
-
-        $script:ExportFolders.Count | Should -Be 2
-        $script:ExportFolders[0] | Should -Not -Be $script:ExportFolders[1]
-        $script:ExportFolders | ForEach-Object { $_ | Should -BeLike "$([System.IO.Path]::GetTempPath())*" }
-    }
-
-    It 'is null, leaving the check to start, without dotnet' {
-        Mock Export-DevCertificate { $false }
-
-        Get-CurrentDevCertificate | Should -BeNullOrEmpty
-    }
-
-    It 'is null, and deletes the folder, when the export fails' {
-        Mock Export-DevCertificate { $script:ExportFolder = $Destination; throw [System.InvalidOperationException]::new('dev-certs failed') }
-
-        Get-CurrentDevCertificate | Should -BeNullOrEmpty
-        Test-Path -LiteralPath $script:ExportFolder | Should -BeFalse
-    }
-
-    It 'is null for an export that cannot be read' {
-        Mock Export-DevCertificate { Set-Content -LiteralPath (Join-Path $Destination 'localhost.pem') -Value 'not a certificate'; Set-Content -LiteralPath (Join-Path $Destination 'localhost.key') -Value 'key'; $true }
-
-        Get-CurrentDevCertificate | Should -BeNullOrEmpty
-    }
-}
-
 Describe 'Test-HostnameLoopback' -Tag 'Unit' {
     It 'is <Expected> for <Hostname>' -ForEach @(
         @{ Hostname = 'localhost'; Expected = $true }
@@ -576,8 +523,6 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
     BeforeEach {
         Mock Get-ServicesHealthProblems { [string[]]@() }
         Mock Get-StandaloneServerLeftovers { [string[]]@() }
-        # Start's HTTPS check exports dotnet's certificate: by default one that covers the platform's name.
-        Mock Export-DevCertificate { Write-ExportedCertificate $Destination @('localhost', '*.dev.internal'); $true }
         $script:ServicesFolder = New-ServicesFolder
         $script:PlatformFolder = New-Folder "platform-$([guid]::NewGuid().ToString('N'))"
     }
@@ -836,7 +781,7 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
             }
         }
 
-        Context 'names and certificate (S11)' {
+        Context 'peer names (S11)' {
             It 'refuses PEER_PLATFORMS_FROM_SOURCE naming the stack''s own hostname, whatever its case' {
                 $values = New-PlatformValues $script:ServicesFolder @{ PEER_PLATFORMS_FROM_SOURCE = 'other.dev.internal;Platform.DEV.internal' }
 
@@ -844,61 +789,6 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
 
                 @($errors).Count | Should -Be 1
                 $errors[0] | Should -BeLike '*PEER_PLATFORMS_FROM_SOURCE*own name*platform.dev.internal*'
-            }
-
-            It 'refuses the certificate dotnet has when it does not cover PLATFORM_HOSTNAME, and says how to renew it' {
-                Mock Export-DevCertificate { Write-ExportedCertificate $Destination @('localhost'); $true }
-
-                $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
-
-                @($errors).Count | Should -Be 1
-                $errors[0] | Should -BeLike '*development certificate*platform.dev.internal*Run: dotnet dev-certs https --clean, then dotnet dev-certs https --trust.'
-                $errors[0] | Should -Not -BeLike '*localhost.pem*'
-            }
-
-            It 'checks the certificate on a first start too: no backend/certs folder exists yet' {
-                Mock Export-DevCertificate { Write-ExportedCertificate $Destination @('localhost'); $true }
-                Test-Path -LiteralPath (Join-Path $script:PlatformFolder 'backend') | Should -BeFalse
-
-                $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
-
-                @($errors).Count | Should -Be 1
-                $errors[0] | Should -BeLike '*does not cover PLATFORM_HOSTNAME platform.dev.internal*'
-                Should -Invoke Export-DevCertificate -Times 1 -Exactly
-            }
-
-            It 'accepts a certificate that covers it' {
-                Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform' | Should -BeNullOrEmpty
-            }
-
-            It 'tests the certificate start will export, not a stale one in backend/certs' {
-                $null = New-CertificateFile (Join-Path $script:PlatformFolder 'backend/certs') @('localhost')
-
-                Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform' | Should -BeNullOrEmpty
-            }
-
-            It 'leaves the certificate to start when dotnet is missing or cannot export it' {
-                Mock Export-DevCertificate { $false }
-
-                Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform' | Should -BeNullOrEmpty
-                Mock Export-DevCertificate { throw [System.InvalidOperationException]::new('dev-certs failed') }
-                Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform' | Should -BeNullOrEmpty
-            }
-
-            It 'does not look at the certificate in HTTP mode' {
-                Mock Export-DevCertificate { Write-ExportedCertificate $Destination @('localhost'); $true }
-
-                Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileListHttp -SolutionFolder $script:PlatformFolder -ProjectName 'platform' | Should -BeNullOrEmpty
-                Should -Invoke Export-DevCertificate -Times 0
-            }
-
-            It 'checks the certificate with -WithoutDocker: dotnet is not Docker' {
-                Mock Export-DevCertificate { Write-ExportedCertificate $Destination @('localhost'); $true }
-
-                $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform' -WithoutDocker
-
-                @($errors).Count | Should -Be 1
-                $errors[0] | Should -BeLike '*does not cover PLATFORM_HOSTNAME*'
             }
         }
 
@@ -949,5 +839,155 @@ Describe 'Get-StackPreflightWarnings' -Tag 'Unit' {
     ) {
         Get-StackPreflightWarnings -EnvValues @{ STACK_ROLE = $Role; PLATFORM_HOSTNAME = 'x.dev.internal' } -ComposeFiles ([string[]]@('docker-compose.yml')) -SolutionFolder $TestDrive | Should -BeNullOrEmpty
         Should -Invoke Test-HostnameLoopback -Times 0
+    }
+}
+
+Describe 'Get-DevCertificateCoverageError' -Tag 'Unit' {
+    BeforeEach {
+        $script:SolutionFolder = New-Folder "cert-solution-$([guid]::NewGuid().ToString('N'))"
+    }
+
+    It 'is null when backend/certs/localhost.pem covers the name' {
+        $null = New-CertificateFile (Join-Path $script:SolutionFolder 'backend/certs') @('localhost', '*.dev.internal')
+
+        Get-DevCertificateCoverageError -SolutionFolder $script:SolutionFolder -Hostname 'tenant.dev.internal' | Should -BeNullOrEmpty
+    }
+
+    It 'names the host name and the renewal when the certificate does not cover it (S11)' {
+        $null = New-CertificateFile (Join-Path $script:SolutionFolder 'backend/certs') @('localhost')
+
+        $message = Get-DevCertificateCoverageError -SolutionFolder $script:SolutionFolder -Hostname 'tenant.dev.internal'
+
+        $message | Should -BeLike '*development certificate*does not cover PLATFORM_HOSTNAME tenant.dev.internal*https://tenant.dev.internal*.NET SDK 10*Run: dotnet dev-certs https --clean, then dotnet dev-certs https --trust.'
+        $message | Should -Not -BeLike '*localhost.pem*'
+    }
+
+    It 'reports a missing file the same way: nothing covers the name' {
+        Get-DevCertificateCoverageError -SolutionFolder $script:SolutionFolder -Hostname 'tenant.dev.internal' | Should -BeLike '*does not cover PLATFORM_HOSTNAME tenant.dev.internal*'
+    }
+}
+
+Describe 'Get-RunningStackProjects' -Tag 'Unit' {
+    BeforeEach {
+        $script:Bin = Join-Path $TestDrive "fake-docker-$([guid]::NewGuid().ToString('N'))"
+        $script:PreviousPath = $env:PATH
+    }
+
+    AfterEach {
+        $env:PATH = $script:PreviousPath
+    }
+
+    It 'lists the non-stale projects that have running containers, and never asks about a stale one' -Skip:$IsWindows {
+        $log = New-FakeCommand $script:Bin 'docker' @'
+case "$*" in
+  *project=tenant*) echo abc123; exit 0 ;;
+  *project=mgmt*) exit 0 ;;
+esac
+echo "unexpected: $*" >&2
+exit 99
+'@
+        $env:PATH = "$script:Bin$([System.IO.Path]::PathSeparator)$script:PreviousPath"
+        $registrations = [pscustomobject[]]@(
+            [pscustomobject]@{ project = 'mgmt'; folder = '/m'; Stale = $false }
+            [pscustomobject]@{ project = 'tenant'; folder = '/t'; Stale = $false }
+            [pscustomobject]@{ project = 'gone'; folder = '/g'; Stale = $true }
+        )
+
+        $running = Get-RunningStackProjects -Registrations $registrations
+
+        $running | Should -Be @('tenant')
+        $calls = @(Get-FakeCommandCalls $log)
+        $calls | Should -HaveCount 2
+        $calls | ForEach-Object { $_ | Should -BeLike 'container ls --quiet --filter label=com.docker.compose.project=*' }
+        $calls -join "`n" | Should -Not -BeLike '*gone*'
+    }
+
+    It 'asks Docker nothing for no registration' -Skip:$IsWindows {
+        $log = New-FakeCommand $script:Bin 'docker'
+        $env:PATH = "$script:Bin$([System.IO.Path]::PathSeparator)$script:PreviousPath"
+
+        $running = Get-RunningStackProjects -Registrations ([pscustomobject[]]@())
+
+        @($running) | Should -HaveCount 0
+        @(Get-FakeCommandCalls $log) | Should -HaveCount 0
+    }
+
+    It 'throws with Docker''s message when Docker cannot answer' -Skip:$IsWindows {
+        $null = New-FakeCommand $script:Bin 'docker' "echo 'daemon is down' >&2; exit 1"
+        $env:PATH = "$script:Bin$([System.IO.Path]::PathSeparator)$script:PreviousPath"
+        $registrations = [pscustomobject[]]@([pscustomobject]@{ project = 'tenant'; folder = '/t'; Stale = $false })
+
+        { Get-RunningStackProjects -Registrations $registrations } |
+            Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage "*'docker container ls' failed*daemon is down*"
+    }
+}
+
+Describe 'Get-PlatformPublicUrl' -Tag 'Unit' {
+    BeforeAll {
+        $script:PlatformHttps = [string[]]@('../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/https.yml', 'docker-compose/platform.yml')
+        $script:PlatformHttp = [string[]]@('../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/platform.yml')
+    }
+
+    It 'is the platform''s name and port in a platform stack: the one URL (S19)' {
+        $values = @{ STACK_ROLE = 'platform'; PLATFORM_HOSTNAME = 'tenant.dev.internal'; PLATFORM_PORT = '8091' }
+
+        Get-PlatformPublicUrl -EnvValues $values -ComposeFiles $script:PlatformHttps | Should -Be 'https://tenant.dev.internal:8091'
+        Get-PlatformPublicUrl -EnvValues $values -ComposeFiles $script:PlatformHttp | Should -Be 'http://tenant.dev.internal:8091'
+    }
+
+    It 'is the Platform service URL of a standalone stack, and nothing for a services stack (it has no platform)' {
+        # A second listed service: the Platform URL is picked out of a list, not taken as the only one.
+        $standalone = [string[]]@('docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/elasticsearch.yml')
+
+        Get-PlatformPublicUrl -EnvValues @{ STACK_ROLE = ''; PLATFORM_HOSTNAME = 'ignored.dev.internal'; PLATFORM_PORT = '8095' } -ComposeFiles $standalone | Should -Be 'http://localhost:8095'
+        Get-PlatformPublicUrl -EnvValues @{ STACK_ROLE = 'services' } -ComposeFiles ([string[]]@('docker-compose.yml', 'docker-compose/services-network.yml')) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-StackComposeVersionError' -Tag 'Unit' {
+    It 'is null for a standalone stack on any Compose, and asks nothing' {
+        Mock Get-ComposeVersion { '2.1.0' }
+
+        Get-StackComposeVersionError -EnvValues @{ STACK_ROLE = '' } | Should -BeNullOrEmpty
+        Get-StackComposeVersionError -EnvValues @{} | Should -BeNullOrEmpty
+
+        Should -Invoke Get-ComposeVersion -Times 0
+    }
+
+    It 'is null for a <Role> stack on a Compose that reads the second .env' -ForEach @(
+        @{ Role = 'platform' }, @{ Role = 'services' }
+    ) {
+        Mock Get-ComposeVersion { '2.24.6' }
+
+        Get-StackComposeVersionError -EnvValues @{ STACK_ROLE = $Role } | Should -BeNullOrEmpty
+    }
+
+    It 'names the version, the role and 2.24.6 for a <Role> stack on an older Compose (P18, Review Focus 6)' -ForEach @(
+        @{ Role = 'platform' }, @{ Role = 'services' }
+    ) {
+        Mock Get-ComposeVersion { '2.23.0' }
+
+        Get-StackComposeVersionError -EnvValues @{ STACK_ROLE = $Role } | Should -BeLike "Docker Compose 2.23.0 is too old for a $Role stack: 2.24.6 or later is required.*"
+    }
+
+    It 'says not found when Compose does not answer' {
+        Mock Get-ComposeVersion { throw [System.InvalidOperationException]::new('no plugin') }
+
+        Get-StackComposeVersionError -EnvValues @{ STACK_ROLE = 'platform' } | Should -BeLike 'Docker Compose not found is too old for a platform stack: 2.24.6 or later is required.*'
+    }
+}
+
+Describe 'Get-StackProjectNameError' -Tag 'Unit' {
+    It 'names COMPOSE_PROJECT_NAME for a platform stack that has none (Review Focus 5)' -ForEach @(
+        @{ Values = @{ STACK_ROLE = 'platform' } }
+        @{ Values = @{ STACK_ROLE = 'platform'; COMPOSE_PROJECT_NAME = '  ' } }
+    ) {
+        Get-StackProjectNameError -EnvValues $Values | Should -BeLike '*COMPOSE_PROJECT_NAME is empty in .env*project*services stack*start.ps1*'
+    }
+
+    It 'is null for a platform stack that has one, and for the other roles' {
+        Get-StackProjectNameError -EnvValues @{ STACK_ROLE = 'platform'; COMPOSE_PROJECT_NAME = 'tenant' } | Should -BeNullOrEmpty
+        Get-StackProjectNameError -EnvValues @{ STACK_ROLE = 'services' } | Should -BeNullOrEmpty
+        Get-StackProjectNameError -EnvValues @{ STACK_ROLE = '' } | Should -BeNullOrEmpty
     }
 }

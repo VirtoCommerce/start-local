@@ -1,5 +1,6 @@
 # Preflight for the stack roles (S9, S11, S17, S18, P3, P15): the .env rules of a platform stack, the checks of a services
-# stack and of a platform stack, and the helpers they ask Docker, the certificate and the resolver with.
+# stack and of a platform stack, and the helpers they ask Docker, the certificate and the resolver with. Also what start
+# and stop of a stack role ask: the certificate check of start, the stop guards, the platform's public URL.
 #
 # Loaded after preflight.ps1; Invoke-Preflight calls Get-StackPreflightErrors and Get-ComposeProjectArguments. Every
 # $EnvValues here is the stack's own .env table (what start reads), never the merged table Compose sees.
@@ -181,26 +182,22 @@ function Test-DevCertificateCoversHostname {
     Test-CertificateCoversHostname -Certificate $certificate -Hostname $Hostname
 }
 
-function Get-CurrentDevCertificate {
-    # The certificate start will put in the stack: dotnet's current development certificate, exported into a temporary
-    # folder (Sync-DevCertificate exports the same way, after the preflight) and read, and the folder deleted. $null when
-    # there is nothing to read: no dotnet, or an export that fails or can't be read; Sync-DevCertificate reports those.
+function Get-DevCertificateCoverageError {
+    # S11: the message when the development certificate in <SolutionFolder>/backend/certs (the one Sync-DevCertificate just
+    # exported, or the earlier export it kept when dotnet is missing) does not cover the platform's name; $null when it does.
+    # Start checks it there, after the export: the private key never leaves the solution folder (https-certs.ps1).
     [CmdletBinding()]
-    [OutputType([System.Security.Cryptography.X509Certificates.X509Certificate2])]
-    param()
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$SolutionFolder,
+        [Parameter(Mandatory, Position = 1)][string]$Hostname
+    )
 
-    $staging = [System.IO.Directory]::CreateTempSubdirectory('start-local-certificate-').FullName
-    try {
-        if (Export-DevCertificate -Destination $staging) {
-            Get-DevCertificateFile $staging
-        }
+    $certificatePath = Join-Path (Join-Path (Join-Path $SolutionFolder 'backend') 'certs') $script:DevCertificateFileName
+    if (Test-DevCertificateCoversHostname -CertificatePath $certificatePath -Hostname $Hostname) {
+        return $null
     }
-    catch [System.InvalidOperationException] {
-        $null
-    }
-    finally {
-        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction Ignore
-    }
+    "The development certificate of dotnet does not cover PLATFORM_HOSTNAME $Hostname, so callers would reject https://${Hostname}. The certificate needs a .NET SDK 10 or later. Run: dotnet dev-certs https --clean, then dotnet dev-certs https --trust."
 }
 
 function Test-HostnameLoopback {
@@ -428,7 +425,7 @@ function Get-PlatformRegistrationErrors {
 }
 
 function Get-PlatformRoleErrors {
-    # A platform stack's checks, in the order of S11, S17, S9, S18 and the certificate; each one that needs the services
+    # A platform stack's checks, in the order of S11, S17, S9, S18 and the peer names; each one that needs the services
     # stack waits for it, so a missing one is reported once. -WithoutDocker leaves out what asks Docker.
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -495,19 +492,12 @@ function Get-PlatformRoleErrors {
         }
     }
 
-    # 6. S11: the platform is not its own peer from source, and the certificate covers its name.
+    # 6. S11: the platform is not its own peer from source. (The certificate that covers its name is checked by start,
+    # right after it exports the certificate: Get-DevCertificateCoverageError.)
     $hostname = ([string]$EnvValues['PLATFORM_HOSTNAME']).Trim()
     if (-not $hostname) { $hostname = (Get-IsolationDefaults -ProjectName $ProjectName)['PLATFORM_HOSTNAME'] }
     if ((Get-PeerHostnames -Value ([string]$EnvValues['PEER_PLATFORMS_FROM_SOURCE'])) -ccontains $hostname.ToLowerInvariant()) {
         $errors.Add("PEER_PLATFORMS_FROM_SOURCE in .env lists this stack's own name $hostname. Remove it: a platform reaches itself on its own port, not through the host.")
-    }
-    # The certificate start will use: the one dotnet has now, not the export of an earlier start (Sync-DevCertificate
-    # exports after this preflight, so the file in backend/certs may be missing or stale).
-    if ($features.Https) {
-        $certificate = Get-CurrentDevCertificate
-        if ($certificate -and -not (Test-CertificateCoversHostname -Certificate $certificate -Hostname $hostname)) {
-            $errors.Add("The development certificate of dotnet does not cover PLATFORM_HOSTNAME $hostname, so callers would reject https://${hostname}. The certificate needs a .NET SDK 10 or later. Run: dotnet dev-certs https --clean, then dotnet dev-certs https --trust.")
-        }
     }
     , $errors.ToArray()
 }
@@ -516,7 +506,7 @@ function Get-StackPreflightErrors {
     # The checks of the stack's role, then of its CA files, as one message per problem, each naming its fix.
     #   services (S18, P17): no server of a standalone start in the folder while SERVICES_NETWORK_NAME is empty.
     #   platform (S9, S11, S17, S18, P15): the services stack is started, runs and keeps healthy the servers this stack
-    #             uses; the isolation keys are its own; the folder holds no standalone server; the names and the certificate.
+    #             uses; the isolation keys are its own; the folder holds no standalone server; the peer names.
     #   any:      the EXTRA_CA_CERTS files exist (S13).
     # -WithoutDocker leaves out the checks that ask Docker (a stack with no Docker answers none of them). -SolutionFolder
     # is the folder of $EnvValues, the stack's own .env table; -ProjectName its Compose project.
@@ -564,4 +554,93 @@ function Get-StackPreflightWarnings {
         }
     }
     , $warnings.ToArray()
+}
+
+function Get-RunningStackProjects {
+    # S12: the registered platform stacks whose Compose project has running containers, by project name. A stale
+    # registration (its folder is gone) is never asked about. Throws InvalidOperationException with Docker's message when
+    # Docker cannot list the containers.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][pscustomobject[]]$Registrations
+    )
+
+    $running = foreach ($registration in $Registrations) {
+        if ($registration.Stale) {
+            continue
+        }
+        # Without --all: a stopped container is no running stack (stop is `down`, which removes them anyway).
+        $output = & docker container ls --quiet --filter "label=com.docker.compose.project=$($registration.project)" 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw [System.InvalidOperationException]::new("'docker container ls' failed: $(ConvertTo-NativeMessage @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }) "exit code $LASTEXITCODE")")
+        }
+        if (@($output | Select-NativeStdout | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
+            [string]$registration.project
+        }
+    }
+    , [string[]]@($running)
+}
+
+function Get-PlatformPublicUrl {
+    # The URL a caller of the platform uses, and the one start prints (S19). A platform stack: its name on PLATFORM_PORT,
+    # https://<PLATFORM_HOSTNAME>:<port>, valid from the browser, from the platforms in Docker and from those run from
+    # source. Any other stack: the Platform service URL on localhost. $null for a services stack, which has no platform.
+    # $EnvValues is the merged table (Get-StackEnvTable).
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][AllowEmptyCollection()][string[]]$ComposeFiles
+    )
+
+    # Assigned first: the function returns its array wrapped (unary comma), and the assignment unwraps it.
+    $serviceUrls = Get-ServiceUrls -EnvValues $EnvValues -ComposeFiles $ComposeFiles
+    $platformUrl = ($serviceUrls | Where-Object { $_.Name -ceq 'Platform' }).Url
+    if (-not $platformUrl -or (Get-StackRole -EnvValues $EnvValues) -cne 'platform') {
+        return $platformUrl
+    }
+    $scheme = if ((Get-ComposeFeatures -ComposeFiles $ComposeFiles).Https) { 'https' } else { 'http' }
+    $hostname = Get-EnvSettingValue -EnvValues $EnvValues -Key 'PLATFORM_HOSTNAME' -Default 'localhost'
+    $port = Get-EnvSettingValue -EnvValues $EnvValues -Key 'PLATFORM_PORT' -Default (Get-PortDefault 'PLATFORM_PORT')
+    "${scheme}://${hostname}:$port"
+}
+
+function Get-StackComposeVersionError {
+    # P18, Review Focus 6: stop and remove refuse in a services or platform folder on a Compose older than the minimum,
+    # before any Compose call: such a Compose reads a platform folder as the services project. The message names the
+    # version Compose reports ('not found' when it does not answer); $null for a standalone stack (STACK_ROLE empty),
+    # which keeps working on an older Compose, and when the version is enough.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues
+    )
+
+    $role = Get-StackRole -EnvValues $EnvValues
+    if (-not $role) {
+        return $null
+    }
+    $version = Get-ComposeVersionOrEmpty
+    if (Test-ComposeVersion $version) {
+        return $null
+    }
+    $shown = if ($version) { $version } else { 'not found' }
+    "Docker Compose $shown is too old for a $role stack: $($script:ComposeMinimumVersion) or later is required. An older Compose reads a platform stack's folder as the services stack's project, so a command here could act on the wrong stack. Update Docker Desktop, or install the Compose plugin v$($script:ComposeMinimumVersion)+ (https://docs.docker.com/compose/install/)."
+}
+
+function Get-StackProjectNameError {
+    # Review Focus 5: a platform stack's .env without COMPOSE_PROJECT_NAME. Its first compose file is in the services folder,
+    # so Compose would name the project after that folder, and `down` would stop the services stack. Stop and remove refuse.
+    # $null for any other role, and for a platform stack that has the name.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues
+    )
+
+    if ((Get-StackRole -EnvValues $EnvValues) -cne 'platform' -or -not [string]::IsNullOrWhiteSpace([string]$EnvValues['COMPOSE_PROJECT_NAME'])) {
+        return $null
+    }
+    'COMPOSE_PROJECT_NAME is empty in .env, so Compose would name this stack''s project after the services stack''s folder, and `down` would stop the services stack. Run ./start.ps1 in this folder first (it writes COMPOSE_PROJECT_NAME), or set it in .env.'
 }

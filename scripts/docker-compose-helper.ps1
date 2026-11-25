@@ -61,7 +61,7 @@ function Get-ComposeVersion {
 }
 
 function Get-ComposeVersionOrEmpty {
-    # Get-ComposeVersion, or '' when Compose doesn't answer (no docker command, or the plugin fails).
+    # Get-ComposeVersion, or '' when Compose doesn't answer (no docker command, a docker that cannot run, or the plugin fails).
     # Other exceptions are programming errors and propagate: preflight is the one that reports a missing Compose.
     [CmdletBinding()]
     [OutputType([string])]
@@ -70,7 +70,7 @@ function Get-ComposeVersionOrEmpty {
     try {
         Get-ComposeVersion
     }
-    catch [System.InvalidOperationException], [System.Management.Automation.CommandNotFoundException] {
+    catch [System.InvalidOperationException], [System.Management.Automation.CommandNotFoundException], [System.Management.Automation.ApplicationFailedException] {
         ''
     }
 }

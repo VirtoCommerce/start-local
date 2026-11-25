@@ -216,6 +216,37 @@ function Get-FreeRedisDatabase {
     $null
 }
 
+function Open-StackRegistryLock {
+    # The exclusive lock that serializes the platform stacks' starts against one services folder (P15): each reads the
+    # registry, picks the lowest free Redis database and registers it, and two at once would pick the same one. It is
+    # <services folder>/stacks/.lock opened with no sharing, which the operating system frees when the holder dies, a
+    # killed start included. A held lock is retried -Attempts times, -DelayMilliseconds apart. Returns the open
+    # FileStream: the caller disposes it once the registration is written. Throws InvalidOperationException when
+    # another start still holds it. It creates stacks/, so the caller checks first that the folder is a services stack.
+    [CmdletBinding()]
+    [OutputType([System.IO.FileStream])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$ServicesFolder,
+        [ValidateRange(1, 1000)][int]$Attempts = 20,
+        [ValidateRange(0, 60000)][int]$DelayMilliseconds = 250
+    )
+
+    $stacksFolder = Join-Path $ServicesFolder 'stacks'
+    $null = New-Item -ItemType Directory -Path $stacksFolder -Force
+    $path = Join-Path $stacksFolder '.lock'
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            return [System.IO.File]::Open($path, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        }
+        catch [System.IO.IOException] {
+            if ($attempt -lt $Attempts) {
+                Start-Sleep -Milliseconds $DelayMilliseconds
+            }
+        }
+    }
+    throw [System.InvalidOperationException]::new("another start is registering a stack in $ServicesFolder; try again")
+}
+
 function Get-IsolationConflicts {
     # The S9 clashes of $Registration with the other registered stacks and with the services stack's volume prefix, one
     # message per clash. A stale entry and the registration of the same project are skipped, so start run again doesn't

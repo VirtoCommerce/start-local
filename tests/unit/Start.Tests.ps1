@@ -385,6 +385,21 @@ Describe 'Start' -Tag 'Unit' {
     }
 
     Context 'stop.ps1' {
+        # Review Focus 6: only a services or platform folder refuses an older Compose; a standalone one stops as before.
+        It 'stops a standalone stack on a Compose older than 2.24.6' {
+            $folder = New-StartFolder
+            Mock Invoke-DockerCompose { $global:LASTEXITCODE = 0 }
+            Mock Stop-SourcePlatform { $false }
+            Mock Get-ComposeVersion { '2.23.0' }
+
+            $global:LASTEXITCODE = 0
+            $null = & (Join-Path $folder 'stop.ps1') -solutionFolder $folder *>&1
+
+            $LASTEXITCODE | Should -Be 0
+            Should -Invoke Invoke-DockerCompose -Times 1 -Exactly -ParameterFilter { $args -contains 'down' }
+            Should -Invoke Get-ComposeVersion -Times 0
+        }
+
         It 'stops the source platform even when docker compose down fails' {
             $folder = New-StartFolder
             Mock Invoke-DockerCompose { $global:LASTEXITCODE = 1 }

@@ -1,5 +1,6 @@
 # start.ps1 end to end after the preflight, with the Docker, dotnet and platform calls mocked: the HTTPS path of a Docker
-# platform, the exit contract and the note of a skipped platform.
+# platform, the exit contract and the note of a skipped platform; and start.ps1 and stop.ps1 in the roles of a services
+# stack and of a platform stack (a scratch services folder with a platform folder beside it).
 BeforeAll {
     . "$PSScriptRoot/../../scripts/_init.ps1"
     . "$PSScriptRoot/../support/TestHelpers.ps1"
@@ -24,11 +25,79 @@ BeforeAll {
         Mock Stop-SourcePlatform { $false }
         Mock Sync-DevCertificate { $global:StartScriptCalls.Add("sync $VolumeName $ProjectName"); $false }
         Mock Test-DevCertificateTrusted { $true }
+        # The Compose of a platform stack's start (P19), the resolver (S11), the certificate check of start (S11: the mocked
+        # sync exports nothing) and the CA fingerprint, read in the folder the call runs in (S14).
+        Mock Get-ComposeVersion { '2.40.3' }
+        Mock Test-HostnameLoopback { $true }
+        Mock Test-DevCertificateCoversHostname { $true }
+        Mock Get-ElasticsearchCaFingerprint { $global:StartScriptCalls.Add("fingerprint $((Get-Location).ProviderPath)"); 'ab' * 32 }
         Mock Invoke-RestMethod { [pscustomobject]@{ installedModules = @(1..3 | ForEach-Object { [pscustomobject]@{ id = "Module$_"; version = '3.0.0' } }) } } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/systeminfo' }
         Mock Invoke-RestMethod { } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/errors' }
         Mock Invoke-RestMethod { [pscustomobject]@{ succeeded = $true } } -ParameterFilter { "$Uri" -like '*/users/admin/resetpassword' }
         Mock Invoke-RestMethod { [pscustomobject]@{ id = 'notification-1' } } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
         Mock Invoke-RestMethod { [pscustomobject]@{ notifyEvents = [pscustomobject]@{ errorCount = 0; finished = '2026-11-10T00:00:00Z' } } } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
+    }
+
+    $script:ServicesFiles = @(
+        'docker-compose.yml', 'docker-compose/services-network.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/services-database.yml',
+        'docker-compose/elasticsearch.yml', 'docker-compose/services-elasticsearch.yml', 'docker-compose/redis.yml', 'docker-compose/services-redis.yml'
+    )
+    $script:TenantFiles = @(
+        'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/https.yml', 'docker-compose/shared-elasticsearch.yml',
+        'docker-compose/shared-redis.yml', 'docker-compose/platform.yml', 'docker-compose/frontend.yml'
+    )
+    $script:StackRoots = [System.Collections.Generic.List[string]]::new()
+
+    # A services folder "svc" and a platform folder "tenant" beside it, each with the payload (start.ps1, stop.ps1 and the
+    # compose files) and the .env of New-SharedStackFixture. The services stack is started already (the P5 keys are set,
+    # unless -ServicesEnv blanks them); the tenant has the S9 values of its project (-PlatformEnv overrides them).
+    function script:New-StartStacks {
+        param([string[]]$ServicesFiles = $script:ServicesFiles, [string[]]$PlatformFiles = $script:TenantFiles, [hashtable]$PlatformEnv = @{}, [hashtable]$ServicesEnv = @{})
+
+        $servicesValues = @{ COMPOSE_PROJECT_NAME = 'svc'; SERVICES_NETWORK_NAME = 'svc-shared'; SERVICES_CERTS_VOLUME = 'svc_certs' }
+        foreach ($key in $ServicesEnv.Keys) { $servicesValues[$key] = $ServicesEnv[$key] }
+        $platformValues = @{
+            COMPOSE_PROJECT_NAME = 'tenant'
+            PLATFORM_HOSTNAME    = 'tenant.dev.internal'
+            DB_NAME              = 'VirtoCommerce_tenant'
+            SEARCH_SCOPE         = 'tenant'
+            REDIS_CHANNEL        = 'VirtoCommerceChannel-tenant'
+            PLATFORM_PORT        = '8091'
+        }
+        foreach ($key in $PlatformEnv.Keys) { $platformValues[$key] = $PlatformEnv[$key] }
+        $fixture = New-SharedStackFixture $ServicesFiles $PlatformFiles $platformValues $servicesValues
+        $script:StackRoots.Add($fixture.Root)
+        $tenantFolder = Join-Path $fixture.Root 'tenant'
+        Move-Item -LiteralPath $fixture.PlatformFolder -Destination $tenantFolder
+        foreach ($folder in $fixture.ServicesFolder, $tenantFolder) {
+            Copy-Payload -Root (Get-TestRepositoryRoot) -Destination $folder
+        }
+        [pscustomobject]@{ Root = $fixture.Root; ServicesFolder = $fixture.ServicesFolder; PlatformFolder = $tenantFolder }
+    }
+
+    # Registers a stack $Name (its folder exists) in the services folder, with the given Redis database.
+    function script:Add-StartRegistration {
+        param([string]$ServicesFolder, [string]$Name, [int]$RedisDatabase = 0)
+
+        $folder = Join-Path (Split-Path -Parent $ServicesFolder) $Name
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        $table = @{
+            COMPOSE_PROJECT_NAME = $Name; PLATFORM_HOSTNAME = "$Name.dev.internal"; DB_NAME = "VirtoCommerce_$Name"; SEARCH_SCOPE = $Name
+            REDIS_CHANNEL = "VirtoCommerceChannel-$Name"; REDIS_DATABASE = [string]$RedisDatabase; PLATFORM_PORT = '9000'; FRONTEND_PORT = '9443'; VOLUME_PREFIX = $Name
+        }
+        Write-StackRegistration $ServicesFolder (New-StackRegistration $table ([string[]]@('docker-compose/shared-redis.yml')) $folder $Name)
+        $folder
+    }
+
+    function script:Invoke-StopScript {
+        param([Parameter(Mandatory)][string]$Folder, [switch]$IgnoreStacks)
+        $global:LASTEXITCODE = 0
+        $arguments = @{ solutionFolder = $Folder }
+        if ($IgnoreStacks) {
+            $arguments['ignoreStacks'] = $true
+        }
+        $output = & (Join-Path $Folder 'stop.ps1') @arguments *>&1 | Out-String
+        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
     }
 
     function script:Invoke-StartScript {
@@ -48,6 +117,9 @@ BeforeAll {
 
 AfterAll {
     Remove-Variable -Name StartScriptCalls -Scope Global -ErrorAction Ignore
+    foreach ($root in $script:StackRoots) {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Ignore
+    }
 }
 
 Describe 'start.ps1' -Tag 'Unit' {
@@ -353,5 +425,499 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike '*command:           dotnet VirtoCommerce.Platform.Web.dll*'
             Should -Invoke Start-SourcePlatform -Times 0
         }
+    }
+}
+
+Describe 'start.ps1 in a services stack' -Tag 'Unit' {
+    BeforeEach {
+        Mock-StartScriptPlatform
+    }
+
+    It 'runs up, waits for no platform, and writes the network name and the certificates volume (P5, P13, P17)' {
+        $stacks = New-StartStacks -ServicesEnv @{ SERVICES_NETWORK_NAME = ''; SERVICES_CERTS_VOLUME = '' }
+
+        $run = Invoke-StartScript $stacks.ServicesFolder
+
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        @($global:StartScriptCalls) | Should -Be @('compose up -d --remove-orphans')
+        Should -Invoke Watch-Url-Up -Times 0
+        Should -Invoke Get-AuthToken -Times 0
+        Should -Invoke Sync-DevCertificate -Times 0
+        Should -Invoke Test-DevCertificateTrusted -Times 0
+        $document = Read-EnvFile (Join-Path $stacks.ServicesFolder '.env')
+        Get-EnvValue -Document $document -Key 'SERVICES_NETWORK_NAME' | Should -BeExactly 'svc-shared'
+        Get-EnvValue -Document $document -Key 'SERVICES_CERTS_VOLUME' | Should -BeExactly 'svc_certs'
+        $run.Output | Should -Not -BeLike '*Platform *'
+        $run.Output | Should -BeLike '*Elasticsearch*https://localhost:9200*'
+    }
+
+    It 'leaves SERVICES_NETWORK_NAME empty when the preflight fails, and starts nothing (P17)' {
+        $stacks = New-StartStacks -ServicesEnv @{ SERVICES_NETWORK_NAME = ''; SERVICES_CERTS_VOLUME = '' }
+        Mock Invoke-Preflight { [string[]]@('something is wrong') }
+
+        $run = Invoke-StartScript $stacks.ServicesFolder
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeLike '*something is wrong*'
+        $document = Read-EnvFile (Join-Path $stacks.ServicesFolder '.env')
+        Get-EnvValue -Document $document -Key 'SERVICES_NETWORK_NAME' | Should -BeNullOrEmpty
+        Get-EnvValue -Document $document -Key 'SERVICES_CERTS_VOLUME' | Should -BeNullOrEmpty
+        Should -Invoke Invoke-DockerCompose -Times 0
+    }
+
+    It 'passes the role and the stack folder to the preflight' {
+        $stacks = New-StartStacks
+
+        (Invoke-StartScript $stacks.ServicesFolder).ExitCode | Should -Be 0
+
+        Should -Invoke Invoke-Preflight -Times 1 -Exactly -ParameterFilter { $EnvValues['STACK_ROLE'] -ceq 'services' -and $SolutionFolder -ceq $stacks.ServicesFolder -and $ComposeFiles -ccontains 'docker-compose/services-network.yml' }
+    }
+}
+
+Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
+    BeforeEach {
+        Mock-StartScriptPlatform
+    }
+
+    It 'writes COMPOSE_PROJECT_NAME and the isolation keys, registers, syncs into the services volume labelled with the services project, and prints the public URL' {
+        $stacks = New-StartStacks -PlatformEnv @{ COMPOSE_PROJECT_NAME = ''; PLATFORM_HOSTNAME = ''; DB_NAME = ''; SEARCH_SCOPE = ''; REDIS_CHANNEL = '' }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        @($global:StartScriptCalls) | Should -Be @('sync svc_certs svc', 'compose up -d --remove-orphans')
+        $document = Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')
+        Get-EnvValue -Document $document -Key 'COMPOSE_PROJECT_NAME' | Should -BeExactly 'tenant'
+        Get-EnvValue -Document $document -Key 'DB_NAME' | Should -BeExactly 'VirtoCommerce_tenant'
+        Get-EnvValue -Document $document -Key 'PLATFORM_HOSTNAME' | Should -BeExactly 'tenant.dev.internal'
+        Get-EnvValue -Document $document -Key 'COMPOSE_FILE' | Should -BeLike '../services/docker-compose.yml;docker-compose.yml;*docker-compose/shared-network.yml;*'
+        $registrations = Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder
+        $registrations.Count | Should -Be 1
+        $registrations[0].project | Should -BeExactly 'tenant'
+        $registrations[0].folder | Should -BeExactly $stacks.PlatformFolder
+        $run.Output | Should -BeLike '*Platform       https://tenant.dev.internal:8091*'
+        Should -Invoke Watch-Url-Up -Times 1 -Exactly -ParameterFilter { $ApiUrl -ceq 'https://localhost:8091' }
+        Should -Invoke Test-DevCertificateCoversHostname -Times 1 -Exactly -ParameterFilter { $Hostname -ceq 'tenant.dev.internal' -and $CertificatePath -ceq (Join-Path $stacks.PlatformFolder 'backend/certs/localhost.pem') }
+    }
+
+    It 'gives an empty REDIS_DATABASE the lowest free index of the registry, and registers that index' {
+        $stacks = New-StartStacks -PlatformEnv @{ REDIS_DATABASE = '' }
+        $null = Add-StartRegistration $stacks.ServicesFolder 'mgmt' 0
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        Get-EnvValue -Document (Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')) -Key 'REDIS_DATABASE' | Should -BeExactly '1'
+        $registration = (Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder) | Where-Object { $_.project -ceq 'tenant' }
+        $registration.redisDatabase | Should -Be 1
+        # The preflight read the same index as the one registered.
+        Should -Invoke Invoke-Preflight -Times 1 -Exactly -ParameterFilter { $EnvValues['REDIS_DATABASE'] -ceq '1' }
+    }
+
+    It 'keeps a REDIS_DATABASE that is set, and fills none for a stack without Redis' -ForEach @(
+        @{ Label = 'set'; Files = $null; Value = '7'; Expected = '7' }
+        @{ Label = 'no Redis'; Files = @('docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/platform.yml'); Value = ''; Expected = '' }
+    ) {
+        $files = if ($Files) { $Files } else { $script:TenantFiles }
+        $stacks = New-StartStacks -PlatformFiles $files -PlatformEnv @{ REDIS_DATABASE = $Value }
+        $null = Add-StartRegistration $stacks.ServicesFolder 'mgmt' 0
+
+        (Invoke-StartScript $stacks.PlatformFolder).ExitCode | Should -Be 0
+
+        Get-EnvValue -Document (Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')) -Key 'REDIS_DATABASE' | Should -BeExactly $Expected
+    }
+
+    It 'leaves a full registry to the preflight: no index is written, and the preflight is asked' {
+        $stacks = New-StartStacks -PlatformEnv @{ REDIS_DATABASE = '' }
+        foreach ($index in 0..15) { $null = Add-StartRegistration $stacks.ServicesFolder "other$index" $index }
+        Mock Invoke-Preflight { [string[]]@('All 16 Redis databases of the services stack are used') }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeLike '*All 16 Redis databases*'
+        Get-EnvValue -Document (Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')) -Key 'REDIS_DATABASE' | Should -BeNullOrEmpty
+        Should -Invoke Invoke-Preflight -Times 1 -Exactly
+    }
+
+    It 'registers nothing and starts nothing when the preflight fails, and does not write .env' {
+        $stacks = New-StartStacks -PlatformEnv @{ COMPOSE_PROJECT_NAME = ''; REDIS_DATABASE = '' }
+        Mock Invoke-Preflight { [string[]]@('the services stack is not running') }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 1
+        $registrations = Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder
+        $registrations.Count | Should -Be 0
+        $document = Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')
+        Get-EnvValue -Document $document -Key 'COMPOSE_PROJECT_NAME' | Should -BeNullOrEmpty
+        Get-EnvValue -Document $document -Key 'REDIS_DATABASE' | Should -BeNullOrEmpty
+        Should -Invoke Invoke-DockerCompose -Times 0
+        Should -Invoke Sync-DevCertificate -Times 0
+    }
+
+    It 'registers again on a second start: the stack is not its own conflict' {
+        $stacks = New-StartStacks -PlatformEnv @{ REDIS_DATABASE = '' }
+
+        (Invoke-StartScript $stacks.PlatformFolder).ExitCode | Should -Be 0
+        (Invoke-StartScript $stacks.PlatformFolder).ExitCode | Should -Be 0
+
+        $registrations = Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder
+        $registrations.Count | Should -Be 1
+        $registrations[0].redisDatabase | Should -Be 0
+        Get-EnvValue -Document (Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')) -Key 'REDIS_DATABASE' | Should -BeExactly '0'
+    }
+
+    It 'refuses with the lock message while another start holds the registry, and registers nothing' {
+        $stacks = New-StartStacks -PlatformEnv @{ REDIS_DATABASE = '' }
+        $held = Open-StackRegistryLock -ServicesFolder $stacks.ServicesFolder
+        try {
+            $run = Invoke-StartScript $stacks.PlatformFolder
+        }
+        finally {
+            $held.Dispose()
+        }
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeLike "*another start is registering a stack in $($stacks.ServicesFolder); try again*"
+        Should -Invoke Invoke-DockerCompose -Times 0
+        $registrations = Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder
+        $registrations.Count | Should -Be 0
+    }
+
+    It 'releases the lock when it is done, and when it fails after taking it' {
+        $stacks = New-StartStacks
+        (Invoke-StartScript $stacks.PlatformFolder).ExitCode | Should -Be 0
+        $again = Open-StackRegistryLock -ServicesFolder $stacks.ServicesFolder -Attempts 1
+        $again.Dispose()
+
+        Mock Invoke-Preflight { [string[]]@('broken') }
+        (Invoke-StartScript $stacks.PlatformFolder).ExitCode | Should -Be 1
+        $afterFailure = Open-StackRegistryLock -ServicesFolder $stacks.ServicesFolder -Attempts 1
+        $afterFailure.Dispose()
+    }
+
+    It 'stops with the certificate message when the exported certificate does not cover the name (S11), after the sync and before up' {
+        $stacks = New-StartStacks
+        Mock Test-DevCertificateCoversHostname { $false }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeLike '*does not cover PLATFORM_HOSTNAME tenant.dev.internal*dotnet dev-certs https --clean, then dotnet dev-certs https --trust*'
+        @($global:StartScriptCalls) | Should -Be @('sync svc_certs svc')
+    }
+
+    It 'does not look at the certificate in HTTP mode' {
+        $stacks = New-StartStacks -ServicesFiles ($script:ServicesFiles | Where-Object { $_ -ne 'docker-compose/https.yml' }) -PlatformFiles ($script:TenantFiles | Where-Object { $_ -ne 'docker-compose/https.yml' })
+
+        (Invoke-StartScript $stacks.PlatformFolder).ExitCode | Should -Be 0
+
+        Should -Invoke Sync-DevCertificate -Times 0
+        Should -Invoke Test-DevCertificateCoversHostname -Times 0
+    }
+
+    It 'prints the warnings of the preflight, and the hosts line again at the end, when the name does not resolve here' {
+        $stacks = New-StartStacks
+        Mock Test-HostnameLoopback { $false }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        $run.Output | Should -BeLike '*tenant.dev.internal does not resolve to this machine*127.0.0.1 tenant.dev.internal*'
+        ($run.Output -split '127.0.0.1 tenant.dev.internal').Count | Should -Be 3
+    }
+
+    It 'points the Elasticsearch CA copy at the services folder, where es-setup runs' {
+        $stacks = New-StartStacks
+        Mock Test-DevCertificateTrusted { $false }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        $run.Output | Should -BeLike "*copy it out of the setup container first (in the services folder, $($stacks.ServicesFolder)):*docker compose cp es-setup:*"
+    }
+
+    It 'prints no hosts line when the name resolves here' {
+        $stacks = New-StartStacks
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.Output | Should -Not -BeLike '*127.0.0.1 tenant.dev.internal*'
+    }
+
+    Context 'a platform from source' {
+        BeforeEach {
+            $script:SourceFolder = New-PrebuiltPlatformFolder
+            $script:NoStorefront = @('docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/https.yml', 'docker-compose/shared-elasticsearch.yml', 'docker-compose/shared-redis.yml')
+            Mock Get-DockerBridgeBindAddress { '172.17.0.1' }
+        }
+
+        It 'skips up when no Docker service is listed (P12), and starts the platform from source' {
+            $stacks = New-StartStacks -PlatformFiles $script:NoStorefront -PlatformEnv @{ PLATFORM_SOURCE_PATH = $script:SourceFolder }
+
+            $run = Invoke-StartScript $stacks.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            Should -Invoke Invoke-DockerCompose -Times 0 -ParameterFilter { $args -contains 'up' }
+            Should -Invoke Start-SourcePlatform -Times 1 -Exactly
+            $run.Output | Should -BeLike '*Platform       https://tenant.dev.internal:8091*'
+        }
+
+        It 'reads the CA fingerprint in the services folder (S14), and settles the settings on the merged values' {
+            $stacks = New-StartStacks -PlatformFiles $script:NoStorefront -PlatformEnv @{ PLATFORM_SOURCE_PATH = $script:SourceFolder; REDIS_DATABASE = '3' }
+
+            $run = Invoke-StartScript $stacks.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:StartScriptCalls) | Should -Contain "fingerprint $($stacks.ServicesFolder)"
+            Should -Invoke Get-ElasticsearchCaFingerprint -Times 1 -Exactly
+            (Get-Location).ProviderPath | Should -Not -Be $stacks.ServicesFolder
+            $settings = Get-Content -LiteralPath (Join-Path $script:SourceFolder 'VirtoCommerce.Platform.Web.settings.json') -Raw | ConvertFrom-Json
+            $servicesPassword = Get-EnvValue -Document (Read-EnvFile (Join-Path $stacks.ServicesFolder '.env')) -Key 'DB_PASSWORD'
+            $settings.ConnectionStrings.VirtoCommerce | Should -BeLike "*Password=$servicesPassword;*Database=VirtoCommerce_tenant"
+            $settings.Search.ElasticSearch8.CertificateFingerprint | Should -Be ('ab' * 32)
+            $settings.Search.Scope | Should -BeExactly 'tenant'
+            $settings.ConnectionStrings.RedisConnectionString | Should -BeLike '*defaultDatabase=3'
+            $settings.Assets.FileSystem.PublicUrl | Should -BeExactly 'https://tenant.dev.internal:8091/assets/'
+        }
+
+        It 'listens on the Docker bridge too, with no storefront listed (S8)' {
+            $stacks = New-StartStacks -PlatformFiles $script:NoStorefront -PlatformEnv @{ PLATFORM_SOURCE_PATH = $script:SourceFolder }
+
+            (Invoke-StartScript $stacks.PlatformFolder).ExitCode | Should -Be 0
+
+            Should -Invoke Get-DockerBridgeBindAddress -Times 1 -Exactly
+            $settings = Get-Content -LiteralPath (Join-Path $script:SourceFolder 'VirtoCommerce.Platform.Web.settings.json') -Raw | ConvertFrom-Json
+            $settings.Kestrel.Endpoints.Bridge.Url | Should -Be 'https://172.17.0.1:8091'
+        }
+    }
+
+    Context 'the Compose version (P19)' {
+        It 'lists platform-shared-alias.yml on Compose <Version>: <Listed>' -ForEach @(
+            @{ Version = '5.7.1'; Listed = $true }
+            @{ Version = '2.40.3'; Listed = $false }
+        ) {
+            $stacks = New-StartStacks
+            Mock Get-ComposeVersion { $Version }.GetNewClosure()
+
+            $run = Invoke-StartScript $stacks.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $files = Get-EnvComposeFiles (Read-EnvFile (Join-Path $stacks.PlatformFolder '.env'))
+            ($files -ccontains 'docker-compose/platform-shared-alias.yml') | Should -Be $Listed
+        }
+    }
+
+    Context 'the generated compose files' {
+        It 'lists and writes platform-peers.yml and platform-extra-ca.yml for the Docker platform, after the preflight' {
+            $authority = Join-Path $TestDrive 'local-ca.crt'
+            Set-Content -LiteralPath $authority -Value 'x'
+            $stacks = New-StartStacks -PlatformEnv @{ PEER_PLATFORMS_FROM_SOURCE = 'mgmt.dev.internal'; EXTRA_CA_CERTS = $authority }
+            Mock Invoke-Preflight { $global:StartScriptCalls.Add("preflight peers:$(Test-Path -LiteralPath (Join-Path $stacks.PlatformFolder 'docker-compose/platform-peers.yml'))") }
+
+            $run = Invoke-StartScript $stacks.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:StartScriptCalls) | Should -Contain 'preflight peers:False'
+            $files = Get-EnvComposeFiles (Read-EnvFile (Join-Path $stacks.PlatformFolder '.env'))
+            $files | Should -Contain 'docker-compose/platform-peers.yml'
+            $files | Should -Contain 'docker-compose/platform-extra-ca.yml'
+            Get-Content -LiteralPath (Join-Path $stacks.PlatformFolder 'docker-compose/platform-peers.yml') -Raw | Should -BeLike '*mgmt.dev.internal:host-gateway*'
+            # An HTTPS platform stack with Elasticsearch keeps the services Elasticsearch CA in SSL_CERT_DIR.
+            Get-Content -LiteralPath (Join-Path $stacks.PlatformFolder 'docker-compose/platform-extra-ca.yml') -Raw | Should -BeLike '*SSL_CERT_DIR=/etc/ssl/certs:/certs/ca:/usr/local/share/start-local-ca*'
+        }
+
+        It 'removes both again, and unlists them, when the keys are cleared' {
+            $stacks = New-StartStacks
+            Set-Content -LiteralPath (Join-Path $stacks.PlatformFolder 'docker-compose/platform-peers.yml') -Value 'services: {}'
+            Set-Content -LiteralPath (Join-Path $stacks.PlatformFolder 'docker-compose/platform-extra-ca.yml') -Value 'services: {}'
+
+            (Invoke-StartScript $stacks.PlatformFolder).ExitCode | Should -Be 0
+
+            Join-Path $stacks.PlatformFolder 'docker-compose/platform-peers.yml' | Should -Not -Exist
+            Join-Path $stacks.PlatformFolder 'docker-compose/platform-extra-ca.yml' | Should -Not -Exist
+        }
+    }
+}
+
+Describe 'start.ps1 in a standalone stack with EXTRA_CA_CERTS' -Tag 'Unit' {
+    BeforeEach {
+        Mock-StartScriptPlatform
+    }
+
+    It 'writes platform-extra-ca.yml and keeps the stack''s own Elasticsearch CA when it uses HTTPS and Elasticsearch' {
+        $authority = Join-Path $TestDrive 'standalone-ca.crt'
+        Set-Content -LiteralPath $authority -Value 'x'
+        $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/elasticsearch.yml' -Values @{ EXTRA_CA_CERTS = $authority }
+
+        $run = Invoke-StartScript $folder
+
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        (Get-EnvComposeFiles (Read-EnvFile (Join-Path $folder '.env'))) | Should -Contain 'docker-compose/platform-extra-ca.yml'
+        Get-Content -LiteralPath (Join-Path $folder 'docker-compose/platform-extra-ca.yml') -Raw | Should -BeLike '*SSL_CERT_DIR=/etc/ssl/certs:/certs/ca:/usr/local/share/start-local-ca*'
+    }
+
+    It 'asks Compose for no version: only a platform stack lists a file that needs one' {
+        $folder = New-TestSolutionFolder
+
+        (Invoke-StartScript $folder).ExitCode | Should -Be 0
+
+        Should -Invoke Get-ComposeVersion -Times 0
+    }
+}
+
+Describe 'stop.ps1 in a stack role' -Tag 'Unit' {
+    BeforeEach {
+        Mock Invoke-DockerCompose { $global:StartScriptCalls.Add("compose $($args -join ' ')"); $global:LASTEXITCODE = 0 }
+        $global:StartScriptCalls = [System.Collections.Generic.List[string]]::new()
+        Mock Stop-SourcePlatform { $global:StartScriptCalls.Add('stop-source'); $false }
+        Mock Get-ComposeVersion { '2.40.3' }
+        Mock Get-RunningStackProjects { [string[]]@() }
+    }
+
+    Context 'a services stack (S12)' {
+        It 'refuses while a registered stack runs, naming it and its folder and the switch, and calls nothing' {
+            $stacks = New-StartStacks
+            $tenantFolder = Add-StartRegistration $stacks.ServicesFolder 'tenant'
+            Mock Get-RunningStackProjects { [string[]]@('tenant') }
+
+            $run = Invoke-StopScript $stacks.ServicesFolder
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike "*tenant ($tenantFolder)*-ignoreStacks*"
+            @($global:StartScriptCalls) | Should -HaveCount 0
+            Should -Invoke Get-RunningStackProjects -Times 1 -Exactly -ParameterFilter { @($Registrations | ForEach-Object { $_.project }) -ccontains 'tenant' }
+        }
+
+        It 'calls down with -ignoreStacks, and does not ask who runs' {
+            $stacks = New-StartStacks
+            $null = Add-StartRegistration $stacks.ServicesFolder 'tenant'
+            Mock Get-RunningStackProjects { [string[]]@('tenant') }
+
+            $run = Invoke-StopScript $stacks.ServicesFolder -IgnoreStacks
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:StartScriptCalls) | Should -Be @('stop-source', 'compose down --remove-orphans')
+            Should -Invoke Get-RunningStackProjects -Times 0
+        }
+
+        It 'calls down when no registered stack runs' {
+            $stacks = New-StartStacks
+            $null = Add-StartRegistration $stacks.ServicesFolder 'tenant'
+
+            $run = Invoke-StopScript $stacks.ServicesFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:StartScriptCalls) | Should -Contain 'compose down --remove-orphans'
+        }
+
+        It 'warns once about each stale registration (folder gone, or file unreadable), and still stops' {
+            $stacks = New-StartStacks
+            $goneFolder = Add-StartRegistration $stacks.ServicesFolder 'gone'
+            Remove-Item -LiteralPath $goneFolder -Recurse -Force
+            $stacksFolder = Join-Path $stacks.ServicesFolder 'stacks'
+            $brokenFile = Join-Path $stacksFolder 'broken.json'
+            Set-Content -LiteralPath $brokenFile -Value 'not json'
+
+            $run = Invoke-StopScript $stacks.ServicesFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            ([regex]::Matches($run.Output, 'stale', 'IgnoreCase')).Count | Should -Be 2 -Because $run.Output
+            $run.Output | Should -BeLike "*gone*$goneFolder*"
+            $run.Output | Should -BeLike "*$brokenFile*"
+            @($global:StartScriptCalls) | Should -Contain 'compose down --remove-orphans'
+            # Stop still asks who runs, once; Get-RunningStackProjects itself skips a stale entry (SharedServices.Tests.ps1).
+            Should -Invoke Get-RunningStackProjects -Times 1 -Exactly
+        }
+
+        It 'prints no stale warning for a registration whose folder exists' {
+            $stacks = New-StartStacks
+            $null = Add-StartRegistration $stacks.ServicesFolder 'tenant'
+
+            $run = Invoke-StopScript $stacks.ServicesFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -Not -BeLike '*stale*'
+        }
+
+        It 'exits 1 when Docker cannot tell who runs, and calls nothing' {
+            $stacks = New-StartStacks
+            $null = Add-StartRegistration $stacks.ServicesFolder 'tenant'
+            Mock Get-RunningStackProjects { throw [System.InvalidOperationException]::new("'docker container ls' failed: daemon is down") }
+
+            $run = Invoke-StopScript $stacks.ServicesFolder
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*daemon is down*'
+            @($global:StartScriptCalls) | Should -HaveCount 0
+        }
+    }
+
+    Context 'a platform stack' {
+        It 'brings its project down' {
+            $stacks = New-StartStacks
+
+            $run = Invoke-StopScript $stacks.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:StartScriptCalls) | Should -Be @('stop-source', 'compose down --remove-orphans')
+            Should -Invoke Get-RunningStackProjects -Times 0
+        }
+
+        # Review Focus 5: without COMPOSE_PROJECT_NAME the project takes the services folder's name, and down would stop it.
+        # A fake docker first on PATH pins "calls nothing" for the helpers that call docker directly too.
+        It 'exits 1 and calls nothing when .env has no COMPOSE_PROJECT_NAME (Review Focus 5)' -Skip:$IsWindows {
+            $stacks = New-StartStacks -PlatformEnv @{ COMPOSE_PROJECT_NAME = '' }
+            $bin = Join-Path $TestDrive "fake-docker-$([guid]::NewGuid().ToString('N'))"
+            $log = New-FakeCommand $bin 'docker'
+            $previousPath = $env:PATH
+            $env:PATH = "$bin$([System.IO.Path]::PathSeparator)$previousPath"
+            try {
+                $run = Invoke-StopScript $stacks.PlatformFolder
+            }
+            finally {
+                $env:PATH = $previousPath
+            }
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*COMPOSE_PROJECT_NAME is empty in .env*'
+            @($global:StartScriptCalls) | Should -HaveCount 0
+            @(Get-FakeCommandCalls $log) | Should -HaveCount 0
+            Should -Invoke Stop-SourcePlatform -Times 0
+        }
+
+        # Review Focus 6: an older Compose reads the platform folder as the services project.
+        It 'exits 1 naming 2.24.6 and runs no docker compose command on Compose 2.23.0 (Review Focus 6)' -Skip:$IsWindows {
+            $stacks = New-StartStacks
+            Mock Get-ComposeVersion { '2.23.0' }
+            $bin = Join-Path $TestDrive "fake-docker-$([guid]::NewGuid().ToString('N'))"
+            $log = New-FakeCommand $bin 'docker'
+            $previousPath = $env:PATH
+            $env:PATH = "$bin$([System.IO.Path]::PathSeparator)$previousPath"
+            try {
+                $run = Invoke-StopScript $stacks.PlatformFolder
+            }
+            finally {
+                $env:PATH = $previousPath
+            }
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*Docker Compose 2.23.0 is too old for a platform stack: 2.24.6 or later is required*'
+            @($global:StartScriptCalls) | Should -HaveCount 0
+            @(Get-FakeCommandCalls $log) | Should -HaveCount 0
+        }
+    }
+
+    It 'refuses a services stack on an older Compose too, before it asks who runs' {
+        $stacks = New-StartStacks
+        Mock Get-ComposeVersion { '2.23.0' }
+
+        $run = Invoke-StopScript $stacks.ServicesFolder
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeLike '*too old for a services stack*2.24.6*'
+        Should -Invoke Get-RunningStackProjects -Times 0
+        @($global:StartScriptCalls) | Should -HaveCount 0
     }
 }

@@ -242,6 +242,22 @@ Describe 'Preflight' -Tag 'Unit' {
 
             Get-DockerDaemonError | Should -Match 'not installed'
         }
+
+        It 'returns the reason, and does not throw, when docker exists but cannot run' -Skip:$IsWindows {
+            $originalPath = $env:PATH
+            $brokenDocker = Join-Path $TestDrive 'docker'
+            try {
+                # An executable file the OS cannot start: PowerShell throws ApplicationFailedException.
+                Set-Content -LiteralPath $brokenDocker -Value 'not an executable' -NoNewline
+                & chmod +x $brokenDocker
+                $env:PATH = $TestDrive
+
+                Get-DockerDaemonError | Should -Match "docker.*failed to run"
+            }
+            finally {
+                $env:PATH = $originalPath
+            }
+        }
     }
 
     Context 'Get-ProjectPublishedPorts' {
@@ -678,6 +694,33 @@ Describe 'Preflight' -Tag 'Unit' {
             $errors = Invoke-Preflight -EnvValues $values -ComposeFiles (New-PreflightFiles) -NonInteractive $false
 
             @($errors).Count | Should -Be 0
+        }
+    }
+
+    Context 'Invoke-Preflight with a docker that cannot run' {
+        BeforeEach {
+            # Neither the version nor the daemon check is mocked: both run the real docker file.
+            Mock Get-ProjectPublishedPorts { [int[]]@() }
+            Mock Test-PortInUse { $false }
+        }
+
+        It 'reports Compose as unavailable and Docker as unreachable, without throwing' -Skip:$IsWindows {
+            $originalPath = $env:PATH
+            $brokenDocker = Join-Path $TestDrive 'docker'
+            try {
+                # An executable file the OS cannot start: PowerShell throws ApplicationFailedException.
+                Set-Content -LiteralPath $brokenDocker -Value 'not an executable' -NoNewline
+                & chmod +x $brokenDocker
+                $env:PATH = $TestDrive
+
+                { $script:errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true } | Should -Not -Throw
+            }
+            finally {
+                $env:PATH = $originalPath
+            }
+
+            ($script:errors -join "`n") | Should -Match "'docker compose' \(the Compose plugin\) is not available"
+            ($script:errors -join "`n") | Should -Match 'Docker is not reachable'
         }
     }
 

@@ -367,3 +367,55 @@ Describe 'StackRegistry' -Tag 'Unit' {
         }
     }
 }
+
+Describe 'Open-StackRegistryLock' -Tag 'Unit' {
+    BeforeEach {
+        Mock Start-Sleep { }
+        $script:ServicesFolder = New-StackFolder "services-$([guid]::NewGuid().ToString('N'))"
+    }
+
+    It 'takes the lock in stacks/.lock of the services folder, creating the folder, and a second taker is refused with the message while it is held' {
+        $held = Open-StackRegistryLock -ServicesFolder $script:ServicesFolder
+        try {
+            Join-Path $script:ServicesFolder 'stacks/.lock' | Should -Exist
+
+            { Open-StackRegistryLock -ServicesFolder $script:ServicesFolder -Attempts 3 } |
+                Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage "another start is registering a stack in $($script:ServicesFolder); try again"
+            # It retried by count, with a pause between the attempts, and not once.
+            Should -Invoke Start-Sleep -Times 2 -Exactly
+        }
+        finally {
+            $held.Dispose()
+        }
+    }
+
+    It 'can be taken again once the holder released it' {
+        $first = Open-StackRegistryLock -ServicesFolder $script:ServicesFolder
+        $first.Dispose()
+
+        $second = Open-StackRegistryLock -ServicesFolder $script:ServicesFolder
+        $second.Dispose()
+    }
+
+    It 'is not a registration: the registry reads nothing from the lock file' {
+        $held = Open-StackRegistryLock -ServicesFolder $script:ServicesFolder
+        try {
+            # Assigned first: the registry returns its array wrapped (unary comma), and the assignment unwraps it.
+            $registrations = Get-StackRegistrations -ServicesFolder $script:ServicesFolder
+            $registrations.Count | Should -Be 0
+        }
+        finally {
+            $held.Dispose()
+        }
+    }
+
+    It 'gets the lock on a later attempt when the holder lets go meanwhile' {
+        $script:Held = Open-StackRegistryLock -ServicesFolder $script:ServicesFolder
+        Mock Start-Sleep { $script:Held.Dispose() }
+
+        $taken = Open-StackRegistryLock -ServicesFolder $script:ServicesFolder -Attempts 3
+        $taken.Dispose()
+
+        Should -Invoke Start-Sleep -Times 1 -Exactly
+    }
+}

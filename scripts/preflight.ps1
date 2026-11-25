@@ -24,7 +24,13 @@ function Get-DockerDaemonError {
     if (-not (Test-DockerCommand)) {
         return "the 'docker' command is not installed"
     }
-    $output = & docker info --format '{{.ServerVersion}}' 2>&1
+    try {
+        $output = & docker info --format '{{.ServerVersion}}' 2>&1
+    }
+    catch [System.Management.Automation.ApplicationFailedException] {
+        # A docker file the OS cannot start: the reason is the answer, not a raw exception.
+        return $_.Exception.Message
+    }
     if ($LASTEXITCODE -eq 0) {
         return $null
     }
@@ -411,7 +417,7 @@ function Invoke-Preflight {
                 $errors.Add("Docker Compose $composeVersion is too old: $($script:ComposeMinimumVersion) or later is required. Update Docker Desktop, or install the Compose plugin v$($script:ComposeMinimumVersion)+ (https://docs.docker.com/compose/install/).")
             }
         }
-        catch [System.InvalidOperationException] {
+        catch [System.InvalidOperationException], [System.Management.Automation.ApplicationFailedException] {
             $errors.Add("'docker compose' (the Compose plugin) is not available: $($_.Exception.Message) Install Docker with Compose $($script:ComposeMinimumVersion) or later (https://docs.docker.com/compose/install/).")
         }
         $dockerError = Get-DockerDaemonError
