@@ -155,6 +155,138 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
         }
     }
 
+    # P13, P14, P16, P17: a platform stack takes its first list from its services stack; a services stack asks for no channel
+    # and no vc-build.
+    Context 'stack roles' {
+        BeforeAll {
+            $script:ServicesFiles = @(
+                'docker-compose.yml', 'docker-compose/services-network.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/services-database.yml',
+                'docker-compose/elasticsearch.yml', 'docker-compose/services-elasticsearch.yml', 'docker-compose/redis.yml', 'docker-compose/services-redis.yml'
+            )
+            $script:RoleRoots = [System.Collections.Generic.List[string]]::new()
+
+            # A started services stack "services" with a platform folder "platform" beside it, whose .env holds the two lines
+            # the user wrote: the role and the services folder.
+            function script:New-PlatformInstallFolder {
+                param([string]$EnvText = "STACK_ROLE=platform`nSERVICES_FOLDER=../services`n")
+                $fixture = New-SharedStackFixture $script:ServicesFiles @('docker-compose/platform.yml')
+                $script:RoleRoots.Add($fixture.Root)
+                Set-Content -LiteralPath (Join-Path $fixture.PlatformFolder '.env') -Value $EnvText -NoNewline
+                $fixture
+            }
+        }
+
+        AfterAll {
+            foreach ($root in $script:RoleRoots) {
+                Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It 'writes a platform .env no secret and no services-owned key, and a COMPOSE_FILE that follows the services stack' {
+            $fixture = New-PlatformInstallFolder
+
+            $result = Invoke-Install -Folder $fixture.PlatformFolder -Bound @{ releaseChannel = 'stable'; skipElasticsearch = [switch]$true; nonInteractive = $true }
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $values = Read-InstallEnv $fixture.PlatformFolder
+            foreach ($key in Get-ServicesOwnedKeys) {
+                $values.Contains($key) | Should -BeFalse -Because "$key belongs to the services stack"
+            }
+            $values['COMPOSE_PROJECT_NAME'] | Should -BeExactly 'platform'
+            $values['DB_NAME'] | Should -BeExactly 'VirtoCommerce_platform'
+            $files = Get-ComposeFileList $values['COMPOSE_FILE']
+            $files[0] | Should -BeExactly '../services/docker-compose.yml'
+            $files | Should -Contain 'docker-compose/platform.yml'
+            $files | Should -Contain 'docker-compose/frontend.yml'
+            $files | Should -Contain 'docker-compose/shared-redis.yml'
+            $files | Should -Not -Contain 'docker-compose/shared-elasticsearch.yml'
+        }
+
+        It 'asks a platform stack no database provider, and still leaves its services-owned keys out' {
+            $fixture = New-PlatformInstallFolder
+            Mock Read-Host { '' }
+
+            $result = Invoke-Install -Folder $fixture.PlatformFolder -Bound @{ releaseChannel = 'stable' } -NonInteractive $false
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            Should -Invoke Read-Host -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Database provider*' }
+            $values = Read-InstallEnv $fixture.PlatformFolder
+            (Get-ComposeFileList $values['COMPOSE_FILE']) | Should -Contain 'docker-compose/shared-postgres.yml'
+            foreach ($key in Get-ServicesOwnedKeys) {
+                $values.Contains($key) | Should -BeFalse -Because "$key belongs to the services stack"
+            }
+        }
+
+        It 'still asks a platform stack for its release channel' {
+            $fixture = New-PlatformInstallFolder
+
+            $result = Invoke-Install -Folder $fixture.PlatformFolder -Bound @{ nonInteractive = $true }
+
+            $result.ExitCode | Should -Be 1
+            $result.Output | Should -Match 'RELEASE_CHANNEL'
+            $result.Output | Should -Not -Match 'COMPOSE_FILE'
+        }
+
+        It 'keeps a platform stack''s list empty and warns that a switch could not be applied when its services folder is no services stack' {
+            $fixture = New-PlatformInstallFolder "STACK_ROLE=platform`nSERVICES_FOLDER=../nowhere`n"
+
+            $result = Invoke-Install -Folder $fixture.PlatformFolder -Bound @{ releaseChannel = 'stable'; skipRedis = [switch]$true; nonInteractive = $true }
+
+            $result.Output | Should -Match 'COMPOSE_FILE is empty'
+            (Read-InstallEnv $fixture.PlatformFolder)['COMPOSE_FILE'] | Should -BeNullOrEmpty
+        }
+
+        It 'installs a services stack with the project name, the secrets and no network name' {
+            $folder = New-InstallFolder
+            $null = New-Item -ItemType Directory -Path $folder
+            Set-Content -LiteralPath (Join-Path $folder '.env') -Value "STACK_ROLE=services`n" -NoNewline
+
+            $result = Invoke-Install -Folder $folder -Bound @{ dbProvider = 'postgres'; nonInteractive = $true }
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $values = Read-InstallEnv $folder
+            $values['COMPOSE_PROJECT_NAME'] | Should -Not -BeNullOrEmpty
+            $values['DB_PASSWORD'] | Should -Match '^[A-Za-z0-9]{16}$'
+            $values['SERVICES_NETWORK_NAME'] | Should -BeNullOrEmpty
+            $values['SERVICES_CERTS_VOLUME'] | Should -BeNullOrEmpty
+            $values['COMPOSE_FILE'] | Should -Match 'docker-compose/services-network\.yml'
+        }
+
+        It 'asks a services stack for no release channel and updates no vc-build' {
+            $folder = New-InstallFolder
+            $null = New-Item -ItemType Directory -Path $folder
+            Set-Content -LiteralPath (Join-Path $folder '.env') -Value "STACK_ROLE=services`n" -NoNewline
+            Mock Read-Host { '1' } -ParameterFilter { $Prompt -like 'Database provider*' }
+            Mock Read-Host { '' }
+
+            $result = Invoke-Install -Folder $folder -Bound @{ nonInteractive = $false } -NonInteractive $false
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            Should -Invoke Read-Host -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Release channel*' }
+            Should -Invoke Read-Host -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Update vc-build*' }
+            Should -Invoke Update-VcBuildTool -Times 0 -Exactly
+            Should -Invoke Invoke-SolutionBuild -Times 1 -Exactly
+            (Read-InstallEnv $folder)['RELEASE_CHANNEL'] | Should -BeNullOrEmpty
+        }
+
+        It 'still updates vc-build for a platform stack' {
+            $fixture = New-PlatformInstallFolder
+
+            $null = Invoke-Install -Folder $fixture.PlatformFolder -Bound @{ releaseChannel = 'stable'; nonInteractive = $true }
+
+            Should -Invoke Update-VcBuildTool -Times 1 -Exactly
+        }
+
+        It 'fails with a message that names STACK_ROLE when its value is not a role' {
+            $folder = New-InstallFolder
+            $null = New-Item -ItemType Directory -Path $folder
+            Set-Content -LiteralPath (Join-Path $folder '.env') -Value "STACK_ROLE=Platform`n" -NoNewline
+
+            { Invoke-Install -Folder $folder -Bound $script:DefaultOptions } | Should -Throw -ExpectedMessage '*STACK_ROLE*'
+            Should -Invoke Invoke-SolutionBuild -Times 0 -Exactly
+        }
+    }
+
     Context 'layout-1 folder' {
         BeforeEach {
             $null = New-Item -ItemType Directory -Path $folder

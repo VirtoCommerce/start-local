@@ -7,8 +7,12 @@ BeforeAll {
     # A solution folder for a Docker platform in HTTP mode, without a storefront (no frontend download), whose start.ps1
     # records its bound parameters into start.json next to it and exits with the code in start-exit-code.
     function script:New-BuildFolder {
-        param([hashtable]$Values = @{}, [int]$StartExitCode = 0)
-        $folder = New-TestSolutionFolder -Values $Values
+        param([hashtable]$Values = @{}, [int]$StartExitCode = 0, [string[]]$ComposeFiles)
+        $folderArguments = @{ Values = $Values }
+        if ($ComposeFiles) {
+            $folderArguments['ComposeFiles'] = $ComposeFiles
+        }
+        $folder = New-TestSolutionFolder @folderArguments
         Set-Content -LiteralPath (Join-Path $folder 'start-exit-code') -Value $StartExitCode
         Set-Content -LiteralPath (Join-Path $folder 'start.ps1') -Value @'
 param([string]$solutionFolder, [switch]$installSampleData, [switch]$nonInteractive, [Parameter(ValueFromRemainingArguments)]$rest)
@@ -269,6 +273,132 @@ Describe 'build.ps1' -Tag 'Unit' -Skip:$IsWindows {
 
             $run.ExitCode | Should -Be 0 -Because $run.Output
             @(Get-FakeCommandCalls $script:VcBuildLog)[0] | Should -BeLike 'install -v 16 *'
+        }
+    }
+
+    # P13, P14, P16: a services stack builds nothing and goes to "Start now?"; a platform stack's first list comes from its services stack.
+    Context 'stack roles' {
+        BeforeAll {
+            $script:ServicesFiles = @(
+                'docker-compose.yml', 'docker-compose/services-network.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/services-database.yml',
+                'docker-compose/elasticsearch.yml', 'docker-compose/services-elasticsearch.yml', 'docker-compose/redis.yml', 'docker-compose/services-redis.yml'
+            )
+            $script:RoleRoots = [System.Collections.Generic.List[string]]::new()
+
+            # A started services stack "services" and a platform stack "platform" beside it, whose COMPOSE_FILE is empty (the
+            # first run). The platform folder gets the payload, with its start.ps1 replaced by the recording stub.
+            function script:New-PlatformBuildFolder {
+                param([hashtable]$PlatformEnv = @{})
+                $values = @{ COMPOSE_FILE = ''; RELEASE_CHANNEL = 'stable' } + $PlatformEnv
+                $fixture = New-SharedStackFixture $script:ServicesFiles @('docker-compose/platform.yml') $values
+                $script:RoleRoots.Add($fixture.Root)
+                Copy-Payload -Root (Get-TestRepositoryRoot) -Destination $fixture.PlatformFolder
+                Set-Content -LiteralPath (Join-Path $fixture.PlatformFolder 'start.ps1') -Value @'
+param([string]$solutionFolder, [switch]$installSampleData, [switch]$nonInteractive, [Parameter(ValueFromRemainingArguments)]$rest)
+$PSBoundParameters | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'start.json')
+'@
+                $fixture
+            }
+        }
+
+        AfterAll {
+            foreach ($root in $script:RoleRoots) {
+                Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        BeforeEach {
+            Mock Export-DevCertificate { throw 'a services stack exports no certificate' }
+        }
+
+        It 'builds a services stack nothing: no channel check, no vc-build, no image, no certificate, then it starts' {
+            $folder = New-BuildFolder -ComposeFiles $script:ServicesFiles -Values @{ STACK_ROLE = 'services'; RELEASE_CHANNEL = 'not-a-channel' }
+
+            $run = Invoke-BuildScript $folder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            Get-FakeCommandCalls $script:VcBuildLog | Should -HaveCount 0
+            Get-FakeCommandCalls $script:DockerLog | Should -HaveCount 0
+            Should -Invoke Save-PlatformDockerfile -Times 0
+            Should -Invoke Get-StableJson -Times 0
+            Should -Invoke Export-DevCertificate -Times 0
+            Join-Path $folder 'start.json' | Should -Exist
+        }
+
+        It 'fills the project name of a services stack and never writes its network names' {
+            $folder = New-BuildFolder -ComposeFiles $script:ServicesFiles -Values @{ STACK_ROLE = 'services'; RELEASE_CHANNEL = '' }
+
+            $run = Invoke-BuildScript $folder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $table = Get-EnvTable -Document (Read-EnvFile (Join-Path $folder '.env'))
+            $table['COMPOSE_PROJECT_NAME'] | Should -Not -BeNullOrEmpty
+            $table['SERVICES_NETWORK_NAME'] | Should -BeNullOrEmpty
+        }
+
+        It 'does not start a services stack when the answer to "Start now?" is no' {
+            Mock Test-NonInteractive { $false }
+            Mock Read-Host { 'n' } -ParameterFilter { $Prompt -like 'Start now*' }
+            $folder = New-BuildFolder -ComposeFiles $script:ServicesFiles -Values @{ STACK_ROLE = 'services'; RELEASE_CHANNEL = '' }
+            $previousPath = $env:PATH
+            $env:PATH = "$script:FakeBin$([System.IO.Path]::PathSeparator)$previousPath"
+            try {
+                $null = & (Join-Path $folder 'build.ps1') -solutionFolder $folder *>&1
+            }
+            finally {
+                $env:PATH = $previousPath
+            }
+
+            Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like 'Start now*' }
+            Join-Path $folder 'start.json' | Should -Not -Exist
+        }
+
+        It 'fills a platform stack''s empty COMPOSE_FILE from its services stack before the build, and builds its image' {
+            $fixture = New-PlatformBuildFolder
+            Mock Get-BundleFrontendUrl { 'https://example.test/frontend.zip' }
+            Mock Invoke-FileDownload { }
+            Mock Expand-Archive { }
+            # The services stack lists https.yml, so the platform stack's list does too: unlike a services stack, it exports.
+            Mock Export-DevCertificate { $true }
+
+            $run = Invoke-BuildScript $fixture.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $table = Get-EnvTable -Document (Read-EnvFile (Join-Path $fixture.PlatformFolder '.env'))
+            $files = Get-ComposeFileList $table['COMPOSE_FILE']
+            $files[0] | Should -BeExactly '../services/docker-compose.yml'
+            $files | Should -Contain 'docker-compose/platform.yml'
+            $files | Should -Contain 'docker-compose/shared-elasticsearch.yml'
+            $table['COMPOSE_PROJECT_NAME'] | Should -BeExactly 'platform'
+            @(Get-FakeCommandCalls $script:VcBuildLog) | Should -HaveCount 1
+            @(Get-FakeCommandCalls $script:DockerLog | Where-Object { $_ -like 'build --no-cache -t vc-platform:platform-latest *' }) | Should -HaveCount 1
+            Should -Invoke Export-DevCertificate -Times 1 -Exactly
+        }
+
+        It 'exits 1 naming SERVICES_FOLDER when a platform stack''s COMPOSE_FILE stays empty: <Label>' -ForEach @(
+            @{ Label = 'no services folder set'; ServicesFolder = '' }
+            @{ Label = 'the folder is not a services stack'; ServicesFolder = '../elsewhere' }
+        ) {
+            $fixture = New-PlatformBuildFolder -PlatformEnv @{ SERVICES_FOLDER = $ServicesFolder }
+            $null = New-Item -ItemType Directory -Path (Join-Path $fixture.Root 'elsewhere')
+
+            $run = Invoke-BuildScript $fixture.PlatformFolder
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*SERVICES_FOLDER*'
+            Get-FakeCommandCalls $script:VcBuildLog | Should -HaveCount 0
+            Get-FakeCommandCalls $script:DockerLog | Should -HaveCount 0
+            Join-Path $fixture.PlatformFolder 'start.json' | Should -Not -Exist
+        }
+
+        It 'exits 1 with a message that names STACK_ROLE when its value is not a role' {
+            $folder = New-BuildFolder -Values @{ STACK_ROLE = 'Services' }
+
+            $run = Invoke-BuildScript $folder
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*STACK_ROLE*'
+            Get-FakeCommandCalls $script:VcBuildLog | Should -HaveCount 0
         }
     }
 

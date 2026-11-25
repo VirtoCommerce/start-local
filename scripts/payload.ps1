@@ -174,10 +174,12 @@ function Invoke-PayloadInstall {
     # COMPOSE_FILE and no DB_PROVIDER (R35); a layout-1 file never sets COMPOSE_FILE. A layout-2 file gets the keys it
     # lacks from .env.example (and the marker, when it had none), and no migration; its existing values, empty or not,
     # are kept here. Every other file without a marker is left to the migration below, untouched.
+    # A platform .env never gets a key the services stack owns (S5a, P2): Compose would let it override the services value.
     $document = Read-EnvFile -Path $envPath
     $unmarked = [string]::IsNullOrWhiteSpace((Get-EnvValue -Document $document -Key 'START_LOCAL_LAYOUT'))
     if ((Get-EnvLayout -Document $document) -ge 2) {
-        $added = Add-MissingEnvKeys -Document $document -Template (Read-EnvFile -Path $templatePath)
+        $notAdded = if ((Get-StackRole -EnvValues (Get-EnvTable -Document $document)) -ceq 'platform') { Get-ServicesOwnedKeys } else { @() }
+        $added = Add-MissingEnvKeys -Document $document -Template (Read-EnvFile -Path $templatePath) -ExcludeKeys $notAdded
         if ($unmarked) {
             Set-EnvValue -Document $document -Key 'START_LOCAL_LAYOUT' -Value '2'
         }
@@ -191,17 +193,24 @@ function Invoke-PayloadInstall {
     $mustBuild = $null -ne $migration -and $migration.Changes.Count -gt 0
     $document = Read-EnvFile -Path $envPath
 
-    # 4. Fill the empty secrets; filled ones are never rotated.
-    $filled = Update-EnvSecrets -Document $document -SecretKeys $script:SecretKeys
-    if ($filled.Count -gt 0) {
-        Write-Host "Generated $($filled -join ', ')" -ForegroundColor Green
+    # 4. Fill the empty secrets; filled ones are never rotated. A platform stack has none: the services stack owns them.
+    $role = Get-StackRole -EnvValues (Get-EnvTable -Document $document)
+    if ($role -cne 'platform') {
+        $filled = Update-EnvSecrets -Document $document -SecretKeys $script:SecretKeys
+        if ($filled.Count -gt 0) {
+            Write-Host "Generated $($filled -join ', ')" -ForegroundColor Green
+        }
     }
+    # The role's keys (P16): the project name, a platform stack's isolation keys and its first COMPOSE_FILE. A services
+    # stack's network names are not among them (P17): its first start writes those.
+    $null = Update-EnvForRole -Document $document -SolutionFolder $solutionPath -Template (Read-EnvFile -Path $templatePath)
 
     # 5. Apply the first-class parameters. With no COMPOSE_FILE yet and no -dbProvider, the switches that rewrite it
     # wait for the answer to the provider question (step 6); Update-EnvFromOptions cannot apply them to an empty list.
+    # A platform stack never waits: it has no provider question, and a list that is still empty has no services stack to follow.
     $composeSwitches = @('allowInsecureHttp') + @($script:SkipSwitchFeatures.Keys)
     $deferred = @{}
-    if ([string]::IsNullOrWhiteSpace((Get-EnvValue -Document $document -Key 'COMPOSE_FILE')) -and $options.Keys -notcontains 'dbProvider') {
+    if ($role -cne 'platform' -and [string]::IsNullOrWhiteSpace((Get-EnvValue -Document $document -Key 'COMPOSE_FILE')) -and $options.Keys -notcontains 'dbProvider') {
         foreach ($name in @($options.Keys | Where-Object { $composeSwitches -contains $_ })) {
             $deferred[$name] = $options[$name]
             $options.Remove($name)
@@ -224,8 +233,9 @@ function Invoke-PayloadInstall {
         return 1
     }
 
-    # 7. The per-run questions (C2); non-interactive runs take the defaults.
-    if (Read-YesNo -Prompt 'Update vc-build?' -Default $true -NonInteractive $NonInteractive) {
+    # 7. The per-run questions (C2); non-interactive runs take the defaults. A services stack builds nothing, so it needs
+    # no vc-build (P14).
+    if ($role -cne 'services' -and (Read-YesNo -Prompt 'Update vc-build?' -Default $true -NonInteractive $NonInteractive)) {
         if (-not (Update-VcBuildTool)) {
             if (Get-Command vc-build -CommandType Application, ExternalScript -ErrorAction Ignore) {
                 Write-Warning 'vc-build was not updated; continuing with the installed version.'
