@@ -18,6 +18,7 @@
 . "$PSScriptRoot/payload.ps1"
 . "$PSScriptRoot/docker-compose-helper.ps1"
 . "$PSScriptRoot/preflight.ps1"
+. "$PSScriptRoot/shared-services.ps1"
 . "$PSScriptRoot/auth-helper.ps1"
 . "$PSScriptRoot/watch-url-up.ps1"
 . "$PSScriptRoot/admin-password.ps1"

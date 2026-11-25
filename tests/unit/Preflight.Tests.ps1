@@ -99,6 +99,24 @@ Describe 'Preflight' -Tag 'Unit' {
             { Get-RequiredPorts -EnvValues (New-PreflightEnv @{ PLATFORM_PORT = 'abc' }) -ComposeFiles (New-PreflightFiles) } |
                 Should -Throw -ExceptionType ([System.FormatException]) -ExpectedMessage '*PLATFORM_PORT*'
         }
+
+        It 'skips the provider''s port in a platform stack: the services stack publishes it' {
+            $files = [string[]]@('../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/platform.yml', 'docker-compose/frontend.yml')
+            $values = New-PreflightEnv @{ STACK_ROLE = 'platform' }
+            $values.Remove('PGSQL_PORT')
+
+            $ports = Get-RequiredPorts -EnvValues $values -ComposeFiles $files
+
+            ($ports | ForEach-Object { $_.Key }) | Should -Be @('PLATFORM_PORT', 'FRONTEND_PORT')
+        }
+
+        It 'needs the servers'' ports and no platform port in a services stack (P13)' {
+            $files = [string[]]@('docker-compose.yml', 'docker-compose/services-network.yml', 'docker-compose/postgres.yml', 'docker-compose/elasticsearch.yml', 'docker-compose/kibana.yml', 'docker-compose/redis.yml')
+
+            $ports = Get-RequiredPorts -EnvValues (New-PreflightEnv @{ STACK_ROLE = 'services' }) -ComposeFiles $files
+
+            ($ports | ForEach-Object { $_.Key }) | Should -Be @('PGSQL_PORT', 'ES_PORT', 'KIBANA_PORT', 'REDIS_PORT')
+        }
     }
 
     Context 'Test-PortInUse' {
@@ -148,6 +166,22 @@ Describe 'Preflight' -Tag 'Unit' {
 
             ($source | Where-Object { $_.Name -eq 'Platform' }).Url | Should -Be 'http://localhost:8090'
             ($skipped | Where-Object { $_.Name -eq 'Platform' }).Url | Should -Be 'http://localhost:8090'
+        }
+
+        It 'lists neither Elasticsearch nor Kibana in a platform stack: the services stack publishes them' {
+            $files = [string[]]@('../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/shared-elasticsearch.yml', 'docker-compose/shared-redis.yml', 'docker-compose/platform.yml', 'docker-compose/frontend.yml')
+
+            $urls = Get-ServiceUrls -EnvValues (New-PreflightEnv @{ STACK_ROLE = 'platform' }) -ComposeFiles $files
+
+            ($urls | ForEach-Object { $_.Name }) | Should -Be @('Platform', 'Storefront')
+        }
+
+        It 'lists no platform in a services stack, and its Elasticsearch and Kibana' {
+            $files = [string[]]@('docker-compose.yml', 'docker-compose/services-network.yml', 'docker-compose/postgres.yml', 'docker-compose/elasticsearch.yml', 'docker-compose/kibana.yml', 'docker-compose/redis.yml')
+
+            $urls = Get-ServiceUrls -EnvValues (New-PreflightEnv @{ STACK_ROLE = 'services' }) -ComposeFiles $files
+
+            ($urls | ForEach-Object { $_.Name }) | Should -Be @('Elasticsearch', 'Kibana')
         }
     }
 
@@ -298,6 +332,25 @@ Describe 'Preflight' -Tag 'Unit' {
 
             @($ports).Count | Should -Be 0
         }
+
+        It 'asks Compose with the given project arguments instead of the current folder''s (a platform stack, P3)' {
+            $folder = Join-Path $TestDrive "ports-$([guid]::NewGuid().ToString('N'))"
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            Set-Content -LiteralPath (Join-Path $folder 'docker-compose.yml') -Value 'services: {}'
+            $script:dockerArguments = $null
+            function docker { $script:dockerArguments = $args; '{"Publishers":[{"PublishedPort":8091}]}'; $global:LASTEXITCODE = 0 }
+
+            Push-Location -LiteralPath $folder
+            try {
+                $ports = Get-ProjectPublishedPorts -ComposeFiles 'docker-compose.yml' -ProjectArguments '-p', 'tenant', '--project-directory', '/svc', '--env-file', '/svc/.env', '--env-file', '/tenant/.env'
+            }
+            finally {
+                Pop-Location
+            }
+
+            $ports | Should -Be @(8091)
+            ($script:dockerArguments -join ' ') | Should -BeExactly 'compose -p tenant --project-directory /svc --env-file /svc/.env --env-file /tenant/.env -f docker-compose.yml ps --format json'
+        }
     }
 
     Context 'Get-MissingSolutionImages' {
@@ -440,6 +493,15 @@ Describe 'Preflight' -Tag 'Unit' {
             $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true
 
             @($errors).Count | Should -Be 0
+        }
+
+        It 'reports a missing EXTRA_CA_CERTS file of a standalone stack, through the stack checks' {
+            $values = New-PreflightEnv @{ EXTRA_CA_CERTS = 'missing-ca.crt' }
+
+            $errors = Invoke-Preflight -EnvValues $values -ComposeFiles (New-PreflightFiles) -NonInteractive $true -SolutionFolder $TestDrive
+
+            @($errors).Count | Should -Be 1
+            $errors[0] | Should -BeLike '*EXTRA_CA_CERTS*missing-ca.crt*'
         }
 
         It 'reports an old Compose and names the minimum' {
@@ -616,6 +678,135 @@ Describe 'Preflight' -Tag 'Unit' {
             $errors = Invoke-Preflight -EnvValues $values -ComposeFiles (New-PreflightFiles) -NonInteractive $false
 
             @($errors).Count | Should -Be 0
+        }
+    }
+
+    Context 'Invoke-Preflight in a stack with a role' {
+        BeforeAll {
+            function script:New-RolePreflightStack {
+                # A services folder under the test drive, and the .env table and compose list of a platform stack beside it.
+                param([string]$ServicesEnvText = $null, [hashtable]$Override = @{})
+
+                $parent = Join-Path $TestDrive "role-$([guid]::NewGuid().ToString('N'))"
+                $servicesFolder = Join-Path $parent 'services'
+                $platformFolder = Join-Path $parent 'platform'
+                $null = New-Item -ItemType Directory -Path $servicesFolder, $platformFolder -Force
+                $servicesText = if ($ServicesEnvText) { $ServicesEnvText } else {
+                    "STACK_ROLE=services`nCOMPOSE_PROJECT_NAME=services`nCOMPOSE_FILE=docker-compose.yml;docker-compose/services-network.yml;docker-compose/postgres.yml`nSERVICES_NETWORK_NAME=services-shared"
+                }
+                Set-Content -LiteralPath (Join-Path $servicesFolder '.env') -Value $servicesText
+                $values = [ordered]@{
+                    STACK_ROLE           = 'platform'
+                    SERVICES_FOLDER      = $servicesFolder
+                    COMPOSE_PROJECT_NAME = 'tenant'
+                    PLATFORM_HOSTNAME    = 'tenant.dev.internal'
+                    DB_NAME              = 'VirtoCommerce_tenant'
+                    SEARCH_SCOPE         = 'tenant'
+                    REDIS_CHANNEL        = 'VirtoCommerceChannel-tenant'
+                    PLATFORM_PORT        = '8091'
+                    FRONTEND_PORT        = '444'
+                    VOLUME_PREFIX        = 'tenant'
+                }
+                foreach ($key in $Override.Keys) { $values[$key] = $Override[$key] }
+                [pscustomobject]@{
+                    Env            = $values
+                    Files          = [string[]]@('../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/platform.yml')
+                    Folder         = $platformFolder
+                    ServicesFolder = $servicesFolder
+                }
+            }
+        }
+
+        BeforeEach {
+            Mock Test-DockerCommand { $true }
+            Mock Get-DockerDaemonError { $null }
+            Mock Get-ComposeVersion { '2.40.3' }
+            Mock Get-ProjectPublishedPorts { [int[]]@() }
+            Mock Test-PortInUse { $false }
+            Mock Get-StackPreflightErrors { [string[]]@() }
+            Mock Get-MissingSolutionImages { [string[]]@() }
+        }
+
+        It 'turns an invalid STACK_ROLE into one message, without asking Docker (NonInteractive: <NonInteractive>)' -ForEach @(
+            @{ NonInteractive = $true }
+            @{ NonInteractive = $false }
+        ) {
+            $values = New-PreflightEnv @{ STACK_ROLE = 'Platform' }
+
+            $errors = Invoke-Preflight -EnvValues $values -ComposeFiles (New-PreflightFiles) -NonInteractive $NonInteractive -SolutionFolder $TestDrive
+
+            @($errors).Count | Should -Be 1
+            $errors[0] | Should -BeLike '*STACK_ROLE*'
+            Should -Invoke Get-DockerDaemonError -Times 0
+            Should -Invoke Get-StackPreflightErrors -Times 0
+        }
+
+        It 'names the services .env when its STACK_ROLE is invalid (NonInteractive: <NonInteractive>)' -ForEach @(
+            @{ NonInteractive = $true }
+            @{ NonInteractive = $false }
+        ) {
+            $stack = New-RolePreflightStack "STACK_ROLE=Services`nCOMPOSE_FILE=docker-compose.yml"
+
+            $errors = Invoke-Preflight -EnvValues $stack.Env -ComposeFiles $stack.Files -NonInteractive $NonInteractive -SolutionFolder $stack.Folder
+
+            @($errors).Count | Should -Be 1
+            $errors[0] | Should -BeLike "*$(Join-Path $stack.ServicesFolder '.env')*STACK_ROLE*"
+        }
+
+        It 'reports a bad PLATFORM_HOSTNAME before any Docker check' {
+            $stack = New-RolePreflightStack -Override @{ PLATFORM_HOSTNAME = 'Tenant' }
+
+            $errors = Invoke-Preflight -EnvValues $stack.Env -ComposeFiles $stack.Files -NonInteractive $true -SolutionFolder $stack.Folder
+
+            @($errors).Count | Should -Be 1
+            $errors[0] | Should -BeLike '*PLATFORM_HOSTNAME*'
+            Should -Invoke Get-DockerDaemonError -Times 0
+        }
+
+        It 'asks Compose for the platform stack''s own ports with the platform project arguments, and needs no provider port' {
+            $stack = New-RolePreflightStack
+
+            $errors = Invoke-Preflight -EnvValues $stack.Env -ComposeFiles $stack.Files -NonInteractive $true -ProjectName 'tenant' -SolutionFolder $stack.Folder
+
+            @($errors).Count | Should -Be 0
+            $expected = @('-p', 'tenant', '--project-directory', $stack.ServicesFolder, '--env-file', (Join-Path $stack.ServicesFolder '.env'), '--env-file', (Join-Path $stack.Folder '.env'))
+            Should -Invoke Get-ProjectPublishedPorts -Times 1 -ParameterFilter { ($ProjectArguments -join '|') -ceq ($expected -join '|') }
+            Should -Invoke Test-PortInUse -Times 0 -ParameterFilter { $Port -eq 5432 }
+            Should -Invoke Test-PortInUse -Times 1 -ParameterFilter { $Port -eq 8091 }
+        }
+
+        It 'takes the project name from .env when the caller passes none' {
+            $stack = New-RolePreflightStack
+
+            Invoke-Preflight -EnvValues $stack.Env -ComposeFiles $stack.Files -NonInteractive $true -SolutionFolder $stack.Folder | Out-Null
+
+            Should -Invoke Get-ProjectPublishedPorts -Times 1 -ParameterFilter { $ProjectArguments[1] -ceq 'tenant' }
+        }
+
+        It 'keeps the current folder''s project for a standalone stack' {
+            Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true | Out-Null
+
+            Should -Invoke Get-ProjectPublishedPorts -Times 1 -ParameterFilter { ($ProjectArguments -join ' ') -ceq '--project-directory .' }
+        }
+
+        It 'adds the stack''s errors after the port checks' {
+            Mock Get-StackPreflightErrors { [string[]]@('stack problem') }
+            Mock Test-PortInUse { $Port -eq 8090 }
+
+            $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true -ProjectName 'sl' -SolutionFolder $TestDrive
+
+            @($errors).Count | Should -Be 2
+            $errors[0] | Should -BeLike '*PLATFORM_PORT*already in use*'
+            $errors[1] | Should -BeExactly 'stack problem'
+            Should -Invoke Get-StackPreflightErrors -Times 1 -ParameterFilter { $ProjectName -ceq 'sl' -and $SolutionFolder -ceq $TestDrive -and -not $WithoutDocker }
+        }
+
+        It 'tells the stack checks that Docker is not there' {
+            Mock Get-DockerDaemonError { 'daemon down' }
+
+            Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true -SolutionFolder $TestDrive | Out-Null
+
+            Should -Invoke Get-StackPreflightErrors -Times 1 -ParameterFilter { $WithoutDocker }
         }
     }
 }

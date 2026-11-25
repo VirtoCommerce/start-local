@@ -31,18 +31,18 @@ function Get-DockerDaemonError {
     ConvertTo-NativeMessage $output "'docker info' failed with exit code $LASTEXITCODE"
 }
 
-function ConvertTo-PublishedPorts {
-    # The published host ports in `docker compose ps --format json` output: one JSON object per line
-    # (Compose 2.21 and later) or one JSON array (older).
+function ConvertFrom-ComposePsJson {
+    # The containers in `docker compose ps --format json` output: one JSON object per line (Compose 2.21 and later) or
+    # one JSON array (older). No output is no container.
     [CmdletBinding()]
-    [OutputType([int[]])]
+    [OutputType([pscustomobject[]])]
     param(
         [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Json
     )
 
     $text = ($Json | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n"
     if ([string]::IsNullOrWhiteSpace($text)) {
-        return , [int[]]@()
+        return , [pscustomobject[]]@()
     }
     $containers = if ($text.TrimStart().StartsWith('[')) {
         $text | ConvertFrom-Json
@@ -50,6 +50,18 @@ function ConvertTo-PublishedPorts {
     else {
         $text -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_ | ConvertFrom-Json }
     }
+    , [pscustomobject[]]@($containers)
+}
+
+function ConvertTo-PublishedPorts {
+    # The published host ports in `docker compose ps --format json` output.
+    [CmdletBinding()]
+    [OutputType([int[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Json
+    )
+
+    $containers = ConvertFrom-ComposePsJson -Json $Json
     $ports = foreach ($container in $containers) {
         foreach ($publisher in $container.Publishers) {
             if ([int]$publisher.PublishedPort -gt 0) {
@@ -67,10 +79,13 @@ function Get-ProjectPublishedPorts {
     # message when Compose cannot read the project, a listed file that is missing included. Compose reports that only
     # when .env sets no COMPOSE_PROJECT_NAME (the default): with a name, `ps` finds the containers by it without reading
     # the files, and a broken list surfaces at `up`.
+    # -ProjectArguments say which project and .env files the call reads: the current folder's by default, a platform
+    # stack's from Get-ComposeProjectArguments (P3).
     [CmdletBinding()]
     [OutputType([int[]])]
     param(
-        [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][string[]]$ComposeFiles
+        [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][string[]]$ComposeFiles,
+        [string[]]$ProjectArguments = @('--project-directory', '.')
     )
 
     # A generated file (platform-modules.yml, platform-peers.yml, platform-extra-ca.yml) may be missing: start writes it
@@ -85,7 +100,7 @@ function Get-ProjectPublishedPorts {
         return , [int[]]@()
     }
     # --project-directory: with -f alone, the folder of the first file decides which .env is read and the project name.
-    $output = & docker compose --project-directory . @fileArguments ps --format json 2>&1
+    $output = & docker compose @ProjectArguments @fileArguments ps --format json 2>&1
     $lines = @($output | Select-NativeStdout | ForEach-Object { [string]$_ })
     if ($LASTEXITCODE -ne 0) {
         $message = ConvertTo-NativeMessage @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }) ''
@@ -113,7 +128,8 @@ function Get-RequiredPorts {
 
     $required = [System.Collections.Generic.List[object]]::new()
     foreach ($entry in $script:PortCatalog) {
-        $needed = if ($entry.Provider) { $features.Provider -eq $entry.Provider }
+        # A platform stack's database is the services stack's: it publishes the port, and the platform needs none.
+        $needed = if ($entry.Provider) { $features.Provider -eq $entry.Provider -and -not $features.Shared }
         elseif ($entry.Key -eq 'PLATFORM_PORT') { $needsPlatformPort }
         else { $ComposeFiles -ccontains $entry.File }
         if (-not $needed) {
@@ -140,6 +156,9 @@ function Test-EnvValues {
     # Checks the .env values that would fail later, deep in startup, or silently differ between the scripts and Compose.
     # Returns one message per problem, naming the key and the rule; empty when all is well. -NonInteractive: the run
     # sets ADMIN_PASSWORD on the platform (C1), so its password rule applies; an interactive run only tries it.
+    # $EnvValues is the stack's own .env table, not the merged one a platform stack's Compose sees. The role's rules
+    # come first and alone (Test-StackRoleValues): the checks below read values the role shapes, so with a broken role
+    # their messages would mislead. -SolutionFolder (the current folder by default) resolves a relative SERVICES_FOLDER.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
@@ -148,13 +167,25 @@ function Test-EnvValues {
         [Parameter(Position = 2)][bool]$NonInteractive = $false,
         # The keys whose value as written references a variable (Get-EnvVariableKeys); when not given, the keys whose
         # value holds a '$'.
-        [string[]]$KeysWithVariables
+        [string[]]$KeysWithVariables,
+        [string]$SolutionFolder = (Get-Location).ProviderPath
     )
 
+    $roleErrors = Test-StackRoleValues -EnvValues $EnvValues -SolutionFolder $SolutionFolder
+    if ($roleErrors.Count -gt 0) {
+        return , [string[]]$roleErrors
+    }
     if ($null -eq $KeysWithVariables) {
         $KeysWithVariables = @($EnvValues.Keys | Where-Object { ([string]$EnvValues[$_]).Contains('$') })
     }
     $errors = [System.Collections.Generic.List[string]]::new()
+
+    # The generated hosts file (S8) takes each entry as <name>:host-gateway: a space or a ':' in a name breaks it.
+    foreach ($peer in (Get-PeerHostnames -Value ([string]$EnvValues['PEER_PLATFORMS_FROM_SOURCE']))) {
+        if ($peer -match '[\s:]') {
+            $errors.Add("PEER_PLATFORMS_FROM_SOURCE in .env lists '$peer', which is not a host name (no spaces, no port). List the PLATFORM_HOSTNAMEs of the platforms run from source, separated by ';'.")
+        }
+    }
 
     foreach ($key in $script:SecretKeys) {
         if ($KeysWithVariables -contains $key) {
@@ -222,7 +253,9 @@ function Test-EnvValues {
 }
 
 function Get-ServiceUrls {
-    # The URLs of the services a run makes available, as [pscustomobject]@{ Name; Url }. The platform is always listed.
+    # The URLs of the services a run makes available, as [pscustomobject]@{ Name; Url }. The platform is listed except in
+    # a services stack (P13); Elasticsearch and Kibana are not when the list is a platform stack's (the services stack
+    # publishes them). The host stays localhost in every role: the readiness probe doesn't depend on the hosts line (S19).
     [CmdletBinding()]
     [OutputType([pscustomobject[]])]
     param(
@@ -233,8 +266,14 @@ function Get-ServiceUrls {
     $features = Get-ComposeFeatures -ComposeFiles $ComposeFiles
     $scheme = if ($features.Https) { 'https' } else { 'http' }
 
-    # Every stack has a platform: in Docker, from source, or run by the user (skipped), always on PLATFORM_PORT.
-    $listed = @{ Platform = $true; Storefront = $features.Frontend; Elasticsearch = $features.Elasticsearch; Kibana = $features.Kibana }
+    # Every stack but a services stack has a platform: in Docker, from source, or run by the user (skipped), always on
+    # PLATFORM_PORT.
+    $listed = @{
+        Platform      = (Get-StackRole -EnvValues $EnvValues) -cne 'services'
+        Storefront    = $features.Frontend
+        Elasticsearch = $features.Elasticsearch -and -not $features.Shared
+        Kibana        = $features.Kibana -and -not $features.Shared
+    }
     $urls = foreach ($entry in @($script:PortCatalog | Where-Object { $_.Name })) {
         if ($listed[$entry.Name]) {
             $port = Get-EnvSettingValue -EnvValues $EnvValues -Key $entry.Key -Default (Get-PortDefault $entry.Key -Https $features.Https)
@@ -320,7 +359,8 @@ function Get-KibanaPasswordWarning {
 function Invoke-Preflight {
     # Runs the checks and returns the errors, each naming its fix; an empty array means go.
     # Run it in the solution folder: the published-ports query uses its Compose project. -ProjectName: also check that
-    # the images the folder builds exist.
+    # the images the folder builds exist. -SolutionFolder (the current folder by default) is the folder of $EnvValues,
+    # the stack's own .env table: a platform stack finds its services folder and its certificate from it.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
@@ -329,12 +369,22 @@ function Invoke-Preflight {
         [Parameter(Mandatory, Position = 2)][bool]$NonInteractive,
         [string]$ProjectName,
         # The keys whose value as written references a variable (Get-EnvVariableKeys).
-        [string[]]$KeysWithVariables
+        [string[]]$KeysWithVariables,
+        [string]$SolutionFolder = (Get-Location).ProviderPath
     )
+
+    # An invalid STACK_ROLE makes the role-aware code below throw: Test-EnvValues reports it, as the first and only message.
+    $isRoleValid = $true
+    try {
+        $null = Get-StackRole -EnvValues $EnvValues
+    }
+    catch [System.InvalidOperationException] {
+        $isRoleValid = $false
+    }
 
     # A required key left empty (for start: COMPOSE_FILE) is the cause: every other check would read the default list
     # start fills in for it and report misleading errors, so it is reported first and alone.
-    if ($NonInteractive) {
+    if ($NonInteractive -and $isRoleValid) {
         $missingKeys = Get-MissingRequiredKeys -EnvValues $EnvValues -ForStart
         if ($missingKeys.Count -gt 0) {
             return , [string[]]@($missingKeys | ForEach-Object { "$_ is empty in .env. Set it, or pass the matching parameter." })
@@ -342,7 +392,7 @@ function Invoke-Preflight {
     }
 
     # The other checks read these values; with a broken .env their results would mislead.
-    $valueErrors = Test-EnvValues -EnvValues $EnvValues -ComposeFiles $ComposeFiles -NonInteractive $NonInteractive -KeysWithVariables $KeysWithVariables
+    $valueErrors = Test-EnvValues -EnvValues $EnvValues -ComposeFiles $ComposeFiles -NonInteractive $NonInteractive -KeysWithVariables $KeysWithVariables -SolutionFolder $SolutionFolder
     if ($valueErrors.Count -gt 0) {
         return , [string[]]$valueErrors
     }
@@ -373,9 +423,15 @@ function Invoke-Preflight {
 
     $ownPorts = [int[]]@()
     $projectReadable = $true
+    # The Compose project of the stack: the caller's name, else COMPOSE_PROJECT_NAME of .env, else the folder's default.
+    $stackProjectName = if ($ProjectName) { $ProjectName }
+    elseif (-not [string]::IsNullOrWhiteSpace([string]$EnvValues['COMPOSE_PROJECT_NAME'])) { ([string]$EnvValues['COMPOSE_PROJECT_NAME']).Trim() }
+    else { Get-ComposeProjectName -FolderPath $SolutionFolder }
     if ($dockerRunning) {
+        # A platform stack's Compose project reads the services folder's .env too (P3): ask it the same way.
+        $projectArguments = Get-ComposeProjectArguments -EnvValues $EnvValues -SolutionFolder $SolutionFolder -ProjectName $stackProjectName
         try {
-            $ownPorts = Get-ProjectPublishedPorts -ComposeFiles $ComposeFiles
+            $ownPorts = Get-ProjectPublishedPorts -ComposeFiles $ComposeFiles -ProjectArguments $projectArguments
         }
         catch [System.InvalidOperationException] {
             # Without the project, its own ports look foreign: report Compose's reason instead of false port conflicts.
@@ -415,6 +471,11 @@ function Invoke-Preflight {
         if ($projectReadable -and (Test-PortInUse -Port $required.Port)) {
             $errors.Add("Port $($required.Port) ($($required.Key)) is already in use. Stop the program that uses it, or set another $($required.Key) in .env.")
         }
+    }
+
+    # The role's checks (services and platform stacks) and the CA files: after the ports, which they don't depend on.
+    foreach ($stackError in (Get-StackPreflightErrors -EnvValues $EnvValues -ComposeFiles $ComposeFiles -SolutionFolder $SolutionFolder -ProjectName $stackProjectName -WithoutDocker:(-not $dockerRunning))) {
+        $errors.Add($stackError)
     }
 
     $moduleSources = Get-ModuleSourceKind -Paths (Split-ModuleSourcePaths ([string]$EnvValues['MODULE_SOURCE_PATHS']))

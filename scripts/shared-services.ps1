@@ -1,0 +1,567 @@
+# Preflight for the stack roles (S9, S11, S17, S18, P3, P15): the .env rules of a platform stack, the checks of a services
+# stack and of a platform stack, and the helpers they ask Docker, the certificate and the resolver with.
+#
+# Loaded after preflight.ps1; Invoke-Preflight calls Get-StackPreflightErrors and Get-ComposeProjectArguments. Every
+# $EnvValues here is the stack's own .env table (what start reads), never the merged table Compose sees.
+
+# The services of a standalone stack's own servers (S18), and the suffixes of their data volumes.
+$script:StandaloneServerServices = @('vc-db', 'es', 'es-setup', 'kibana', 'redis')
+$script:StandaloneServerVolumeSuffixes = @('postgres_data', 'mysql_data', 'mssql_data', 'esdata01', 'redisdata')
+
+# S6: a single lower case label before .dev.internal, as the development certificate's wildcard covers one label.
+$script:PlatformHostnamePattern = '^[a-z0-9]([a-z0-9-]*[a-z0-9])?\.dev\.internal$'
+
+function Get-ComposeProjectArguments {
+    # The arguments that make `docker compose` read the stack's project (P3): a platform stack's project reads the
+    # services folder's .env as well as its own, and `--project-directory .` would load no services .env. Any other
+    # role: `--project-directory .`, the current folder. Throws InvalidOperationException for a platform stack with no
+    # SERVICES_FOLDER.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$SolutionFolder,
+        [Parameter(Mandatory, Position = 2)][string]$ProjectName
+    )
+
+    if ((Get-StackRole -EnvValues $EnvValues) -cne 'platform') {
+        return , [string[]]@('--project-directory', '.')
+    }
+    $servicesValue = ([string]$EnvValues['SERVICES_FOLDER']).Trim()
+    if (-not $servicesValue) {
+        throw [System.InvalidOperationException]::new('SERVICES_FOLDER is empty in .env: a platform stack needs the folder of its services stack.')
+    }
+    $servicesFolder = Resolve-ServicesFolder -Value $servicesValue -SolutionFolder $SolutionFolder
+    $platformFolder = [System.IO.Path]::TrimEndingDirectorySeparator($PSCmdlet.GetUnresolvedProviderPathFromPSPath($SolutionFolder))
+    , [string[]]@('-p', $ProjectName, '--project-directory', $servicesFolder, '--env-file', (Join-Path $servicesFolder '.env'), '--env-file', (Join-Path $platformFolder '.env'))
+}
+
+function Get-ServicesHealthProblems {
+    # What keeps the servers a platform stack needs from serving, as one message each: not running (`ps` lists running
+    # containers only), restarting or otherwise not 'running', unhealthy, or still starting. -Needs: vc-db, es, redis.
+    # Run `docker compose ps` in the services folder, so it reads that stack's own .env. Throws InvalidOperationException
+    # with Compose's message when Compose cannot list the containers.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$ServicesFolder,
+        [Parameter(Mandatory, Position = 1)][ValidateSet('vc-db', 'es', 'redis')][string[]]$Needs
+    )
+
+    Push-Location -LiteralPath $ServicesFolder
+    try {
+        $output = & docker compose ps --format json 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
+    if ($exitCode -ne 0) {
+        $message = ConvertTo-NativeMessage @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }) "exit code $exitCode"
+        throw [System.InvalidOperationException]::new("'docker compose ps' in the services folder '$ServicesFolder' failed: $message")
+    }
+    $containers = ConvertFrom-ComposePsJson -Json ([string[]]@($output | Select-NativeStdout | ForEach-Object { [string]$_ }))
+
+    $problems = foreach ($server in $Needs) {
+        $container = $containers | Where-Object { $_.Service -ceq $server } | Select-Object -First 1
+        if (-not $container) {
+            "The services stack's $server is not running. Start the services stack: run ./start.ps1 in '$ServicesFolder'."
+        }
+        elseif ($container.State -cne 'running') {
+            "The services stack's $server is $($container.State), not running. Start it: run ./start.ps1 in '$ServicesFolder', or see docker compose logs $server there."
+        }
+        elseif ($container.Health -cin 'unhealthy', 'starting') {
+            "The services stack's $server is $($container.Health). Wait for it to be healthy, or see docker compose logs $server in '$ServicesFolder'."
+        }
+    }
+    , [string[]]@($problems)
+}
+
+function Get-StandaloneServerLeftovers {
+    # The names of the project's own server containers (any state: vc-db, es, es-setup, kibana, redis, found by the
+    # Compose project label) and of the server volumes of the prefix, the leftovers of a standalone start (S18).
+    # Containers first, as Docker lists them; then volumes. Throws InvalidOperationException with Docker's message when
+    # Docker fails.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$VolumePrefix,
+        [Parameter(Mandatory, Position = 1)][string]$ProjectName
+    )
+
+    $output = & docker container ls --all --filter "label=com.docker.compose.project=$ProjectName" --format '{{json .}}' 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw [System.InvalidOperationException]::new("'docker container ls' failed: $(ConvertTo-NativeMessage @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }) "exit code $LASTEXITCODE")")
+    }
+    $containerNames = foreach ($line in @($output | Select-NativeStdout | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        $container = [string]$line | ConvertFrom-Json
+        # Labels is one text, 'key=value,key=value'.
+        $service = [regex]::Match([string]$container.Labels, '(^|,)com\.docker\.compose\.service=(?<service>[^,]+)').Groups['service'].Value
+        if ($service -cin $script:StandaloneServerServices) {
+            [string]$container.Names
+        }
+    }
+
+    $output = & docker volume ls --quiet --filter "name=${VolumePrefix}_" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw [System.InvalidOperationException]::new("'docker volume ls' failed: $(ConvertTo-NativeMessage @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }) "exit code $LASTEXITCODE")")
+    }
+    # Docker's name filter matches a part of the name: compare the whole name.
+    $existingVolumes = @($output | Select-NativeStdout | ForEach-Object { "$_".Trim() })
+    $volumeNames = $script:StandaloneServerVolumeSuffixes | ForEach-Object { "${VolumePrefix}_$_" } | Where-Object { $existingVolumes -ccontains $_ }
+
+    , [string[]]@(@($containerNames) + @($volumeNames))
+}
+
+function Get-CertificateDnsNames {
+    # The DNS names in a certificate's subject alternative names (none without that extension), read with the
+    # framework's X509SubjectAlternativeNameExtension (.NET 7 and later). Throws CryptographicException for a damaged one.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+    )
+
+    $extension = $Certificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' } | Select-Object -First 1
+    if (-not $extension) {
+        return , [string[]]@()
+    }
+    , [string[]]@([System.Security.Cryptography.X509Certificates.X509SubjectAlternativeNameExtension]::new($extension.RawData, $extension.Critical).EnumerateDnsNames())
+}
+
+function Test-CertificateCoversHostname {
+    # True when the certificate lists the host name as a DNS name: equal, or matched by a '*.' wildcard, which covers
+    # exactly one label. $false for a certificate with no subject alternative names, or a damaged one (S11).
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [Parameter(Mandatory, Position = 1)][string]$Hostname
+    )
+
+    try {
+        $dnsNames = Get-CertificateDnsNames -Certificate $Certificate
+    }
+    catch [System.Security.Cryptography.CryptographicException] {
+        return $false
+    }
+    foreach ($name in $dnsNames) {
+        if ($name -ieq $Hostname) {
+            return $true
+        }
+        if ($name.StartsWith('*.', [System.StringComparison]::Ordinal)) {
+            $suffix = $name.Substring(1)
+            if ($Hostname.EndsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $label = $Hostname.Substring(0, $Hostname.Length - $suffix.Length)
+                if ($label -and -not $label.Contains('.')) {
+                    return $true
+                }
+            }
+        }
+    }
+    $false
+}
+
+function Test-DevCertificateCoversHostname {
+    # True when the PEM certificate file lists the host name as a DNS name (Test-CertificateCoversHostname). $false for a
+    # file that is missing or holds no certificate (S11).
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$CertificatePath,
+        [Parameter(Mandatory, Position = 1)][string]$Hostname
+    )
+
+    try {
+        $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem([System.IO.File]::ReadAllText($CertificatePath))
+    }
+    catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.ArgumentException], [System.Security.Cryptography.CryptographicException] {
+        return $false
+    }
+    Test-CertificateCoversHostname -Certificate $certificate -Hostname $Hostname
+}
+
+function Get-CurrentDevCertificate {
+    # The certificate start will put in the stack: dotnet's current development certificate, exported into a temporary
+    # folder (Sync-DevCertificate exports the same way, after the preflight) and read, and the folder deleted. $null when
+    # there is nothing to read: no dotnet, or an export that fails or can't be read; Sync-DevCertificate reports those.
+    [CmdletBinding()]
+    [OutputType([System.Security.Cryptography.X509Certificates.X509Certificate2])]
+    param()
+
+    $staging = [System.IO.Directory]::CreateTempSubdirectory('start-local-certificate-').FullName
+    try {
+        if (Export-DevCertificate -Destination $staging) {
+            Get-DevCertificateFile $staging
+        }
+    }
+    catch [System.InvalidOperationException] {
+        $null
+    }
+    finally {
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction Ignore
+    }
+}
+
+function Test-HostnameLoopback {
+    # True when the name resolves, and every address it resolves to is a loopback one (S11).
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Hostname
+    )
+
+    try {
+        $addresses = [System.Net.Dns]::GetHostAddresses($Hostname)
+    }
+    catch [System.Net.Sockets.SocketException] {
+        return $false
+    }
+    $addresses.Count -gt 0 -and @($addresses | Where-Object { -not [System.Net.IPAddress]::IsLoopback($_) }).Count -eq 0
+}
+
+function Get-HostsLine {
+    # The hosts-file line that points the names at this machine.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string[]]$Hostnames
+    )
+
+    "127.0.0.1 $($Hostnames -join ' ')"
+}
+
+function Get-ServicesStackOrProblem {
+    # The services stack of a platform stack's SERVICES_FOLDER: [pscustomobject]@{ Folder; Info; Problem }. Info is
+    # Get-ServicesStackInfo's (null when the folder is no services stack); Problem names the services .env when it can't
+    # be read, for a STACK_ROLE or a COMPOSE_FILE that makes it throw.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$SolutionFolder
+    )
+
+    $folder = Resolve-ServicesFolder -Value ([string]$EnvValues['SERVICES_FOLDER']) -SolutionFolder $SolutionFolder
+    try {
+        [pscustomobject]@{ Folder = $folder; Info = (Get-ServicesStackInfo -ServicesFolder $folder); Problem = $null }
+    }
+    catch [System.InvalidOperationException] {
+        $problem = "The services stack's .env ($(Join-Path $folder '.env')) cannot be used: $($_.Exception.Message) Fix it there."
+        [pscustomobject]@{ Folder = $folder; Info = $null; Problem = $problem }
+    }
+}
+
+function Test-StackRoleValues {
+    # The .env rules of the stack's role, as one message per problem, each naming its key and its fix.
+    #   any:      STACK_ROLE is valid (Get-StackRole).
+    #   platform: SERVICES_FOLDER is set, and its stack can be read and lists a database provider; PLATFORM_HOSTNAME,
+    #             DB_NAME, SEARCH_SCOPE and REDIS_DATABASE have values the platform, Elasticsearch and Redis take; no key the
+    #             services stack owns is present, even empty, as it would override the services value (P2). A services
+    #             folder that is missing or no services stack is the stack check's message (Get-StackPreflightErrors).
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$SolutionFolder
+    )
+
+    try {
+        $role = Get-StackRole -EnvValues $EnvValues
+    }
+    catch [System.InvalidOperationException] {
+        return , [string[]]@($_.Exception.Message)
+    }
+    if ($role -cne 'platform') {
+        return , [string[]]@()
+    }
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $valueOf = { param([string]$Key) ([string]$EnvValues[$Key]).Trim() }
+
+    $servicesValue = & $valueOf 'SERVICES_FOLDER'
+    if (-not $servicesValue) {
+        $errors.Add('SERVICES_FOLDER is empty in .env. Set it to the folder of the services stack, absolute or relative to this folder.')
+    }
+    else {
+        $services = Get-ServicesStackOrProblem -EnvValues $EnvValues -SolutionFolder $SolutionFolder
+        if ($services.Problem) {
+            $errors.Add($services.Problem)
+        }
+        # Task 3: a services stack with no provider has no list for the platform stack to follow.
+        elseif ($services.Info -and -not $services.Info.Features.Provider) {
+            $errors.Add("The services stack in '$($services.Folder)' lists no database in its COMPOSE_FILE, so a platform stack has none to follow. Add one of $(($script:DbProviders | ForEach-Object { Get-ComposeFileName "$_.yml" }) -join ', ') to COMPOSE_FILE in its .env.")
+        }
+    }
+
+    $hostname = & $valueOf 'PLATFORM_HOSTNAME'
+    if ($hostname -cnotmatch $script:PlatformHostnamePattern) {
+        $errors.Add("PLATFORM_HOSTNAME in .env is '$hostname'; it must be one lower case label before .dev.internal (letters, digits and '-', not starting or ending with '-'), for example tenant.dev.internal. The development certificate's wildcard covers one label. Change it.")
+    }
+    $databaseName = & $valueOf 'DB_NAME'
+    if ($databaseName -notmatch '^[A-Za-z0-9_]+$') {
+        $errors.Add("DB_NAME in .env is '$databaseName'; it must be letters, digits and '_' (the database of this platform), for example VirtoCommerce_tenant. Change it: an empty one would name the standalone database.")
+    }
+    $searchScope = & $valueOf 'SEARCH_SCOPE'
+    if ($searchScope -cnotmatch '^[a-z0-9][a-z0-9_-]*$') {
+        $errors.Add("SEARCH_SCOPE in .env is '$searchScope'; it must start with a lower case letter or digit, then lower case letters, digits, '_' and '-' (Elasticsearch lowercases index names). Change it.")
+    }
+    $redisDatabase = & $valueOf 'REDIS_DATABASE'
+    $index = 0
+    if ($redisDatabase -and (-not [int]::TryParse($redisDatabase, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$index) -or $index -gt 15)) {
+        $errors.Add("REDIS_DATABASE in .env is '$redisDatabase'; it must be a whole number from 0 to 15, or empty to take the lowest free one. Change it.")
+    }
+
+    $ownedKeys = Get-ServicesOwnedKeys
+    foreach ($key in @($EnvValues.Keys | Where-Object { $ownedKeys -ccontains $_ })) {
+        $errors.Add("$key in .env would override the services stack's value of the same name. Remove it from this .env: the services stack owns it.")
+    }
+    , $errors.ToArray()
+}
+
+function Get-ExtraCaErrors {
+    # An EXTRA_CA_CERTS entry that is not an existing file (S13), a relative one against the solution folder.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$SolutionFolder
+    )
+
+    $plan = Get-ExtraCaMountPlan -Value ([string]$EnvValues['EXTRA_CA_CERTS']) -BaseDirectory $SolutionFolder
+    $errors = foreach ($mount in $plan) {
+        if (-not (Test-Path -LiteralPath $mount.Source -PathType Leaf)) {
+            "EXTRA_CA_CERTS in .env names '$($mount.Source)', which is not a file. Fix the path, or remove the entry."
+        }
+    }
+    , [string[]]@($errors)
+}
+
+function Get-StandaloneLeftoverErrors {
+    # S18: one message per server container or volume of a standalone start that the stack's folder still holds, or one
+    # message when Docker cannot tell. The volume prefix is VOLUME_PREFIX, else the project name.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$ProjectName
+    )
+
+    $volumePrefix = ([string]$EnvValues['VOLUME_PREFIX']).Trim()
+    if (-not $volumePrefix) { $volumePrefix = $ProjectName }
+    try {
+        $leftovers = Get-StandaloneServerLeftovers -VolumePrefix $volumePrefix -ProjectName $ProjectName
+    }
+    catch [System.InvalidOperationException] {
+        return , [string[]]@("Docker could not tell whether this folder holds servers from a standalone start. Fix the cause, then run again. $($_.Exception.Message)")
+    }
+    , [string[]]@($leftovers | ForEach-Object { "The folder holds $_ from a standalone start. Run ./remove.ps1 first, or use a fresh folder." })
+}
+
+function Get-ServicesRoleErrors {
+    # S18 in a services stack (P17): its server volumes, or containers, from a standalone start while SERVICES_NETWORK_NAME
+    # is empty in .env, as start reads it. Once start has written the key, they are its own.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$ProjectName
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace([string]$EnvValues['SERVICES_NETWORK_NAME'])) {
+        return , [string[]]@()
+    }
+    Get-StandaloneLeftoverErrors -EnvValues $EnvValues -ProjectName $ProjectName
+}
+
+function Get-PlatformRegistrationErrors {
+    # S9 and P15 for a platform stack: its registration against the registry of the services folder. An empty
+    # REDIS_DATABASE takes the lowest free index, as start will (P15). A stack that uses no Redis holds no index, so its
+    # REDIS_DATABASE, and that of a registered stack that uses none, clashes with nothing.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][AllowEmptyCollection()][string[]]$ComposeFiles,
+        [Parameter(Mandatory, Position = 2)][string]$SolutionFolder,
+        [Parameter(Mandatory, Position = 3)][string]$ProjectName,
+        [Parameter(Mandatory, Position = 4)][pscustomobject]$ServicesInfo
+    )
+
+    try {
+        $registration = New-StackRegistration -EnvValues $EnvValues -ComposeFiles $ComposeFiles -SolutionFolder $SolutionFolder -ProjectName $ProjectName
+    }
+    catch [System.InvalidOperationException] {
+        return , [string[]]@($_.Exception.Message)
+    }
+    # Assigned first: the registry returns its array wrapped (unary comma), and the assignment unwraps it.
+    $others = Get-StackRegistrations -ServicesFolder $ServicesInfo.Folder
+    $freshOthers = @($others | Where-Object { -not $_.Stale -and $_.project -cne $ProjectName })
+
+    if ($registration.usesRedis -and [string]::IsNullOrWhiteSpace([string]$EnvValues['REDIS_DATABASE'])) {
+        $free = Get-FreeRedisDatabase -Registrations $others -ProjectName $ProjectName
+        if ($null -eq $free) {
+            $projects = ($freshOthers | Sort-Object -Property redisDatabase | ForEach-Object { $_.project }) -join ', '
+            return , [string[]]@("All 16 Redis databases of the services stack are used by registered stacks: $projects. Remove one first.")
+        }
+        $registration.redisDatabase = $free
+    }
+    # A sentinel apart from every index and from the other sentinel: it equals nothing.
+    if (-not $registration.usesRedis) {
+        $registration.redisDatabase = -1
+    }
+    $comparable = foreach ($other in $others) {
+        if (-not $other.usesRedis) {
+            $copy = $other.PSObject.Copy()
+            $copy.redisDatabase = -2
+            $copy
+        }
+        else {
+            $other
+        }
+    }
+
+    $volumePrefix = ([string]$ServicesInfo.EnvTable['VOLUME_PREFIX']).Trim()
+    if (-not $volumePrefix) { $volumePrefix = $ServicesInfo.ProjectName }
+    $conflicts = Get-IsolationConflicts -Registration $registration -Others ([pscustomobject[]]@($comparable)) -ServicesVolumePrefix $volumePrefix
+    , [string[]]@($conflicts)
+}
+
+function Get-PlatformRoleErrors {
+    # A platform stack's checks, in the order of S11, S17, S9, S18 and the certificate; each one that needs the services
+    # stack waits for it, so a missing one is reported once. -WithoutDocker leaves out what asks Docker.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][AllowEmptyCollection()][string[]]$ComposeFiles,
+        [Parameter(Mandatory, Position = 2)][string]$SolutionFolder,
+        [Parameter(Mandatory, Position = 3)][string]$ProjectName,
+        [switch]$WithoutDocker
+    )
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $features = Get-ComposeFeatures -ComposeFiles $ComposeFiles
+    $services = Get-ServicesStackOrProblem -EnvValues $EnvValues -SolutionFolder $SolutionFolder
+    $info = $services.Info
+
+    # 1. A services stack that was started has written its network name (P5).
+    if ($services.Problem) {
+        $errors.Add($services.Problem)
+    }
+    elseif (-not $info -or -not $info.NetworkName) {
+        $errors.Add("The services folder '$($services.Folder)' is not a services stack, or it has not been started yet. Start it first: run ./start.ps1 in it (its .env needs STACK_ROLE=services).")
+    }
+    else {
+        # 2. S17: the servers this stack uses are the ones the services stack runs.
+        $needs = [System.Collections.Generic.List[string]]::new()
+        $needs.Add('vc-db')
+        $serverChecks = @(
+            @{ Feature = 'Elasticsearch'; Service = 'es'; Switch = '-skipElasticsearch'; Name = 'Elasticsearch' }
+            @{ Feature = 'Redis'; Service = 'redis'; Switch = '-skipRedis'; Name = 'Redis' }
+        )
+        foreach ($check in $serverChecks) {
+            if (-not $features.($check.Feature)) {
+                continue
+            }
+            if ($info.Features.($check.Feature)) {
+                $needs.Add($check.Service)
+            }
+            else {
+                $errors.Add("This stack uses $($check.Name), which the services stack in '$($info.Folder)' does not run. Pass $($check.Switch), or add $($check.Name) to the services stack.")
+            }
+        }
+        # 3. The servers it uses are up and healthy.
+        if (-not $WithoutDocker) {
+            try {
+                foreach ($problem in (Get-ServicesHealthProblems -ServicesFolder $info.Folder -Needs $needs.ToArray())) {
+                    $errors.Add($problem)
+                }
+            }
+            catch [System.InvalidOperationException] {
+                $errors.Add("Docker could not tell whether the services stack is running. Fix the cause, then run again. $($_.Exception.Message)")
+            }
+        }
+        # 4. S9, P15.
+        foreach ($message in (Get-PlatformRegistrationErrors -EnvValues $EnvValues -ComposeFiles $ComposeFiles -SolutionFolder $SolutionFolder -ProjectName $ProjectName -ServicesInfo $info)) {
+            $errors.Add($message)
+        }
+    }
+
+    # 5. S18: no server of a standalone start in this folder.
+    if (-not $WithoutDocker) {
+        foreach ($message in (Get-StandaloneLeftoverErrors -EnvValues $EnvValues -ProjectName $ProjectName)) {
+            $errors.Add($message)
+        }
+    }
+
+    # 6. S11: the platform is not its own peer from source, and the certificate covers its name.
+    $hostname = ([string]$EnvValues['PLATFORM_HOSTNAME']).Trim()
+    if (-not $hostname) { $hostname = (Get-IsolationDefaults -ProjectName $ProjectName)['PLATFORM_HOSTNAME'] }
+    if ((Get-PeerHostnames -Value ([string]$EnvValues['PEER_PLATFORMS_FROM_SOURCE'])) -ccontains $hostname.ToLowerInvariant()) {
+        $errors.Add("PEER_PLATFORMS_FROM_SOURCE in .env lists this stack's own name $hostname. Remove it: a platform reaches itself on its own port, not through the host.")
+    }
+    # The certificate start will use: the one dotnet has now, not the export of an earlier start (Sync-DevCertificate
+    # exports after this preflight, so the file in backend/certs may be missing or stale).
+    if ($features.Https) {
+        $certificate = Get-CurrentDevCertificate
+        if ($certificate -and -not (Test-CertificateCoversHostname -Certificate $certificate -Hostname $hostname)) {
+            $errors.Add("The development certificate of dotnet does not cover PLATFORM_HOSTNAME $hostname, so callers would reject https://${hostname}. The certificate needs a .NET SDK 10 or later. Run: dotnet dev-certs https --clean, then dotnet dev-certs https --trust.")
+        }
+    }
+    , $errors.ToArray()
+}
+
+function Get-StackPreflightErrors {
+    # The checks of the stack's role, then of its CA files, as one message per problem, each naming its fix.
+    #   services (S18, P17): no server of a standalone start in the folder while SERVICES_NETWORK_NAME is empty.
+    #   platform (S9, S11, S17, S18, P15): the services stack is started, runs and keeps healthy the servers this stack
+    #             uses; the isolation keys are its own; the folder holds no standalone server; the names and the certificate.
+    #   any:      the EXTRA_CA_CERTS files exist (S13).
+    # -WithoutDocker leaves out the checks that ask Docker (a stack with no Docker answers none of them). -SolutionFolder
+    # is the folder of $EnvValues, the stack's own .env table; -ProjectName its Compose project.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][AllowEmptyCollection()][string[]]$ComposeFiles,
+        [Parameter(Mandatory, Position = 2)][string]$SolutionFolder,
+        [Parameter(Mandatory, Position = 3)][string]$ProjectName,
+        [switch]$WithoutDocker
+    )
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+    switch (Get-StackRole -EnvValues $EnvValues) {
+        'services' {
+            if (-not $WithoutDocker) {
+                $errors.AddRange([string[]](Get-ServicesRoleErrors -EnvValues $EnvValues -ProjectName $ProjectName))
+            }
+        }
+        'platform' {
+            $errors.AddRange([string[]](Get-PlatformRoleErrors -EnvValues $EnvValues -ComposeFiles $ComposeFiles -SolutionFolder $SolutionFolder -ProjectName $ProjectName -WithoutDocker:$WithoutDocker))
+        }
+    }
+    $errors.AddRange([string[]](Get-ExtraCaErrors -EnvValues $EnvValues -SolutionFolder $SolutionFolder))
+    , $errors.ToArray()
+}
+
+function Get-StackPreflightWarnings {
+    # What start prints without stopping (S11): a platform stack whose PLATFORM_HOSTNAME doesn't resolve to this machine
+    # gets the hosts line to add. The same arguments as Get-StackPreflightErrors; the compose list isn't read yet.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][AllowEmptyCollection()][string[]]$ComposeFiles,
+        [Parameter(Mandatory, Position = 2)][string]$SolutionFolder
+    )
+
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    if ((Get-StackRole -EnvValues $EnvValues) -ceq 'platform') {
+        $hostname = ([string]$EnvValues['PLATFORM_HOSTNAME']).Trim()
+        if ($hostname -and -not (Test-HostnameLoopback -Hostname $hostname)) {
+            $warnings.Add("$hostname does not resolve to this machine, so the browser and the platforms run from source cannot reach https://$hostname. Add this line to your hosts file: $(Get-HostsLine -Hostnames @($hostname))")
+        }
+    }
+    , $warnings.ToArray()
+}
