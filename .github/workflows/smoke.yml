@@ -1,5 +1,6 @@
 # Full-stack smoke tests (SPEC §12, decision G1): a non-interactive install in HTTPS mode on every OS that can run Linux
-# containers, and a migration of a layout-1 folder created with release/1.0 (plan F1).
+# containers, a migration of a layout-1 folder created with release/1.0 (plan F1), and a services stack with two platform
+# stacks on it (shared-services design §8, Linux only).
 # The runs are heavy and the Windows and macOS lanes need minutes of VM setup, so they run on demand, on pushes to dev
 # and release branches, and on pull requests that change the smoke itself, not on every pull request. The Unit and
 # Compose tiers are in ci.yml.
@@ -117,3 +118,15 @@ jobs:
 
       - name: Migration smoke
         run: pwsh -NoProfile -File tests/smoke/Invoke-MigrationSmoke.ps1 -WorkFolder "$RUNNER_TEMP/sl-migration"
+
+  shared:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/smoke-cache
+        with:
+          key-prefix: shared
+
+      - name: Shared-services smoke
+        run: pwsh -NoProfile -File tests/smoke/Invoke-SharedSmoke.ps1 -WorkFolder "$RUNNER_TEMP/sl-shared"

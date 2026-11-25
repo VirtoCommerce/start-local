@@ -1,4 +1,4 @@
-# Shared by Invoke-Smoke.ps1 and Invoke-MigrationSmoke.ps1: dot-source it after scripts/_init.ps1. Defines functions only.
+# Shared by Invoke-Smoke.ps1, Invoke-MigrationSmoke.ps1 and Invoke-SharedSmoke.ps1: dot-source it after scripts/_init.ps1. Defines functions only.
 
 function Assert-Smoke {
     param(
@@ -113,14 +113,23 @@ function Invoke-SmokeInstall {
     param(
         [Parameter(Mandatory)][string]$Target,
         [Parameter(Mandatory)][string]$RepositoryRoot,
-        [string]$TranscriptPath
+        [string]$TranscriptPath,
+        # Empty for a stack that has no release channel (a services stack).
+        [string]$ReleaseChannel = 'stable',
+        # More installer parameters, for example @{ skipElasticsearch = $true }.
+        [hashtable]$Option = @{}
     )
 
     $installParameters = @{
         payloadPath    = $RepositoryRoot
         targetFolder   = $Target
         nonInteractive = $true
-        releaseChannel = 'stable'
+    }
+    if ($ReleaseChannel) {
+        $installParameters['releaseChannel'] = $ReleaseChannel
+    }
+    foreach ($name in $Option.Keys) {
+        $installParameters[$name] = $Option[$name]
     }
     $global:LASTEXITCODE = 0
     if ($TranscriptPath) {

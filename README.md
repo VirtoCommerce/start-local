@@ -84,6 +84,8 @@ Parameters that persist are saved to `.env` (or to `COMPOSE_FILE`), so later run
 
 Undo a persisted switch with `-<switch>:$false`, for example `./start.ps1 -skipKibana:$false`.
 
+`stop.ps1` and `remove.ps1` also take `-ignoreStacks`, for a services stack that platform stacks still use (see [Shared services](#-shared-services) and *Uninstallation*).
+
 ### Database Provider Selection
 
 The installer asks for a database provider unless you pass `-dbProvider`:
@@ -138,6 +140,7 @@ VirtoLocal/
 ├── backend/              # created by build.ps1: the exported development certificate (certs/), and the build context of the platform image
 ├── frontend/             # the storefront Dockerfile and nginx templates
 ├── scripts/              # helpers the scripts load
+├── stacks/               # a services stack only: one registration file per platform stack
 ├── logs/                 # log and pid file of a platform run from source
 ├── install.ps1           # the installer; re-run it from the parent folder (or with -targetFolder) to update
 └── build.ps1 start.ps1 stop.ps1 remove.ps1
@@ -190,6 +193,17 @@ Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.
 | `PGSQL_VERSION`, `MYSQL_VERSION`, `MSSQL_VERSION`, `STACK_VERSION` | image versions; `STACK_VERSION` is the Elasticsearch and Kibana version |
 | `PGSQL_PORT`, `MYSQL_PORT`, `MSSQL_PORT`, `ES_PORT`, `KIBANA_PORT`, `REDIS_PORT`, `PLATFORM_PORT`, `FRONTEND_PORT` | published ports; the port of every part in use must be set, because `start.ps1` refuses an empty one (Docker would publish it on a random port) |
 | `ES_MEM_LIMIT` | Elasticsearch memory limit; it sizes the heap itself |
+| `STACK_ROLE` | empty: a standalone stack (own servers, the default); `services`: the servers only; `platform`: a platform that uses a services stack (see [Shared services](#-shared-services)) |
+| `SERVICES_FOLDER` | `platform` only, required: the services stack's folder, absolute or relative to this folder |
+| `PLATFORM_HOSTNAME` | `platform` only: the platform's one name, a single lower case label before `.dev.internal`; empty means `<project name>.dev.internal` |
+| `PEER_PLATFORMS_FROM_SOURCE` | `platform` stack with a Docker platform: `;`-separated `PLATFORM_HOSTNAME`s of the platforms it calls that run from source (see [Run from source](#-run-from-source)) |
+| `DB_NAME` | the platform's database; empty means `VirtoCommerce3`, or `VirtoCommerce_<project name>` in a `platform` stack |
+| `SEARCH_SCOPE` | the search index prefix (`Search:Scope`); empty means the platform's default, or the project name in a `platform` stack |
+| `REDIS_CHANNEL` | the Redis channel of the cache and of push notifications; empty means `VirtoCommerceChannel`, or `VirtoCommerceChannel-<project name>` in a `platform` stack |
+| `REDIS_DATABASE` | the Redis database index; empty means `0`, or the lowest free index (0 to 15) in a `platform` stack |
+| `EXTRA_CA_CERTS` | `;`-separated certificate files the Docker platform trusts besides the container's own, for example your local CA (see [HTTPS and trust](#-https-and-trust)); a relative path is relative to this folder |
+| `COMPOSE_PROJECT_NAME` | the Compose project name; empty means the folder name. The scripts write it in a `services` or `platform` stack |
+| `SERVICES_NETWORK_NAME`, `SERVICES_CERTS_VOLUME` | `services` only; written by its first `start.ps1`: the shared network (`<project name>-shared`) and the certificates volume. Never set them by hand |
 | `DB_PASSWORD`, `REDIS_PASSWORD`, `ELASTIC_PASSWORD`, `KIBANA_PASSWORD` | generated at install when empty (16 letters and digits, always with a lowercase letter, an uppercase letter and a digit) and **never rotated**; an existing database volume keeps the password it was created with |
 
 `.env` rules: one `KEY=value` per line, with comments on their own lines, saved as UTF-8. A quote must close on the same line. A value that `.env` cannot store unchanged (for example a password with `$`, `#`, quotes or a newline) is refused with a message naming the key, never written corrupted. The scripts read every value as Docker Compose does: the same quotes, escapes and comments, and `$name` / `${name:-default}` expanded (`$$` is a literal `$`). `start.ps1` refuses a `$name` in one of the passwords, because the password would then be the text with the variable replaced, usually by nothing; write `$$` for a literal `$`. The four service passwords (`DB_PASSWORD`, `REDIS_PASSWORD`, `ELASTIC_PASSWORD`, `KIBANA_PASSWORD`) also cannot contain `;` `,` `'` `"` `\` or a control character, nor start with `=` or start or end with a space: the platform's connection strings, the Redis options and the Elasticsearch setup break on them, and Compose cannot quote a value. Generated passwords are letters and digits. It refuses one in `ADMIN_PASSWORD` too, because Compose reads all of `.env` and would warn about that variable on every run.
@@ -206,6 +220,72 @@ Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.
 
 A wrapper (for example a cloud environment) can write `VirtoLocal/.env` before the first install. The installer keeps that file: it adds the keys it lacks, fills empty passwords, and asks for (or, with `-nonInteractive`, fails on) empty required keys; values that are set stay, unless you pass a parameter for them. For the file to count as a current one, it must set a non-empty `COMPOSE_FILE` and no `DB_PROVIDER` (or `START_LOCAL_LAYOUT=2`); otherwise it is treated as a 1.x file and migrated.
 
+## 🧱 Shared services
+
+By default a folder is a **standalone** stack: its own database server, Elasticsearch, Kibana and Redis next to its platform and storefront. To run several platforms on one set of servers, split them into roles with `STACK_ROLE` in `.env`, set before the first install:
+
+| Role | Runs | Needs |
+|------|------|-------|
+| empty (standalone) | everything, as in the rest of this README | |
+| `services` | the database server, Elasticsearch, Kibana, Redis and the certificates volume; no platform, no storefront, no release channel, no image to build | |
+| `platform` | a platform and a storefront (with their own modules and images) on the servers of a services stack | `SERVICES_FOLDER`, a running services stack |
+
+A `platform` stack uses the services stack's database server always, and Elasticsearch and Redis unless you pass `-skipElasticsearch` or `-skipRedis` (it never uses Kibana). Start refuses a stack that uses a server its services stack does not run.
+
+### Setting up a services stack and two platform stacks
+
+1. The services folder: create `services/.env` holding `STACK_ROLE=services`, then `./install.ps1 -targetFolder services -dbProvider postgres`. The installer builds nothing for this role and offers to start the servers.
+2. One folder for each platform, each with its own ports: create its `.env` holding `STACK_ROLE=platform`, `SERVICES_FOLDER=../services`, `PLATFORM_PORT` and `FRONTEND_PORT`, then install it. A platform that needs no search index passes `-skipElasticsearch`. Its modules can come from your checkouts (`MODULE_SOURCE_PATHS`) as in any stack.
+   ```pwsh
+   ./install.ps1 -targetFolder mgmt -releaseChannel stable -skipElasticsearch
+   ./install.ps1 -targetFolder tenant -releaseChannel stable
+   ```
+   Pass `-nonInteractive` to any of these to run unattended. The installer fills the rest of `.env`: the project name, the isolation keys (below) and the first `COMPOSE_FILE`, which follows the services stack (its database provider and HTTPS mode). `start.ps1` runs again at any time, and re-running it on a registered stack is safe.
+3. Add one hosts line (below), once.
+4. Use `https://<name>.dev.internal:<PLATFORM_PORT>` for every platform, from the browser, from other platforms in Docker and from platforms run from source.
+
+Both folders of a pair live side by side by convention, but `SERVICES_FOLDER` can be any path.
+
+### One URL per platform: the hosts line
+
+Each platform has one name, `PLATFORM_HOSTNAME` (default `<project name>.dev.internal`), which is also its alias on the shared network. Docker platforms reach each other by that name; the browser and platforms run from source reach it through your hosts file, which the scripts never edit. `start.ps1` prints the line when a name does not resolve to this machine, for example:
+
+```
+127.0.0.1 mgmt.dev.internal tenant.dev.internal
+```
+
+Put it in `/etc/hosts` (Linux, macOS) or `C:\Windows\System32\drivers\etc\hosts` (Windows). Readiness checks use `localhost`, so a missing line never blocks `start.ps1`, but a platform stack's catalog and page image URLs use the name, so images load in the browser only once the line exists. Calls between platforms need certificate validation to pass: the name must be covered by the development certificate, which the .NET SDK 10 or later issues (`*.dev.internal`). With an older certificate, `start.ps1` stops and names the fix: `dotnet dev-certs https --clean`, then `--trust`. A development certificate issued by a local CA is trusted inside the containers by listing the CA file in `EXTRA_CA_CERTS` (see [HTTPS and trust](#-https-and-trust)).
+
+### Isolation between platforms
+
+Platforms on one server must not share data, so each `platform` stack has its own value of these keys, which the installer and `start.ps1` fill from the project name when they are empty:
+
+| Key | Derived default | Isolates |
+|-----|-----------------|----------|
+| `DB_NAME` | `VirtoCommerce_<project name>` | the database |
+| `SEARCH_SCOPE` | `<project name>` | the index and alias prefix |
+| `REDIS_CHANNEL` | `VirtoCommerceChannel-<project name>` | the cache and push notification channels |
+| `REDIS_DATABASE` | the lowest free index (0 to 15) | the key ring and the distributed locks |
+| `PLATFORM_HOSTNAME` | `<project name>.dev.internal` | the platform's URL |
+
+`PLATFORM_PORT`, `FRONTEND_PORT` and `VOLUME_PREFIX` are yours to keep apart: give each platform stack its own ports (the `.env.example` defaults would clash), and a `VOLUME_PREFIX` that differs from every other stack's and from the services stack's (empty means the folder name).
+
+`start.ps1` registers each platform stack in the services folder (`stacks/<project>.json`) and refuses one whose values equal another registered stack's. A registration whose folder was deleted is reported as stale and ignored. Concurrent starts serialise on `stacks/.lock`; a start that cannot take it within a few seconds says so, and you run it again. A services folder on a network share may not lock reliably. The repository root can be a services folder: `/stacks/` is ignored by git.
+
+The platform listens on `PLATFORM_PORT` inside its container too, in every role, so the same URL works from every caller.
+
+### What a platform stack's `.env` holds
+
+The services stack's `.env` is read in place, never copied, so the keys it owns (the four passwords, the database server's version and port, `STACK_VERSION`, the Elasticsearch, Kibana and Redis ports, `ES_MEM_LIMIT`, `SERVICES_NETWORK_NAME`, `SERVICES_CERTS_VOLUME`) are removed from a platform stack's `.env`, and every other key stays. If you delete a key that is not the services stack's, such as `VOLUME_PREFIX`, `start.ps1` puts it back from `.env.example`. A plain `docker compose` command in the platform folder sees the same values. Start refuses `STACK_ROLE=services` or `platform` in a folder that still holds the containers or volumes of its own standalone servers, and names them: start from a fresh folder, or run `./remove.ps1` first. A role is set before the first install, never switched in place.
+
+### Keep both stacks on the same release
+
+A platform stack reads the services folder's compose file and `.env` in place, and each folder carries its own copy of the scripts and compose files. start-local does not check that they match. Install both from the same release (the same `-ref`), and when you update, run the installer in the services folder and in every platform folder. Docker Compose **2.24.6 or later** is required for every stack, and `stop.ps1` and `remove.ps1` refuse a `services` or `platform` folder on an older one, because such a Compose would take the platform folder for the services project.
+
+### Stopping and removing
+
+`./stop.ps1` and `./remove.ps1` in a platform folder act on that stack only: its containers, its own volumes and images; a full remove also drops its database and its own indexes from the services stack's servers, and unregisters it. The details of each, and the order to take a set down, are under *Uninstallation* below.
+
 ## 🔒 HTTPS and trust
 
 The stack is served over HTTPS by default:
@@ -220,6 +300,8 @@ The stack is served over HTTPS by default:
    sudo cp backend/certs/localhost.pem /usr/local/share/ca-certificates/start-local-dev.crt
    sudo update-ca-certificates
    ```
+
+**Extra CAs for the Docker platform (`EXTRA_CA_CERTS`).** List certificate files, `;`-separated, and `start.ps1` mounts each read-only into the platform container and adds their folder to `SSL_CERT_DIR` next to the system roots. Use it for a development certificate issued by a local CA, or for one platform that calls another by its `.dev.internal` URL. It works in every role. A file is trusted by itself only when it is self-signed or a CA: a leaf certificate issued by a local CA needs that CA's file. `start.ps1` refuses an entry that is not a file. On Docker Desktop the files must be inside its shared folders (Settings, Resources, File sharing), or Docker refuses the mount.
 
 The Elasticsearch setup CA is trusted the same way after you copy it out of the setup container: `docker compose cp es-setup:/usr/share/elasticsearch/config/certs/ca/ca.crt ./ca.crt`.
 
@@ -242,6 +324,7 @@ The platform and the modules can run from your own checkouts. `start.ps1` only r
 | Database, Elasticsearch, Kibana, Redis | always Docker | not applicable |
 
 - **Platform from source.** `start.ps1` writes the platform settings (the same values the Docker platform gets) to `VirtoCommerce.Platform.Web.settings.json` in the platform's content root, then runs it in the background with `ASPNETCORE_ENVIRONMENT=Development`, writing `logs/platform.log` and `logs/platform.pid` (on Windows, errors go to `logs/platform.error.log`). `stop.ps1` and `remove.ps1` stop it. It needs a .NET 10 platform and the content root as the working directory, which also applies to an IDE launch. With the storefront in Docker on native Linux Docker Engine, the platform also listens on the Docker bridge address (usually `172.17.0.1`): the storefront reaches the host through it. That address is far narrower than `0.0.0.0`, but not loopback: Linux answers for its own addresses on every interface, so a machine on your network that routes `172.17.0.0/16` to this host can reach the platform there too. Drop such traffic with a firewall rule if that matters on your network (for example, accept `PLATFORM_PORT` only from `docker0` and the Compose networks). A firewall that filters `docker0` must let the storefront through to `PLATFORM_PORT`.
+- **In a shared-services platform stack.** A platform from source reaches the servers of its services stack on `localhost` and their published ports, and always also listens on the Docker bridge address on native Linux Docker Engine (the firewall note above applies), because a Docker platform may call it. Its URL is the same `https://<name>.dev.internal:<PLATFORM_PORT>` as for a Docker platform, through the hosts line. A **Docker** platform reaches a platform run from source only if you list that platform's `PLATFORM_HOSTNAME` in its own `PEER_PLATFORMS_FROM_SOURCE` (`;`-separated, for example `PEER_PLATFORMS_FROM_SOURCE=mgmt.dev.internal`); each name becomes `extra_hosts: <name>:host-gateway` on its container. Every other combination works with the key empty: a Docker peer resolves on the shared network, and a platform run from source uses the hosts line. When you switch a peer between Docker and source, update the callers' key and restart them.
 - **Platform skipped (`SKIP_PLATFORM=true` or `-skipPlatform`).** No platform runs at all, neither in Docker nor from source: you run it yourself, for example from a debugger, on `PLATFORM_PORT`. `start.ps1` starts the other services and skips the modules check, the sample data and the admin password. With `PLATFORM_SOURCE_PATH` set, it also writes the settings file and the module links and prints the command to launch the platform; without it, it prints the URL the platform should listen on. `-skipPlatform:$false` brings the platform back: from source when `PLATFORM_SOURCE_PATH` is set, otherwise in Docker (`docker-compose/platform.yml` returns to `COMPOSE_FILE` by itself).
 - **Modules.** With a platform from source, each `*.Web` folder is symlinked into `<platform>/modules/<module id>`, and a `modules` folder becomes the platform's modules folder. On Windows, creating symlinks needs Developer Mode or an elevated shell. With the Docker platform, `start.ps1` generates `docker-compose/platform-modules.yml` with bind mounts of the module folders over the installed modules.
 
@@ -337,6 +420,22 @@ Run `./remove.ps1` from the solution folder (it asks to confirm; `-nonInteractiv
 - removes the folder
 
 `./remove.ps1 -keepData` removes the containers, network, images and every file in the folder except `.env`, `vc-package.json` and your own compose files that `COMPOSE_FILE` lists, and keeps the volumes. Run the installer over the folder again to restore the stack with its data and its module set (see [Updating keeps the module set](#updating-keeps-the-module-set)).
+
+### Services and platform stacks
+
+Take a set down **platform stacks first, the services stack last**. A platform stack's `./remove.ps1` removes its containers, its own volumes and images and its folder, drops its database and its own search indexes from the services stack's servers (never another stack's, even one whose scope starts with this scope and a `-`), and removes its registration. It needs the services stack's servers running, to drop that data: it refuses, and removes nothing, while the services folder exists and its servers are not running, and there is no switch to override that. When the services folder is gone, or is no longer a services stack, it removes the stack and warns that the database and indexes went with the services. `./remove.ps1 -keepData` in a platform stack keeps the database, the indexes and the registration, and needs no servers.
+
+`./stop.ps1` and `./remove.ps1` in a platform folder refuse when its `.env` has no `COMPOSE_PROJECT_NAME`, or when Docker Compose is older than 2.24.6, because Compose would then act on the services project. A standalone folder can still stop on an older Compose.
+
+On the services stack, the guards name the registered stacks, and `-ignoreStacks` overrides them:
+
+| Command in the services folder | Refuses while | `-ignoreStacks` |
+|---|---|---|
+| `./stop.ps1` | a registered stack's containers are running | stops the servers anyway: those stacks keep running without their database, search index and cache until `./start.ps1` runs here again (their data stays) |
+| `./remove.ps1 -keepData` | a registered stack's containers are running (like `stop`); registered stacks alone do not stop it | removes the servers' containers anyway. `.env`, `stacks/` and any registered platform folder inside the services folder are kept |
+| `./remove.ps1` (full) | the registry lists any stack, running or not: a stopped stack's database still lives on these servers | removes the services stack, with every database on it. A platform folder inside the services folder goes with it |
+
+A registration whose folder is gone is reported as stale and ignored by these checks.
 
 `remove.ps1` refuses a folder that contains `.git` (a repository checkout); run it from an installed solution folder. When a volume or image cannot be removed, or Docker is not reachable, it says why and keeps the files and `.env`, so you can run it again.
 
