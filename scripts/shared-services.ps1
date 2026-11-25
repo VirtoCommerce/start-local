@@ -582,6 +582,22 @@ function Get-RunningStackProjects {
     , [string[]]@($running)
 }
 
+function Format-RunningStacks {
+    # "<project> (<folder>)" for each running project, the folder from its registration: how stop and remove name the
+    # stacks that run on a services stack. -Projects is what Get-RunningStackProjects returned.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][pscustomobject[]]$Registrations,
+        [Parameter(Mandatory, Position = 1)][AllowEmptyCollection()][string[]]$Projects
+    )
+
+    , [string[]]@(foreach ($project in $Projects) {
+            $folder = ($Registrations | Where-Object { $_.project -ceq $project } | Select-Object -First 1).folder
+            "$project ($folder)"
+        })
+}
+
 function Get-PlatformPublicUrl {
     # The URL a caller of the platform uses, and the one start prints (S19). A platform stack: its name on PLATFORM_PORT,
     # https://<PLATFORM_HOSTNAME>:<port>, valid from the browser, from the platforms in Docker and from those run from
@@ -643,4 +659,159 @@ function Get-StackProjectNameError {
         return $null
     }
     'COMPOSE_PROJECT_NAME is empty in .env, so Compose would name this stack''s project after the services stack''s folder, and `down` would stop the services stack. Run ./start.ps1 in this folder first (it writes COMPOSE_PROJECT_NAME), or set it in .env.'
+}
+
+function Write-StaleRegistrationWarnings {
+    # S10: one warning per stale registration (its folder is gone, or its file cannot be read), which stop and remove then
+    # ignore. -Registrations is what Get-StackRegistrations returned.
+    [CmdletBinding()]
+    [OutputType([void])]
+    param(
+        [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][pscustomobject[]]$Registrations
+    )
+
+    foreach ($registration in $Registrations | Where-Object { $_.Stale }) {
+        if ($registration.PSObject.Properties['Error']) {
+            Write-Warning "Ignoring a stale stack registration: $($registration.Error)"
+        }
+        else {
+            Write-Warning "Ignoring the stale registration of stack '$($registration.project)': its folder '$($registration.folder)' no longer exists."
+        }
+    }
+}
+
+function Select-StackIndexNames {
+    # P8: the Elasticsearch indexes that belong to a stack's search scope, by exact name. Own aliases match
+    # ^<scope>-[^-]+-(active|backup)$ and give the indexes they point to; their middle part is the stack's doc types. An
+    # orphan (an index no alias points to) is the stack's only when it matches ^<scope>-(<own doc types>)(-[a-z0-9]{10})?$.
+    # So another stack whose scope starts with '<scope>-' (tenant-2 next to tenant) is never touched, and neither is
+    # an index of a doc type the scope never aliased. The scope is lowercased (Elasticsearch lowercases names) and escaped.
+    # -Aliases is GET /_alias read as index name -> alias names; -IndexNames is GET /_cat/indices. The aliased indexes come
+    # first, in name order, then the orphans in the order given; each is listed once.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Scope,
+        [Parameter(Mandatory, Position = 1)][hashtable]$Aliases,
+        [Parameter(Mandatory, Position = 2)][AllowEmptyCollection()][string[]]$IndexNames
+    )
+
+    $escapedScope = [regex]::Escape($Scope.ToLowerInvariant())
+    $aliasPattern = "^$escapedScope-(?<type>[^-]+)-(active|backup)$"
+    $docTypes = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $selected = [System.Collections.Generic.List[string]]::new()
+
+    $indexesOfAliases = [string[]]@($Aliases.Keys)
+    [System.Array]::Sort($indexesOfAliases, [System.StringComparer]::Ordinal)
+    foreach ($indexName in $indexesOfAliases) {
+        foreach ($aliasName in @($Aliases[$indexName])) {
+            $match = [regex]::Match([string]$aliasName, $aliasPattern)
+            if ($match.Success) {
+                $null = $docTypes.Add($match.Groups['type'].Value)
+                if (-not $selected.Contains($indexName)) {
+                    $selected.Add($indexName)
+                }
+            }
+        }
+    }
+
+    if ($docTypes.Count -gt 0) {
+        $typeAlternatives = ($docTypes | ForEach-Object { [regex]::Escape($_) }) -join '|'
+        $orphanPattern = "^$escapedScope-($typeAlternatives)(-[a-z0-9]{10})?$"
+        foreach ($indexName in $IndexNames) {
+            if ($indexName -cmatch $orphanPattern -and -not $selected.Contains($indexName)) {
+                $selected.Add($indexName)
+            }
+        }
+    }
+    , $selected.ToArray()
+}
+
+function Remove-StackSearchIndexes {
+    # S12: deletes the indexes of a search scope from the services stack's Elasticsearch, by exact name, one by one (never
+    # a wildcard: `action.destructive_requires_name`). -EnvValues is the services stack's .env table: ES_PORT,
+    # ELASTIC_PASSWORD (both required, never defaulted: another service may listen on the standard port) and its
+    # COMPOSE_FILE, which says whether Elasticsearch answers https. Reads the aliases and the indexes (GET /_alias, GET
+    # /_cat/indices), selects them (Select-StackIndexNames), then deletes. An index that is already gone counts as deleted.
+    # Returns $null on success, else the reason, after trying every index.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$Scope
+    )
+
+    foreach ($key in 'ES_PORT', 'ELASTIC_PASSWORD') {
+        if ([string]::IsNullOrWhiteSpace([string]$EnvValues[$key])) {
+            return "$key is empty in the services stack's .env, so the search indexes of '$Scope' cannot be reached."
+        }
+    }
+    $separator = if ([string]::IsNullOrEmpty([string]$EnvValues['COMPOSE_PATH_SEPARATOR'])) { ';' } else { [string]$EnvValues['COMPOSE_PATH_SEPARATOR'] }
+    $isHttps = (Get-ComposeFileList ([string]$EnvValues['COMPOSE_FILE']) $separator) -ccontains (Get-ComposeFileName 'https.yml')
+    $baseUri = "$(if ($isHttps) { 'https' } else { 'http' })://localhost:$(([string]$EnvValues['ES_PORT']).Trim())"
+    $credential = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("elastic:$($EnvValues['ELASTIC_PASSWORD'])"))
+    $headers = @{ Authorization = "Basic $credential" }
+    $getMessage = { param($ErrorRecord) if ($ErrorRecord.ErrorDetails.Message) { $ErrorRecord.ErrorDetails.Message } else { $ErrorRecord.Exception.Message } }
+
+    try {
+        $aliasResponse = Invoke-RestMethod -Uri "$baseUri/_alias" -Method Get -Headers $headers -SkipCertificateCheck -TimeoutSec 30
+        $indexResponse = Invoke-RestMethod -Uri "$baseUri/_cat/indices?format=json&h=index" -Method Get -Headers $headers -SkipCertificateCheck -TimeoutSec 30
+    }
+    catch [System.Net.Http.HttpRequestException], [System.Threading.Tasks.TaskCanceledException] {
+        return "Elasticsearch at $baseUri did not list the indexes: $(& $getMessage $_)"
+    }
+    $aliases = @{}
+    foreach ($index in $aliasResponse.PSObject.Properties) {
+        $aliases[$index.Name] = [string[]]@($index.Value.aliases.PSObject.Properties | ForEach-Object { $_.Name })
+    }
+    $indexNames = [string[]]@($indexResponse | ForEach-Object { [string]$_.index })
+
+    $failures = foreach ($name in (Select-StackIndexNames -Scope $Scope -Aliases $aliases -IndexNames $indexNames)) {
+        try {
+            $null = Invoke-RestMethod -Uri "$baseUri/$([System.Uri]::EscapeDataString($name))" -Method Delete -Headers $headers -SkipCertificateCheck -TimeoutSec 30
+        }
+        catch [System.Net.Http.HttpRequestException], [System.Threading.Tasks.TaskCanceledException] {
+            if ($_.Exception.StatusCode -ne [System.Net.HttpStatusCode]::NotFound) {
+                "index ${name}: $(& $getMessage $_)"
+            }
+        }
+    }
+    if ($failures) { @($failures) -join '; ' }
+}
+
+function Remove-StackDatabase {
+    # S12: drops a platform stack's database from the services stack's database server: `docker compose exec -T vc-db sh -c
+    # '<command>'` in the services folder, so the command reads the superuser password from the container's own
+    # environment and none passes through here. Open connections are cut (FORCE, SINGLE_USER ... ROLLBACK IMMEDIATE); a
+    # database that is already gone is no failure. -DbName is letters, digits and '_', since it goes into the command:
+    # throws ArgumentException otherwise. Returns $null on success, else Docker's reason.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$ServicesFolder,
+        [Parameter(Mandatory, Position = 1)][ValidateSet('postgres', 'mysql', 'sqlserver')][string]$Provider,
+        [Parameter(Mandatory, Position = 2)][AllowEmptyString()][string]$DbName
+    )
+
+    if ($DbName -cnotmatch '^[A-Za-z0-9_]+$') {
+        throw [System.ArgumentException]::new("'$DbName' is not a database name (letters, digits and '_').", 'DbName')
+    }
+    $template = switch ($Provider) {
+        'postgres' { 'psql -U postgres -c ''DROP DATABASE IF EXISTS "<db>" WITH (FORCE)''' }
+        'mysql' { 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e ''DROP DATABASE IF EXISTS `<db>`''' }
+        'sqlserver' { '/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -b -Q "IF DB_ID(''<db>'') IS NOT NULL BEGIN ALTER DATABASE [<db>] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [<db>] END"' }
+    }
+
+    Push-Location -LiteralPath $ServicesFolder
+    try {
+        $output = & docker compose exec -T vc-db sh -c $template.Replace('<db>', $DbName) 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
+    if ($exitCode -eq 0) {
+        return $null
+    }
+    ConvertTo-NativeMessage $output "'docker compose exec' failed with exit code $exitCode"
 }

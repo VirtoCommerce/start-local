@@ -670,37 +670,20 @@ function Get-VolumePrefix {
     $volumePrefix
 }
 
-function Get-KeepDataDeletePaths {
-    # The paths under <Folder> that `remove -keepData` deletes (F6): everything except .env, vc-package.json (the last
-    # build's manifest: the kept database is migrated up to its versions, and the next build must not go below them)
-    # and the user's own compose files that COMPOSE_FILE names (entries outside the catalog, Update-ComposeFileList keeps
-    # them too; an entry outside the folder, a platform stack's services anchor, is skipped). A folder that
-    # holds a kept file is entered, and only its other children are deleted. A linked folder is never entered, since its
-    # children live elsewhere: it stays whole when it holds a kept file, and is otherwise deleted as a link.
+function Get-DeletePathsOutside {
+    # The paths under <Folder> to delete when every path in -KeptPaths stays: the children of the folder, entering a folder
+    # only when it holds a kept path, and listing the other children. A kept path is never listed. A linked folder is
+    # never entered, since its children live elsewhere: it stays whole when it holds a kept path, and is otherwise listed
+    # as a link. Paths are full paths; they compare without regard to case on Windows.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
         [Parameter(Mandatory, Position = 0)][string]$Folder,
-        [Parameter(Position = 1)][psobject]$Document
+        [Parameter(Mandatory, Position = 1)][string[]]$KeptPaths
     )
 
     $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
-    $folderPath = [System.IO.Path]::GetFullPath($Folder)
-    $kept = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::FromComparison($comparison))
-    $null = $kept.Add((Join-Path $folderPath '.env'))
-    $null = $kept.Add((Get-PackageManifestPath -SolutionFolder $folderPath))
-    if ($Document) {
-        $insidePrefix = [System.IO.Path]::TrimEndingDirectorySeparator($folderPath) + [System.IO.Path]::DirectorySeparatorChar
-        foreach ($entry in (Get-EnvComposeFiles $Document)) {
-            if (-not $script:ComposeFileCatalogNames.Contains($entry)) {
-                $keptPath = [System.IO.Path]::GetFullPath($entry, $folderPath)
-                # An entry outside the folder, like a platform stack's services anchor, is no file of this folder's to keep.
-                if ($keptPath.StartsWith($insidePrefix, $comparison)) {
-                    $null = $kept.Add($keptPath)
-                }
-            }
-        }
-    }
+    $kept = [System.Collections.Generic.HashSet[string]]::new([string[]]$KeptPaths, [System.StringComparer]::FromComparison($comparison))
     $collect = {
         param([string]$Directory)
         foreach ($child in Get-ChildItem -LiteralPath $Directory -Force) {
@@ -717,13 +700,74 @@ function Get-KeepDataDeletePaths {
             $child.FullName
         }
     }
-    , [string[]]@(& $collect $folderPath)
+    , [string[]]@(& $collect ([System.IO.Path]::GetFullPath($Folder)))
+}
+
+function Get-KeepDataDeletePaths {
+    # The paths under <Folder> that `remove -keepData` deletes (F6): everything except .env, vc-package.json (the last
+    # build's manifest: the kept database is migrated up to its versions, and the next build must not go below them)
+    # and the user's own compose files that COMPOSE_FILE names (entries outside the catalog, Update-ComposeFileList keeps
+    # them too; an entry outside the folder, a platform stack's services anchor, is skipped). A services stack also keeps
+    # its stacks/ folder, the registry of the platform stacks (S10, S12). -KeptPaths names more to keep, whole: a
+    # platform stack's services folder, or a services stack's registered platform folder, when it sits inside this one. A folder that holds a kept file is entered, and
+    # only its other children are deleted (Get-DeletePathsOutside).
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Folder,
+        [Parameter(Position = 1)][psobject]$Document,
+        [string[]]$KeptPaths = @()
+    )
+
+    $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+    $folderPath = [System.IO.Path]::GetFullPath($Folder)
+    $kept = [System.Collections.Generic.List[string]]::new()
+    $kept.Add((Join-Path $folderPath '.env'))
+    $kept.Add((Get-PackageManifestPath -SolutionFolder $folderPath))
+    $kept.AddRange([string[]]@($KeptPaths | ForEach-Object { [System.IO.Path]::GetFullPath($_) }))
+    if ($Document) {
+        if ((Get-StackRole -EnvValues (Get-EnvTable -Document $Document)) -ceq 'services') {
+            $kept.Add((Join-Path $folderPath 'stacks'))
+        }
+        $insidePrefix = [System.IO.Path]::TrimEndingDirectorySeparator($folderPath) + [System.IO.Path]::DirectorySeparatorChar
+        foreach ($entry in (Get-EnvComposeFiles $Document)) {
+            if (-not $script:ComposeFileCatalogNames.Contains($entry)) {
+                $keptPath = [System.IO.Path]::GetFullPath($entry, $folderPath)
+                # An entry outside the folder, like a platform stack's services anchor, is no file of this folder's to keep.
+                if ($keptPath.StartsWith($insidePrefix, $comparison)) {
+                    $kept.Add($keptPath)
+                }
+            }
+        }
+    }
+    Get-DeletePathsOutside -Folder $folderPath -KeptPaths $kept.ToArray()
+}
+
+function Get-PlatformVolumeNames {
+    # The volumes of a platform stack's own platform (S12): its content, assets and modules. The servers' volumes and the
+    # certificates volume belong to the services stack, and a platform stack's removal never lists them.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Prefix
+    )
+
+    , [string[]]@('cms-content-data', 'assets-data', 'modules-data' | ForEach-Object { "${Prefix}_$_" })
 }
 
 function Get-RemovalPlan {
     # What remove.ps1 does to a solution folder: the `docker compose` arguments, the volumes and images to delete
     # by name, and the paths to delete. The names follow the compose files: volumes use VOLUME_PREFIX, else the project
-    # name; images use the project name (COMPOSE_PROJECT_NAME, else the folder name).
+    # name; images use the project name (COMPOSE_PROJECT_NAME, else the folder name). By STACK_ROLE (S12):
+    #   standalone: as above.
+    #   platform:   Volumes are the platform's own (Get-PlatformVolumeNames), never a server's or the certificates one. A
+    #               full remove also drops its database (DB_NAME) and, when it uses Elasticsearch, its index scope
+    #               (SEARCH_SCOPE), each by the P11 default when .env leaves it empty, and unregisters from the services
+    #               stack. ServicesFolder is the absolute services folder, $null when SERVICES_FOLDER is empty. A services
+    #               folder inside this one stays whole in either mode.
+    #   services:   no image; -KeepData keeps stacks/ and any registered platform stack's folder inside this one.
+    #               ServicesFolder is the folder itself.
+    # DropDatabase and DropIndexScope are $null, and Unregister $false, when there is nothing to drop (-KeepData, other roles).
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -733,25 +777,79 @@ function Get-RemovalPlan {
 
     $envPath = Join-Path $Folder '.env'
     $document = if (Test-Path -LiteralPath $envPath -PathType Leaf) { Read-EnvFile -Path $envPath }
+    $envValues = if ($document) { Get-EnvTable -Document $document } else { @{} }
+    $role = Get-StackRole -EnvValues $envValues
     $projectName = Get-SolutionProjectName -Document $document -SolutionFolder $Folder
     $volumePrefix = Get-VolumePrefix -Document $document -SolutionFolder $Folder
+    $folderPath = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath($Folder))
+
+    $servicesFolder = $null
+    $keptPaths = [string[]]@()
+    $dropDatabase = $null
+    $dropIndexScope = $null
+    switch ($role) {
+        'platform' {
+            $servicesValue = ([string]$envValues['SERVICES_FOLDER']).Trim()
+            if ($servicesValue) {
+                $servicesFolder = Resolve-ServicesFolder -Value $servicesValue -SolutionFolder $Folder
+                $insidePrefix = $folderPath + [System.IO.Path]::DirectorySeparatorChar
+                $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+                if ($servicesFolder.StartsWith($insidePrefix, $comparison)) {
+                    $keptPaths = [string[]]@($servicesFolder)
+                }
+            }
+            if (-not $KeepData) {
+                # An empty value takes the P11 default of the project, never what a standalone stack uses.
+                $defaults = Get-IsolationDefaults -ProjectName $projectName
+                $valueOrDefault = {
+                    param([string]$Key)
+
+                    $value = ([string]$envValues[$Key]).Trim()
+                    if ($value) { $value } else { $defaults[$Key] }
+                }
+                $dropDatabase = & $valueOrDefault 'DB_NAME'
+                if ((Get-ComposeFeatures -ComposeFiles (Get-EnvComposeFiles $document)).Elasticsearch) {
+                    $dropIndexScope = & $valueOrDefault 'SEARCH_SCOPE'
+                }
+            }
+        }
+        'services' {
+            $servicesFolder = $folderPath
+            if ($KeepData) {
+                # A registered platform stack whose folder sits inside this one stays whole: -keepData deletes this folder's
+                # files, and a platform stack's files are not this stack's to delete. A stale registration has no folder.
+                $insidePrefix = $folderPath + [System.IO.Path]::DirectorySeparatorChar
+                $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+                # Assigned first: the registry returns its array wrapped (unary comma), and the assignment unwraps it.
+                $registrations = Get-StackRegistrations -ServicesFolder $folderPath
+                $keptPaths = [string[]]@($registrations | Where-Object { -not $_.Stale } |
+                        ForEach-Object { [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath($_.folder)) } |
+                        Where-Object { $_.StartsWith($insidePrefix, $comparison) })
+            }
+        }
+    }
 
     if ($KeepData) {
         $downArgs = [string[]]@('down', '--remove-orphans')
         $volumes = [string[]]@()
-        $deletePaths = Get-KeepDataDeletePaths -Folder $Folder -Document $document
+        $deletePaths = Get-KeepDataDeletePaths -Folder $Folder -Document $document -KeptPaths $keptPaths
     }
     else {
         $downArgs = [string[]]@('down', '-v', '--remove-orphans')
-        $volumes = Get-SolutionVolumeNames -Prefix $volumePrefix
-        $deletePaths = [string[]]@($Folder)
+        $volumes = if ($role -ceq 'platform') { Get-PlatformVolumeNames -Prefix $volumePrefix } else { Get-SolutionVolumeNames -Prefix $volumePrefix }
+        $deletePaths = if ($keptPaths.Count -gt 0) { Get-DeletePathsOutside -Folder $Folder -KeptPaths $keptPaths } else { [string[]]@($Folder) }
     }
 
     [pscustomobject]@{
-        DownArgs    = $downArgs
-        Volumes     = $volumes
-        Images      = Get-SolutionImageNames -ProjectName $projectName
-        DeletePaths = $deletePaths
+        Role           = $role
+        DownArgs       = $downArgs
+        Volumes        = $volumes
+        Images         = if ($role -ceq 'services') { [string[]]@() } else { Get-SolutionImageNames -ProjectName $projectName }
+        DeletePaths    = $deletePaths
+        ServicesFolder = $servicesFolder
+        DropDatabase   = $dropDatabase
+        DropIndexScope = $dropIndexScope
+        Unregister     = $role -ceq 'platform' -and -not $KeepData
     }
 }
 

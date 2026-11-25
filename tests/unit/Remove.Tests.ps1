@@ -23,6 +23,40 @@ BeforeAll {
         $folder
     }
 
+    # A platform stack folder "tenant" under a fresh parent, its .env made from $Override on top of the defaults; the services
+    # folder is a path (it needs not exist: the plan reads the platform .env only).
+    function script:New-PlatformPlanFolder {
+        param([Parameter(Mandatory)][string]$ServicesFolder, [hashtable]$Override = @{}, [string]$Name = 'tenant', [switch]$WithoutElasticsearch)
+        $files = @('../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml')
+        if (-not $WithoutElasticsearch) { $files += 'docker-compose/shared-elasticsearch.yml' }
+        $files += 'docker-compose/platform.yml'
+        $values = [ordered]@{
+            START_LOCAL_LAYOUT = '2'; STACK_ROLE = 'platform'; SERVICES_FOLDER = $ServicesFolder; COMPOSE_PROJECT_NAME = $Name
+            COMPOSE_PATH_SEPARATOR = ';'; COMPOSE_FILE = $files -join ';'; VOLUME_PREFIX = $Name
+            DB_NAME = "VirtoCommerce_$Name"; SEARCH_SCOPE = $Name
+        }
+        foreach ($key in $Override.Keys) { $values[$key] = $Override[$key] }
+        $parent = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $folder = Join-Path $parent $Name
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        Set-Content -LiteralPath (Join-Path $folder '.env') -Value @($values.Keys | ForEach-Object { "$_=$($values[$_])" })
+        $folder
+    }
+
+    # A services stack folder "services" under a fresh parent.
+    function script:New-ServicesPlanFolder {
+        param([hashtable]$Override = @{})
+        $values = [ordered]@{
+            START_LOCAL_LAYOUT = '2'; STACK_ROLE = 'services'; COMPOSE_PROJECT_NAME = 'services'; VOLUME_PREFIX = 'services'
+            COMPOSE_PATH_SEPARATOR = ';'; COMPOSE_FILE = 'docker-compose.yml;docker-compose/services-network.yml;docker-compose/postgres.yml'
+        }
+        foreach ($key in $Override.Keys) { $values[$key] = $Override[$key] }
+        $folder = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N'))/services"
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        Set-Content -LiteralPath (Join-Path $folder '.env') -Value @($values.Keys | ForEach-Object { "$_=$($values[$_])" })
+        $folder
+    }
+
     function script:Invoke-RemoveScript {
         param([string[]]$Arguments)
         $output = & pwsh -NoProfile -File $script:RemoveScript @Arguments *>&1 | Out-String
@@ -154,6 +188,189 @@ Describe 'Remove' -Tag 'Unit' {
             $folder = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N'))/Bare"
             $null = New-Item -ItemType Directory -Path $folder -Force
             (Get-RemovalPlan -Folder $folder -KeepData $false).Volumes[0] | Should -BeExactly 'bare_postgres_data'
+        }
+    }
+
+    Context 'Get-RemovalPlan in a stack role' {
+        It 'a standalone plan has no role, no services folder and nothing to drop or unregister' {
+            $plan = Get-RemovalPlan -Folder (New-RemoveFolder) -KeepData $false
+
+            $plan.Role | Should -BeExactly ''
+            $plan.ServicesFolder | Should -BeNullOrEmpty
+            $plan.DropDatabase | Should -BeNullOrEmpty
+            $plan.DropIndexScope | Should -BeNullOrEmpty
+            $plan.Unregister | Should -BeFalse
+        }
+
+        It 'full platform plan: its own three volumes, the images, its database and index scope, the registration, the folder' {
+            $servicesFolder = New-ServicesPlanFolder
+            $folder = New-PlatformPlanFolder -ServicesFolder $servicesFolder
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $false
+
+            $plan.Role | Should -BeExactly 'platform'
+            $plan.DownArgs | Should -Be @('down', '-v', '--remove-orphans')
+            $plan.Volumes | Should -Be @('tenant_cms-content-data', 'tenant_assets-data', 'tenant_modules-data')
+            $plan.Images | Should -Be @('vc-platform:tenant-latest', 'vc-frontend:tenant-latest')
+            $plan.ServicesFolder | Should -BeExactly $servicesFolder
+            $plan.DropDatabase | Should -BeExactly 'VirtoCommerce_tenant'
+            $plan.DropIndexScope | Should -BeExactly 'tenant'
+            $plan.Unregister | Should -BeTrue
+            $plan.DeletePaths | Should -Be @($folder)
+        }
+
+        It 'a platform plan never lists a server volume or the certificates volume' {
+            $folder = New-PlatformPlanFolder -ServicesFolder (New-ServicesPlanFolder) -Override @{ VOLUME_PREFIX = 'services' }
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $false
+
+            foreach ($forbidden in 'postgres_data', 'mysql_data', 'mssql_data', 'esdata01', 'redisdata', 'certs') {
+                $plan.Volumes | Should -Not -Contain "services_$forbidden"
+            }
+            $plan.Volumes | ForEach-Object { $_ | Should -Match '_(cms-content-data|assets-data|modules-data)$' }
+        }
+
+        It 'resolves a relative SERVICES_FOLDER against the platform folder' {
+            $servicesFolder = New-ServicesPlanFolder
+            $folder = New-PlatformPlanFolder -ServicesFolder '../services'
+            Move-Item -LiteralPath $servicesFolder -Destination (Join-Path (Split-Path -Parent $folder) 'services')
+
+            (Get-RemovalPlan -Folder $folder -KeepData $false).ServicesFolder | Should -BeExactly (Join-Path (Split-Path -Parent $folder) 'services')
+        }
+
+        It 'drops no index scope for a platform stack that uses no Elasticsearch' {
+            $folder = New-PlatformPlanFolder -ServicesFolder (New-ServicesPlanFolder) -WithoutElasticsearch
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $false
+
+            $plan.DropIndexScope | Should -BeNullOrEmpty
+            $plan.DropDatabase | Should -BeExactly 'VirtoCommerce_tenant'
+        }
+
+        # An empty value must never fall back to what a standalone stack uses: VirtoCommerce3 and the scope "default" are
+        # another stack's, and the services stack's own database holds them.
+        It 'takes the P11 defaults of the project for an empty DB_NAME and SEARCH_SCOPE, never the standalone ones' {
+            $folder = New-PlatformPlanFolder -ServicesFolder (New-ServicesPlanFolder) -Name 'my-tenant' -Override @{ DB_NAME = ''; SEARCH_SCOPE = ''; VOLUME_PREFIX = '' }
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $false
+
+            $plan.DropDatabase | Should -BeExactly 'VirtoCommerce_my_tenant'
+            $plan.DropIndexScope | Should -BeExactly 'my-tenant'
+            $plan.Volumes[0] | Should -BeExactly 'my-tenant_cms-content-data'
+        }
+
+        It 'keepData platform plan: down without -v, no volume, nothing to drop or unregister, every child but .env' {
+            $folder = New-PlatformPlanFolder -ServicesFolder (New-ServicesPlanFolder)
+            foreach ($child in 'start.ps1', 'docker-compose.yml') {
+                $null = New-Item -ItemType File -Path (Join-Path $folder $child)
+            }
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $true
+
+            $plan.DownArgs | Should -Be @('down', '--remove-orphans')
+            @($plan.Volumes) | Should -HaveCount 0
+            $plan.DropDatabase | Should -BeNullOrEmpty
+            $plan.DropIndexScope | Should -BeNullOrEmpty
+            $plan.Unregister | Should -BeFalse
+            ($plan.DeletePaths | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object) | Should -Be @('docker-compose.yml', 'start.ps1')
+        }
+
+        It 'full services plan: no image, the servers'' volumes, nothing to drop or unregister, the folder' {
+            $folder = New-ServicesPlanFolder
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $false
+
+            $plan.Role | Should -BeExactly 'services'
+            @($plan.Images) | Should -HaveCount 0
+            $plan.Volumes | Should -Contain 'services_postgres_data'
+            $plan.Volumes | Should -Contain 'services_esdata01'
+            $plan.Volumes | Should -Contain 'services_certs'
+            $plan.ServicesFolder | Should -BeExactly $folder
+            $plan.DropDatabase | Should -BeNullOrEmpty
+            $plan.DropIndexScope | Should -BeNullOrEmpty
+            $plan.Unregister | Should -BeFalse
+            $plan.DeletePaths | Should -Be @($folder)
+        }
+
+        It 'keepData services plan keeps stacks/ beside .env, and deletes the other children' {
+            $folder = New-ServicesPlanFolder
+            $null = New-Item -ItemType Directory -Path (Join-Path $folder 'stacks') -Force
+            foreach ($child in 'stacks/tenant.json', 'stacks/.lock', 'start.ps1', 'docker-compose.yml') {
+                $null = New-Item -ItemType File -Path (Join-Path $folder $child)
+            }
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $true
+
+            @($plan.Images) | Should -HaveCount 0
+            @($plan.Volumes) | Should -HaveCount 0
+            ($plan.DeletePaths | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object) | Should -Be @('docker-compose.yml', 'start.ps1')
+        }
+
+        # Review fix: -keepData keeps the registry, and a registered platform stack that sits inside the services folder is not
+        # the services stack's to delete. A stale registration, and an unregistered folder, are no such stack.
+        It 'keepData services plan keeps a registered platform folder inside it whole, and deletes every other child (a stale registration and an unregistered folder keep nothing)' {
+            $folder = New-ServicesPlanFolder
+            foreach ($child in 'stacks/placeholder', 'start.ps1', 'registered/.env', 'registered/start.ps1', 'unregistered/.env', 'gone/.env') {
+                $null = New-Item -ItemType File -Path (Join-Path $folder $child) -Force
+            }
+            $platformTable = {
+                param([string]$Name)
+                @{
+                    COMPOSE_PROJECT_NAME = $Name; PLATFORM_HOSTNAME = "$Name.dev.internal"; DB_NAME = "VirtoCommerce_$Name"; SEARCH_SCOPE = $Name
+                    REDIS_CHANNEL = "VirtoCommerceChannel-$Name"; REDIS_DATABASE = '0'; PLATFORM_PORT = '9000'; FRONTEND_PORT = '9443'; VOLUME_PREFIX = $Name
+                }
+            }
+            foreach ($name in 'registered', 'gone') {
+                Write-StackRegistration $folder (New-StackRegistration (& $platformTable $name) ([string[]]@('docker-compose/shared-redis.yml')) (Join-Path $folder $name) $name)
+            }
+            Remove-Item -LiteralPath (Join-Path $folder 'gone') -Recurse -Force
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $true
+
+            $relative = $plan.DeletePaths | ForEach-Object { [System.IO.Path]::GetRelativePath($folder, $_) -replace '\\', '/' } | Sort-Object
+            @($relative | Where-Object { $_ -eq 'registered' -or $_ -like 'registered/*' }) | Should -HaveCount 0
+            $relative | Should -Contain 'start.ps1'
+            $relative | Should -Contain 'unregistered'
+            @($relative | Where-Object { $_ -eq 'stacks' -or $_ -like 'stacks/*' -or $_ -eq '.env' }) | Should -HaveCount 0
+        }
+
+        # A full services remove takes the folder whole: only -ignoreStacks reaches it with a registered stack, by choice.
+        It 'full services plan deletes the folder as a whole even with a registered platform folder inside it' {
+            $folder = New-ServicesPlanFolder
+            $null = New-Item -ItemType File -Path (Join-Path $folder 'registered/.env') -Force
+            Write-StackRegistration $folder (New-StackRegistration @{
+                    COMPOSE_PROJECT_NAME = 'registered'; PLATFORM_HOSTNAME = 'registered.dev.internal'; DB_NAME = 'VirtoCommerce_registered'; SEARCH_SCOPE = 'registered'
+                    REDIS_CHANNEL = 'VirtoCommerceChannel-registered'; REDIS_DATABASE = '0'; PLATFORM_PORT = '9000'; FRONTEND_PORT = '9443'; VOLUME_PREFIX = 'registered'
+                } ([string[]]@('docker-compose/shared-redis.yml')) (Join-Path $folder 'registered') 'registered')
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $false
+
+            $plan.DeletePaths | Should -Be @($folder)
+        }
+
+        # Task 3 note: the services folder may sit inside the platform folder (SERVICES_FOLDER=./services). Deleting it would
+        # destroy the services stack's .env, its secrets and its registry.
+        It 'full platform plan with the services folder inside it deletes every child but that folder (<Mode>)' -ForEach @(
+            @{ Mode = 'full'; KeepData = $false }
+            @{ Mode = 'keepData'; KeepData = $true }
+        ) {
+            $folder = New-PlatformPlanFolder -ServicesFolder './services'
+            $servicesFolder = Join-Path $folder 'services'
+            $null = New-Item -ItemType Directory -Path (Join-Path $servicesFolder 'stacks') -Force
+            foreach ($child in 'services/.env', 'services/docker-compose.yml', 'services/stacks/tenant.json', 'start.ps1', 'docker-compose/platform.yml', 'backend/x.txt') {
+                $null = New-Item -ItemType File -Path (Join-Path $folder $child) -Force
+            }
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $KeepData
+
+            $relative = $plan.DeletePaths | ForEach-Object { [System.IO.Path]::GetRelativePath($folder, $_) -replace '\\', '/' } | Sort-Object
+            $relative | Should -Not -Contain '.'
+            @($relative | Where-Object { $_ -eq 'services' -or $_ -like 'services/*' }) | Should -HaveCount 0
+            $relative | Should -Contain 'start.ps1'
+            $relative | Should -Contain 'backend'
+            $relative | Should -Contain 'docker-compose'
+            # A full remove takes .env too; keepData keeps it.
+            if ($KeepData) { $relative | Should -Not -Contain '.env' } else { $relative | Should -Contain '.env' }
         }
     }
 

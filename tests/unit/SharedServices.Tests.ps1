@@ -922,6 +922,26 @@ exit 99
     }
 }
 
+Describe 'Format-RunningStacks' -Tag 'Unit' {
+    It 'names each running project with the folder of its registration, in the order given' {
+        $registrations = [pscustomobject[]]@(
+            [pscustomobject]@{ project = 'mgmt'; folder = '/work/mgmt'; Stale = $false }
+            [pscustomobject]@{ project = 'tenant'; folder = '/work/tenant'; Stale = $false }
+        )
+
+        $names = Format-RunningStacks -Registrations $registrations -Projects ([string[]]@('tenant', 'mgmt'))
+
+        @($names) | Should -Be @('tenant (/work/tenant)', 'mgmt (/work/mgmt)')
+    }
+
+    It 'returns nothing for no running project' {
+        # Assigned first: the function returns its array wrapped (unary comma), and the assignment unwraps it.
+        $names = Format-RunningStacks -Registrations ([pscustomobject[]]@()) -Projects ([string[]]@())
+
+        $names.Count | Should -Be 0
+    }
+}
+
 Describe 'Get-PlatformPublicUrl' -Tag 'Unit' {
     BeforeAll {
         $script:PlatformHttps = [string[]]@('../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/https.yml', 'docker-compose/platform.yml')
@@ -989,5 +1009,232 @@ Describe 'Get-StackProjectNameError' -Tag 'Unit' {
         Get-StackProjectNameError -EnvValues @{ STACK_ROLE = 'platform'; COMPOSE_PROJECT_NAME = 'tenant' } | Should -BeNullOrEmpty
         Get-StackProjectNameError -EnvValues @{ STACK_ROLE = 'services' } | Should -BeNullOrEmpty
         Get-StackProjectNameError -EnvValues @{ STACK_ROLE = '' } | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Select-StackIndexNames (P8)' -Tag 'Unit' {
+    BeforeAll {
+        # GET /_alias: index name -> alias names. Two stacks, "tenant" and "tenant-2", whose names overlap as prefixes.
+        $script:Aliases = @{
+            'tenant-product-ab12cd34ef'   = @('tenant-product-active')
+            'tenant-2-product-zz99yy88xx' = @('tenant-2-product-active')
+        }
+        $script:IndexNames = [string[]]@(
+            'tenant-product-ab12cd34ef', 'tenant-product-0123456789', 'tenant-2-product-zz99yy88xx', 'tenant-2-membership', 'tenant-member', '.kibana_1'
+        )
+    }
+
+    # Review Focus 3: removing scope tenant while a stack with scope tenant-2 exists.
+    It 'returns the indexes of the own aliases, then the own orphans, and nothing of tenant-2 or of a doc type tenant never aliased (Review Focus 3)' {
+        $names = Select-StackIndexNames -Scope 'tenant' -Aliases $script:Aliases -IndexNames $script:IndexNames
+
+        $names | Should -Be @('tenant-product-ab12cd34ef', 'tenant-product-0123456789')
+    }
+
+    It 'follows the active and the backup alias, each with its index, and lists an index once' {
+        $aliases = @{
+            'tenant-product-ab12cd34ef'  = @('tenant-product-active')
+            'tenant-product-0123456789'  = @('tenant-product-backup')
+            'tenant-category-ab12cd34ef' = @('tenant-category-active')
+        }
+
+        $names = Select-StackIndexNames -Scope 'tenant' -Aliases $aliases -IndexNames ([string[]]@($aliases.Keys))
+
+        $names | Should -HaveCount 3
+        $names | Should -Contain 'tenant-product-0123456789'
+        $names | Should -Contain 'tenant-category-ab12cd34ef'
+    }
+
+    It 'deletes an orphan without a suffix when its doc type is an own alias type' {
+        $names = Select-StackIndexNames -Scope 'tenant' -Aliases $script:Aliases -IndexNames ([string[]]@('tenant-product-ab12cd34ef', 'tenant-product'))
+
+        $names | Should -Be @('tenant-product-ab12cd34ef', 'tenant-product')
+    }
+
+    It 'keeps an index whose suffix is not ten lower case letters or digits' {
+        $names = Select-StackIndexNames -Scope 'tenant' -Aliases $script:Aliases -IndexNames ([string[]]@('tenant-product-ab12cd34ef', 'tenant-product-short', 'tenant-product-ab12cd34efgh', 'tenant-product-AB12CD34EF'))
+
+        $names | Should -Be @('tenant-product-ab12cd34ef')
+    }
+
+    It 'returns nothing for a scope with no alias: there are no own doc types to match an orphan against' {
+        $names = Select-StackIndexNames -Scope 'other' -Aliases $script:Aliases -IndexNames $script:IndexNames
+
+        @($names) | Should -HaveCount 0
+    }
+
+    It 'lowercases the scope and escapes it: a dot in the scope is no wildcard' {
+        $aliases = @{ 'a.b-product-ab12cd34ef' = @('a.b-product-active'); 'axb-product-ab12cd34ef' = @('axb-product-active') }
+
+        $names = Select-StackIndexNames -Scope 'A.B' -Aliases $aliases -IndexNames ([string[]]@($aliases.Keys))
+
+        $names | Should -Be @('a.b-product-ab12cd34ef')
+    }
+
+    It 'takes no alias of another stack for its own, whatever the aliases of an index also say' {
+        $aliases = @{ 'tenant-product-ab12cd34ef' = @('shared-alias', 'tenant-product-active'); 'elsewhere-1' = @('shared-alias') }
+
+        $names = Select-StackIndexNames -Scope 'tenant' -Aliases $aliases -IndexNames ([string[]]@($aliases.Keys))
+
+        $names | Should -Be @('tenant-product-ab12cd34ef')
+    }
+}
+
+Describe 'Remove-StackSearchIndexes (S12)' -Tag 'Unit' {
+    BeforeEach {
+        $global:IndexCalls = [System.Collections.Generic.List[string]]::new()
+        Mock Invoke-RestMethod {
+            $global:IndexCalls.Add("$Method $Uri")
+            if ($Method -eq 'Get' -and "$Uri" -like '*/_alias') {
+                [pscustomobject]@{
+                    'tenant-product-ab12cd34ef'   = [pscustomobject]@{ aliases = [pscustomobject]@{ 'tenant-product-active' = [pscustomobject]@{} } }
+                    'tenant-2-product-zz99yy88xx' = [pscustomobject]@{ aliases = [pscustomobject]@{ 'tenant-2-product-active' = [pscustomobject]@{} } }
+                    'tenant-product-0123456789'   = [pscustomobject]@{ aliases = [pscustomobject]@{} }
+                }
+            }
+            elseif ($Method -eq 'Get') {
+                , @([pscustomobject]@{ index = 'tenant-product-ab12cd34ef' }, [pscustomobject]@{ index = 'tenant-product-0123456789' }, [pscustomobject]@{ index = 'tenant-2-product-zz99yy88xx' }, [pscustomobject]@{ index = 'tenant-member' })
+            }
+            else {
+                [pscustomobject]@{ acknowledged = $true }
+            }
+        }
+        $script:EsValues = [ordered]@{ ES_PORT = '9201'; ELASTIC_PASSWORD = 'es-secret'; COMPOSE_FILE = 'docker-compose.yml;docker-compose/elasticsearch.yml' }
+    }
+
+    AfterAll {
+        Remove-Variable -Name IndexCalls -Scope Global -ErrorAction Ignore
+    }
+
+    It 'lists the aliases and the indexes, then deletes each own index by its exact name, over http without HTTPS' {
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+
+        $reason | Should -BeNullOrEmpty
+        @($global:IndexCalls) | Should -Be @(
+            'Get http://localhost:9201/_alias'
+            'Get http://localhost:9201/_cat/indices?format=json&h=index'
+            'Delete http://localhost:9201/tenant-product-ab12cd34ef'
+            'Delete http://localhost:9201/tenant-product-0123456789'
+        )
+    }
+
+    It 'uses https and skips the certificate check when the services stack lists https.yml, and sends the elastic user''s basic credentials' {
+        $script:EsValues['COMPOSE_FILE'] = 'docker-compose.yml;docker-compose/https.yml;docker-compose/elasticsearch.yml'
+
+        $null = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+
+        @($global:IndexCalls) | ForEach-Object { $_ | Should -BeLike '* https://localhost:9201/*' }
+        $expected = 'Basic ' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('elastic:es-secret'))
+        Should -Invoke Invoke-RestMethod -Times 4 -Exactly -ParameterFilter { $SkipCertificateCheck -and $Headers['Authorization'] -ceq $expected }
+    }
+
+    It 'returns Elasticsearch''s reason when a delete fails, after trying the others' {
+        Mock Invoke-RestMethod {
+            $global:IndexCalls.Add("$Method $Uri")
+            if ("$Uri" -like '*/_alias') {
+                [pscustomobject]@{ 'tenant-product-ab12cd34ef' = [pscustomobject]@{ aliases = [pscustomobject]@{ 'tenant-product-active' = [pscustomobject]@{} } } }
+            }
+            elseif ($Method -eq 'Get') {
+                , @([pscustomobject]@{ index = 'tenant-product-ab12cd34ef' }, [pscustomobject]@{ index = 'tenant-product-0123456789' })
+            }
+            elseif ("$Uri" -like '*ab12cd34ef') {
+                throw [System.Net.Http.HttpRequestException]::new('Response status code does not indicate success: 400 (Bad Request).')
+            }
+        }
+
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+
+        $reason | Should -BeLike '*tenant-product-ab12cd34ef*400*'
+        @($global:IndexCalls) | Should -Contain 'Delete http://localhost:9201/tenant-product-0123456789'
+    }
+
+    It 'treats an index Elasticsearch no longer has as deleted' {
+        Mock Invoke-RestMethod {
+            $global:IndexCalls.Add("$Method $Uri")
+            if ("$Uri" -like '*/_alias') {
+                [pscustomobject]@{ 'tenant-product-ab12cd34ef' = [pscustomobject]@{ aliases = [pscustomobject]@{ 'tenant-product-active' = [pscustomobject]@{} } } }
+            }
+            elseif ($Method -eq 'Get') {
+                , @([pscustomobject]@{ index = 'tenant-product-ab12cd34ef' })
+            }
+            else {
+                throw [System.Net.Http.HttpRequestException]::new('Response status code does not indicate success: 404 (Not Found).', $null, [System.Net.HttpStatusCode]::NotFound)
+            }
+        }
+
+        Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' | Should -BeNullOrEmpty
+    }
+
+    It 'returns the reason when Elasticsearch cannot be reached, deleting nothing' {
+        Mock Invoke-RestMethod { throw [System.Net.Http.HttpRequestException]::new('Connection refused (localhost:9201)') }
+
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+
+        $reason | Should -BeLike '*Connection refused*'
+        Should -Invoke Invoke-RestMethod -Times 1 -Exactly
+    }
+
+    # A default of 9200 would send the deletes to whatever else listens there.
+    It 'returns a reason, and sends nothing, when the services .env has no <Key>' -ForEach @(
+        @{ Key = 'ES_PORT' }
+        @{ Key = 'ELASTIC_PASSWORD' }
+    ) {
+        $script:EsValues[$Key] = ''
+
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+
+        $reason | Should -BeLike "*$Key*"
+        Should -Invoke Invoke-RestMethod -Times 0
+    }
+}
+
+Describe 'Remove-StackDatabase (S12)' -Tag 'Unit' {
+    BeforeEach {
+        $script:Bin = Join-Path $TestDrive "fake-docker-$([guid]::NewGuid().ToString('N'))"
+        $script:PreviousPath = $env:PATH
+        $script:ServicesFolder = New-Folder "services-$([guid]::NewGuid().ToString('N'))"
+    }
+
+    AfterEach {
+        $env:PATH = $script:PreviousPath
+    }
+
+    It 'throws for a database name that is not letters, digits and underscores' {
+        { Remove-StackDatabase -ServicesFolder $script:ServicesFolder -Provider 'postgres' -DbName 'a;b' } | Should -Throw -ExceptionType ([System.ArgumentException]) -ExpectedMessage "*'a;b'*"
+        { Remove-StackDatabase -ServicesFolder $script:ServicesFolder -Provider 'postgres' -DbName '' } | Should -Throw -ExceptionType ([System.ArgumentException])
+    }
+
+    It 'runs the <Provider> drop in vc-db of the services folder, with the password from the container, and returns $null' -Skip:$IsWindows -ForEach @(
+        @{ Provider = 'postgres'; Expected = @('psql -U postgres -c ''DROP DATABASE IF EXISTS "VirtoCommerce_tenant" WITH (FORCE)''') }
+        @{ Provider = 'mysql'; Expected = @('mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e ''DROP DATABASE IF EXISTS `VirtoCommerce_tenant`''') }
+        @{ Provider = 'sqlserver'; Expected = @('/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -b -Q "IF DB_ID(''VirtoCommerce_tenant'') IS NOT NULL BEGIN ALTER DATABASE [VirtoCommerce_tenant] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [VirtoCommerce_tenant] END"') }
+    ) {
+        # The fake records the folder it ran in beside the arguments.
+        $log = New-FakeCommand $script:Bin 'docker' 'pwd >> "$0.cwd"'
+        $env:PATH = "$script:Bin$([System.IO.Path]::PathSeparator)$script:PreviousPath"
+
+        $reason = Remove-StackDatabase -ServicesFolder $script:ServicesFolder -Provider $Provider -DbName 'VirtoCommerce_tenant'
+
+        $reason | Should -BeNullOrEmpty
+        @(Get-FakeCommandCalls $log) | Should -Be @("compose exec -T vc-db sh -c $Expected")
+        # One argument for the whole command: compose, exec, -T, vc-db, sh, -c, <command>.
+        @(Get-FakeCommandArgumentCounts $log) | Should -Be @(7)
+        (Get-Content -LiteralPath (Join-Path $script:Bin 'docker.cwd')) | Should -Be @((Resolve-Path -LiteralPath $script:ServicesFolder).ProviderPath)
+    }
+
+    It 'returns the reason when the drop fails' -Skip:$IsWindows {
+        $null = New-FakeCommand $script:Bin 'docker' 'echo "ERROR: database is being accessed by other users" >&2; exit 1'
+        $env:PATH = "$script:Bin$([System.IO.Path]::PathSeparator)$script:PreviousPath"
+
+        $reason = Remove-StackDatabase -ServicesFolder $script:ServicesFolder -Provider 'postgres' -DbName 'VirtoCommerce_tenant'
+
+        $reason | Should -BeLike '*being accessed by other users*'
+    }
+
+    It 'returns a reason when docker exec exits non-zero and says nothing' -Skip:$IsWindows {
+        $null = New-FakeCommand $script:Bin 'docker' 'exit 7'
+        $env:PATH = "$script:Bin$([System.IO.Path]::PathSeparator)$script:PreviousPath"
+
+        Remove-StackDatabase -ServicesFolder $script:ServicesFolder -Provider 'mysql' -DbName 'db1' | Should -BeLike '*exit code 7*'
     }
 }

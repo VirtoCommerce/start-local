@@ -35,20 +35,10 @@ try {
         # Assigned first: the registry returns its array wrapped (unary comma), and the assignment unwraps it.
         $registrations = Get-StackRegistrations -ServicesFolder $solutionPath
         # S10: a stale registration (its folder is gone, or its file can't be read) is reported, then ignored.
-        foreach ($registration in $registrations | Where-Object { $_.Stale }) {
-            if ($registration.PSObject.Properties['Error']) {
-                Write-Warning "Ignoring a stale stack registration: $($registration.Error)"
-            }
-            else {
-                Write-Warning "Ignoring the stale registration of stack '$($registration.project)': its folder '$($registration.folder)' no longer exists."
-            }
-        }
+        Write-StaleRegistrationWarnings -Registrations $registrations
         $runningProjects = Get-RunningStackProjects -Registrations $registrations
         if ($runningProjects.Count -gt 0) {
-            $runningStacks = foreach ($project in $runningProjects) {
-                $folder = ($registrations | Where-Object { $_.project -ceq $project } | Select-Object -First 1).folder
-                "$project ($folder)"
-            }
+            $runningStacks = Format-RunningStacks -Registrations $registrations -Projects $runningProjects
             Write-ScriptError "Platform stacks run on this services stack's servers: $($runningStacks -join ', '). Stopping removes the servers' containers, and those stacks keep running without their database, search index and cache until this stack starts again (the data stays, and the shared network stays while a stack is attached; start puts the servers back on it). Stop each stack first (./stop.ps1 in its folder), or run ./stop.ps1 -ignoreStacks to stop the servers anyway."
             exit 1
         }
