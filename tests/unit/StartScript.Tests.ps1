@@ -682,6 +682,26 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
             $settings.Assets.FileSystem.PublicUrl | Should -BeExactly 'https://tenant.dev.internal:8091/assets/'
         }
 
+        It 'points the Host settings at the published ports of the services .env (S14), with the stack own database, scope and channels' {
+            $stacks = New-StartStacks -PlatformFiles $script:NoStorefront -ServicesEnv @{ REDIS_PORT = '6380'; PGSQL_PORT = '5433'; ES_PORT = '9201' } -PlatformEnv @{ PLATFORM_SOURCE_PATH = $script:SourceFolder; REDIS_DATABASE = '2' }
+            # The platform .env leaves these keys to the services stack (P2): the ports can only come from the merged table.
+            $platformDocument = Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')
+            foreach ($servicesKey in 'REDIS_PORT', 'PGSQL_PORT', 'ES_PORT') {
+                Get-EnvValue -Document $platformDocument -Key $servicesKey | Should -BeNullOrEmpty -Because "$servicesKey belongs to the services .env"
+            }
+
+            $run = Invoke-StartScript $stacks.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $settings = Get-Content -LiteralPath (Join-Path $script:SourceFolder 'VirtoCommerce.Platform.Web.settings.json') -Raw | ConvertFrom-Json
+            $settings.ConnectionStrings.RedisConnectionString | Should -BeLike 'localhost:6380,*defaultDatabase=2'
+            $settings.ConnectionStrings.VirtoCommerce | Should -BeLike '*Host=localhost;Port=5433;Database=VirtoCommerce_tenant'
+            $settings.Search.ElasticSearch8.Server | Should -BeExactly 'https://localhost:9201'
+            $settings.Search.Scope | Should -BeExactly 'tenant'
+            $settings.Caching.Redis.ChannelName | Should -BeExactly 'VirtoCommerceChannel-tenant'
+            $settings.PushNotifications.RedisBackplane.ChannelName | Should -BeExactly 'VirtoCommerceChannel-tenant'
+        }
+
         It 'listens on the Docker bridge too, with no storefront listed (S8)' {
             $stacks = New-StartStacks -PlatformFiles $script:NoStorefront -PlatformEnv @{ PLATFORM_SOURCE_PATH = $script:SourceFolder }
 
