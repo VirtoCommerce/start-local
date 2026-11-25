@@ -249,6 +249,28 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             }
         }
 
+        It 'the generated files: extra_hosts and SSL_CERT_DIR resolve, and the extra-CA file wins over the Elasticsearch overlay (S8, S13)' {
+            $files = $script:platformFiles.Https + 'docker-compose/platform-peers.yml' + 'docker-compose/platform-extra-ca.yml'
+            $fixture = New-Fixture -ServicesFiles $script:servicesFiles.Https -PlatformFiles $files
+            $caFile = Join-Path $fixture.Root 'local-ca.pem'
+            Set-Content -LiteralPath $caFile -Value 'not a real certificate'
+            Write-PeersComposeFile -SolutionFolder $fixture.PlatformFolder -Hostnames (Get-PeerHostnames 'Mgmt.dev.internal;tenant.dev.internal')
+            Write-ExtraCaComposeFile -SolutionFolder $fixture.PlatformFolder -MountPlan (Get-ExtraCaMountPlan -Value $caFile -BaseDirectory $fixture.PlatformFolder) -WithElasticsearchCa $true
+
+            $platform = (Invoke-ComposeConfigJson $fixture.PlatformFolder).services.'vc-platform-web'
+
+            # Compose reports the short syntax "<name>:host-gateway" as "<name>=host-gateway" (5.7.1 and 2.24.6).
+            @($platform.extra_hosts) | Should -Be @('mgmt.dev.internal=host-gateway', 'tenant.dev.internal=host-gateway')
+            # Both files set SSL_CERT_DIR: the later one, which also keeps the services CA folder, decides.
+            $platform.environment.SSL_CERT_DIR | Should -BeExactly '/etc/ssl/certs:/certs/ca:/usr/local/share/start-local-ca'
+            $mount = @($platform.volumes | Where-Object { $_.target -eq '/usr/local/share/start-local-ca/1-local-ca.pem' })
+            $mount.Count | Should -Be 1
+            $mount[0].source | Should -BeExactly $caFile
+            $mount[0].read_only | Should -BeTrue
+            # The Elasticsearch overlay's own mount of the certificates volume stays.
+            @($platform.volumes | Where-Object { $_.target -eq '/certs' }).Count | Should -Be 1
+        }
+
         It 'with no service loads: a source platform and no storefront (P12)' {
             $fixture = New-Fixture -ServicesFiles $script:servicesFiles.Http -PlatformFiles @('docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml')
 

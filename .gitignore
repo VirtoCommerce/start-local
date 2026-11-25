@@ -9,3 +9,5 @@
 /backend/wait-for-it.sh
 /frontend/artifact/
 /docker-compose/platform-modules.yml
+/docker-compose/platform-peers.yml
+/docker-compose/platform-extra-ca.yml

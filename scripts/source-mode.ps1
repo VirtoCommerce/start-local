@@ -209,6 +209,27 @@ function ConvertTo-ComposeYamlString {
     '"' + $escaped + '"'
 }
 
+function Write-GeneratedComposeFile {
+    # Writes a generated compose file into the solution folder (UTF-8 without BOM, creating its folder), or deletes it
+    # when Content is empty: no stale file stays listed after its source value is cleared. Name is the file's path
+    # relative to the solution folder.
+    [CmdletBinding()]
+    [OutputType([void])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$SolutionFolder,
+        [Parameter(Mandatory, Position = 1)][string]$Name,
+        [Parameter(Position = 2)][AllowNull()][AllowEmptyString()][string]$Content
+    )
+
+    $path = Join-Path $SolutionFolder $Name
+    if ([string]::IsNullOrEmpty($Content)) {
+        Remove-Item -LiteralPath $path -Force -ErrorAction Ignore
+        return
+    }
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
+    [System.IO.File]::WriteAllText($path, $Content, [System.Text.UTF8Encoding]::new($false))
+}
+
 function New-ModulesComposeYaml {
     # The content of docker-compose/platform-modules.yml: one bind mount per plan entry, over the image's modules folder
     # (a whole modules folder) or one module in it (a *.Web folder).
@@ -240,13 +261,7 @@ function Write-ModulesComposeFile {
         [Parameter(Mandatory, Position = 1)][AllowEmptyCollection()][pscustomobject[]]$MountPlan
     )
 
-    $path = Join-Path $SolutionFolder $script:ComposeModulesFile
-    if ($MountPlan.Count -eq 0) {
-        Remove-Item -LiteralPath $path -Force -ErrorAction Ignore
-        return
-    }
-    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
-    [System.IO.File]::WriteAllText($path, (New-ModulesComposeYaml -MountPlan $MountPlan), [System.Text.UTF8Encoding]::new($false))
+    Write-GeneratedComposeFile $SolutionFolder $script:ComposeModulesFile $(if ($MountPlan.Count -gt 0) { New-ModulesComposeYaml -MountPlan $MountPlan })
 }
 
 function Test-FileSharing {

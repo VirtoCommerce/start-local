@@ -414,6 +414,12 @@ Describe 'ComposeFiles' -Tag 'Unit' {
                 (Update-ComposeFileList $once $false -Role services) | Should -Be $once
             }
 
+            It 'never emits the generated extra-CA file' {
+                $result = Update-ComposeFileList (Compose 'yml', 'postgres.yml', 'platform.yml') $false -Role services -GeneratedFiles (Compose 'platform-extra-ca.yml') -WarningAction SilentlyContinue
+
+                $result | Should -Not -Contain 'docker-compose/platform-extra-ca.yml'
+            }
+
             It 'drops a shared marker with a warning' {
                 $result = Update-ComposeFileList (Compose 'yml', 'postgres.yml', 'shared-postgres.yml') $false -Role services -WarningVariable warnings -WarningAction SilentlyContinue
 
@@ -451,6 +457,15 @@ Describe 'ComposeFiles' -Tag 'Unit' {
 
                 $result | Should -Not -Contain 'docker-compose/platform-shared-alias.yml'
                 @($warnings | Where-Object { "$_" -like '*platform-shared-alias.yml*STACK_ROLE*' }) | Should -HaveCount 1
+            }
+
+            It 'emits the generated extra-CA file with platform.yml, and never the peers file (S13)' {
+                $files = Compose 'yml', 'postgres.yml', 'platform.yml'
+
+                $result = Update-ComposeFileList $files $false -GeneratedFiles (Compose 'platform-extra-ca.yml', 'platform-peers.yml') -WarningAction SilentlyContinue
+
+                $result | Should -Contain 'docker-compose/platform-extra-ca.yml'
+                $result | Should -Not -Contain 'docker-compose/platform-peers.yml'
             }
 
             It 'rejects an unknown role' {

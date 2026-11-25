@@ -73,10 +73,12 @@ function Get-ProjectPublishedPorts {
         [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][string[]]$ComposeFiles
     )
 
-    # The generated platform-modules.yml alone may be missing: start writes it after the preflight, and it adds bind
-    # mounts, not ports. Any other missing file stays in, so that Compose can name it here and not only at `up`.
+    # A generated file (platform-modules.yml, platform-peers.yml, platform-extra-ca.yml) may be missing: start writes it
+    # after the preflight, and it adds bind mounts, hosts and certificate folders, not ports. Any other missing file stays
+    # in, so that Compose can name it here and not only at `up`.
+    $generatedNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@($script:ComposeFileCatalog | Where-Object { $_.Generated } | ForEach-Object { $_.Name }), [System.StringComparer]::Ordinal)
     $fileArguments = foreach ($file in $ComposeFiles) {
-        if ($file -cne $script:ComposeModulesFile -or (Test-Path -LiteralPath $file -PathType Leaf)) { '-f'; $file }
+        if (-not $generatedNames.Contains($file) -or (Test-Path -LiteralPath $file -PathType Leaf)) { '-f'; $file }
     }
     if (-not $fileArguments) {
         # Without -f, Compose would load the COMPOSE_FILE of .env after all.

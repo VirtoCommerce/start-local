@@ -283,6 +283,8 @@ Describe 'Preflight' -Tag 'Unit' {
             # Without -f, Compose would fall back to the COMPOSE_FILE of .env.
             @{ Label = 'an empty list'; Files = [string[]]@() }
             @{ Label = 'only the generated file, not written yet'; Files = [string[]]@('docker-compose/platform-modules.yml') }
+            @{ Label = 'only the generated peers file, not written yet'; Files = [string[]]@('docker-compose/platform-peers.yml') }
+            @{ Label = 'only the generated extra-CA file, not written yet'; Files = [string[]]@('docker-compose/platform-extra-ca.yml') }
         ) {
             function docker { throw 'docker must not run' }
 
