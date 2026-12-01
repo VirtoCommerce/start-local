@@ -119,6 +119,19 @@ function Rename-LayoutOnePackageManifest {
     "Renamed $relativePath to vc-package.json (the manifest of the last 1.x build)"
 }
 
+function Get-EnvTemplatePath {
+    # The .env template of a solution folder: its own .env.example, else the one of the scripts' repository.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory, Position = 0)][string]$SolutionFolder)
+
+    $templatePath = Join-Path $SolutionFolder '.env.example'
+    if (Test-Path -LiteralPath $templatePath -PathType Leaf) {
+        return $templatePath
+    }
+    Join-Path (Split-Path -Parent $PSScriptRoot) '.env.example'
+}
+
 function Invoke-StartLocalMigration {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -129,11 +142,7 @@ function Invoke-StartLocalMigration {
         return $null
     }
 
-    $templatePath = Join-Path $SolutionFolder '.env.example'
-    if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) {
-        $templatePath = Join-Path $PSScriptRoot '../.env.example'
-    }
-    $migration = Convert-EnvToLayout2 -Document (Read-EnvFile -Path $envPath) -Template (Read-EnvFile -Path $templatePath)
+    $migration = Convert-EnvToLayout2 -Document (Read-EnvFile -Path $envPath) -Template (Read-EnvFile -Path (Get-EnvTemplatePath $SolutionFolder))
 
     # The layout-1 images are not reused: they cannot run under the layout-2 compose files (other ports, no health-check
     # tool in the storefront image), so the installer rebuilds after a migration.

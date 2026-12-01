@@ -101,7 +101,8 @@ function Get-ServerDatabase {
 
 function Test-DataProtectionKeyInRedis {
     # True when the platform's DataProtection key ring (the fixed key VirtoCommerce-Keys) is in this Redis database. The
-    # password is expanded inside the container, so it is on no command line of this host.
+    # password is expanded inside the container, so it is on no command line of this host. A redis-cli that does not
+    # answer fails the smoke: its silence must not pass for "no key ring".
     param(
         [Parameter(Mandatory)][string]$ServicesProject,
         [Parameter(Mandatory)][int]$Database
@@ -109,7 +110,8 @@ function Test-DataProtectionKeyInRedis {
 
     $command = 'redis-cli --no-auth-warning -a "$REDIS_PASSWORD" -n {0} exists VirtoCommerce-Keys' -f $Database
     $result = Invoke-InContainer -Project $ServicesProject -Service 'redis' -Command $command
-    $result.ExitCode -eq 0 -and $result.Output -ceq '1'
+    Assert-Smoke ($result.ExitCode -eq 0 -and $result.Output -cin '0', '1') "redis-cli answered for Redis database $Database (exit $($result.ExitCode): $($result.Output))"
+    $result.Output -ceq '1'
 }
 
 function Get-NetworkMember {
@@ -168,8 +170,8 @@ $ports = @{
 }
 # The development certificate that build.ps1 exports into each platform folder, which is also the certificate both
 # platforms serve (the services stack's certificates volume holds one copy). Each platform trusts it as its own CA file.
-$mgmtCa = Join-Path $mgmt 'backend/certs/localhost.pem'
-$tenantCa = Join-Path $tenant 'backend/certs/localhost.pem'
+$mgmtCa = Join-Path (Get-DevCertificateFolder -SolutionFolder $mgmt) $script:DevCertificateFileName
+$tenantCa = Join-Path (Get-DevCertificateFolder -SolutionFolder $tenant) $script:DevCertificateFileName
 
 $null = New-Item -ItemType Directory -Path $work
 # Entry scripts never run with the repository root as the working directory; a tenant remove deletes its own folder.
@@ -234,7 +236,8 @@ try {
     foreach ($key in 'mgmt', 'tenant') {
         $expectedDatabase = "VirtoCommerce_$key"
         Assert-Smoke ($databases -ccontains $expectedDatabase) "the database $expectedDatabase exists ($($databases -join ', '))"
-        Assert-Smoke (Test-Path -LiteralPath (Join-Path $services "stacks/$key.json") -PathType Leaf) "stacks/$key.json registers the stack"
+        $registrationPath = Get-StackRegistryPath -ServicesFolder $services -ProjectName $key
+        Assert-Smoke (Test-Path -LiteralPath $registrationPath -PathType Leaf) "$registrationPath registers the stack"
     }
 
     # 7. P15: the key ring is in each platform's own Redis database. The platform writes it when it first needs it,
@@ -258,8 +261,8 @@ try {
     & pwsh -NoProfile -File (Join-Path $tenant 'remove.ps1') -nonInteractive
     Assert-NativeSuccess 'remove.ps1 in tenant'
     Assert-Smoke (-not (Test-Path -LiteralPath $tenant)) 'the tenant folder is gone'
-    Assert-Smoke (-not (Test-Path -LiteralPath (Join-Path $services 'stacks/tenant.json'))) 'the tenant is unregistered'
-    Assert-Smoke (Test-Path -LiteralPath (Join-Path $services 'stacks/mgmt.json') -PathType Leaf) 'mgmt is still registered'
+    Assert-Smoke (-not (Test-Path -LiteralPath (Get-StackRegistryPath -ServicesFolder $services -ProjectName $tenantProject))) 'the tenant is unregistered'
+    Assert-Smoke (Test-Path -LiteralPath (Get-StackRegistryPath -ServicesFolder $services -ProjectName $mgmtProject) -PathType Leaf) 'mgmt is still registered'
     Assert-Smoke (Watch-Url-Up -ApiUrl "https://localhost:$($ports.MgmtPlatform)/health" -TimeoutMinutes 2 -RetrySeconds 10 -WaitSeconds 0) 'mgmt still answers /health after the tenant was removed'
     $databasesAfter = Get-ServerDatabase -ServicesProject $servicesProject
     Assert-Smoke ($databasesAfter -ccontains 'VirtoCommerce_mgmt') "VirtoCommerce_mgmt is still there ($($databasesAfter -join ', '))"

@@ -53,7 +53,9 @@ function Resolve-ServicesFolder {
 function Get-ServicesStackInfo {
     # What a platform stack needs to know of its services stack, read from the services folder's .env; $null when the
     # folder has no .env or its STACK_ROLE is not 'services'. NetworkName and CertsVolume are the two keys the services
-    # start writes (P5): empty before its first start.
+    # start writes (P5): empty before its first start. A .env that can't be read or used (a broken line, an invalid
+    # STACK_ROLE or COMPOSE_FILE, no permission) throws InvalidOperationException naming that .env, so no caller sends the
+    # user to their own .env.
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -64,19 +66,23 @@ function Get-ServicesStackInfo {
     if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
         return $null
     }
-    $document = Read-EnvFile -Path $envPath
-    $table = Get-EnvTable -Document $document
-    if ((Get-StackRole -EnvValues $table) -cne 'services') {
-        return $null
+    try {
+        $document = Read-EnvFile -Path $envPath
+        $table = Get-EnvTable -Document $document
+        if ((Get-StackRole -EnvValues $table) -cne 'services') {
+            return $null
+        }
+        [pscustomobject]@{
+            Folder      = $ServicesFolder
+            ProjectName = Get-SolutionProjectName -Document $document -SolutionFolder $ServicesFolder
+            Features    = Get-ComposeFeatures -ComposeFiles (Get-EnvComposeFiles -Document $document)
+            NetworkName = [string]$table['SERVICES_NETWORK_NAME']
+            CertsVolume = [string]$table['SERVICES_CERTS_VOLUME']
+            EnvTable    = $table
+        }
     }
-
-    [pscustomobject]@{
-        Folder      = $ServicesFolder
-        ProjectName = Get-SolutionProjectName -Document $document -SolutionFolder $ServicesFolder
-        Features    = Get-ComposeFeatures -ComposeFiles (Get-EnvComposeFiles -Document $document)
-        NetworkName = [string]$table['SERVICES_NETWORK_NAME']
-        CertsVolume = [string]$table['SERVICES_CERTS_VOLUME']
-        EnvTable    = $table
+    catch [System.FormatException], [System.InvalidOperationException], [System.IO.IOException], [System.UnauthorizedAccessException] {
+        throw [System.InvalidOperationException]::new("The services stack's .env ($envPath) cannot be used: $($_.Exception.Message) Fix it there.", $_.Exception)
     }
 }
 
@@ -118,12 +124,32 @@ function Get-IsolationDefaults {
         [Parameter(Mandatory, Position = 0)][string]$ProjectName
     )
 
+    # The host name's label is a valid one (S6): '_' becomes '-', and it neither starts nor ends with '-' and holds at most
+    # 63 characters, so a folder named 'shop_' gets shop.dev.internal.
+    $label = $ProjectName.Replace('_', '-').Trim('-')
+    if ($label.Length -gt 63) {
+        $label = $label.Substring(0, 63).TrimEnd('-')
+    }
     @{
         DB_NAME           = "VirtoCommerce_$($ProjectName.Replace('-', '_'))"
         SEARCH_SCOPE      = $ProjectName
         REDIS_CHANNEL     = "VirtoCommerceChannel-$ProjectName"
-        PLATFORM_HOSTNAME = "$($ProjectName.Replace('_', '-')).dev.internal"
+        PLATFORM_HOSTNAME = "$label.dev.internal"
     }
+}
+
+function Get-IsolationValue {
+    # An isolation key's value in an .env table, trimmed; an empty one takes its P11 default (Get-IsolationDefaults).
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$ProjectName,
+        [Parameter(Mandatory, Position = 2)][ValidateSet('DB_NAME', 'SEARCH_SCOPE', 'REDIS_CHANNEL', 'PLATFORM_HOSTNAME')][string]$Key
+    )
+
+    $value = ([string]$EnvValues[$Key]).Trim()
+    if ($value) { $value } else { (Get-IsolationDefaults -ProjectName $ProjectName)[$Key] }
 }
 
 function Update-EnvForRole {
@@ -162,8 +188,9 @@ function Update-EnvForRole {
                     $changed.Add($key)
                 }
             }
-            & $setWhenEmpty 'COMPOSE_PROJECT_NAME' (Get-SolutionProjectName -Document $Document -SolutionFolder $SolutionFolder)
-            $defaults = Get-IsolationDefaults -ProjectName (Get-SolutionProjectName -Document $Document -SolutionFolder $SolutionFolder)
+            $projectName = Get-SolutionProjectName -Document $Document -SolutionFolder $SolutionFolder
+            & $setWhenEmpty 'COMPOSE_PROJECT_NAME' $projectName
+            $defaults = Get-IsolationDefaults -ProjectName $projectName
             foreach ($key in $defaults.Keys) {
                 & $setWhenEmpty $key $defaults[$key]
             }

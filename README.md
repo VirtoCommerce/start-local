@@ -195,12 +195,12 @@ Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.
 | `ES_MEM_LIMIT` | Elasticsearch memory limit; it sizes the heap itself |
 | `STACK_ROLE` | empty: a standalone stack (own servers, the default); `services`: the servers only; `platform`: a platform that uses a services stack (see [Shared services](#-shared-services)) |
 | `SERVICES_FOLDER` | `platform` only, required: the services stack's folder, absolute or relative to this folder |
-| `PLATFORM_HOSTNAME` | `platform` only: the platform's one name, a single lower case label before `.dev.internal`; empty means `<project name>.dev.internal` |
+| `PLATFORM_HOSTNAME` | `platform` only: the platform's one name, a single lower case label of at most 63 characters before `.dev.internal`; empty means `<project name>.dev.internal` |
 | `PEER_PLATFORMS_FROM_SOURCE` | `platform` stack with a Docker platform: `;`-separated `PLATFORM_HOSTNAME`s of the platforms it calls that run from source (see [Run from source](#-run-from-source)) |
 | `DB_NAME` | the platform's database; empty means `VirtoCommerce3`, or `VirtoCommerce_<project name>` in a `platform` stack |
 | `SEARCH_SCOPE` | the search index prefix (`Search:Scope`); empty means the platform's default, or the project name in a `platform` stack |
 | `REDIS_CHANNEL` | the Redis channel of the cache and of push notifications; empty means `VirtoCommerceChannel`, or `VirtoCommerceChannel-<project name>` in a `platform` stack |
-| `REDIS_DATABASE` | the Redis database index; empty means `0`, or the lowest free index (0 to 15) in a `platform` stack |
+| `REDIS_DATABASE` | the Redis database index; empty means `0`, or the lowest free index (0 to 15) in a `platform` stack that uses Redis |
 | `EXTRA_CA_CERTS` | `;`-separated certificate files the Docker platform trusts besides the container's own, for example your local CA (see [HTTPS and trust](#-https-and-trust)); a relative path is relative to this folder |
 | `COMPOSE_PROJECT_NAME` | the Compose project name; empty means the folder name. The scripts write it in a `services` or `platform` stack |
 | `SERVICES_NETWORK_NAME`, `SERVICES_CERTS_VOLUME` | `services` only; written by its first `start.ps1`: the shared network (`<project name>-shared`) and the certificates volume. Never set them by hand |
@@ -218,7 +218,7 @@ Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.
 
 ### Writing `.env` before the first install
 
-A wrapper (for example a cloud environment) can write `VirtoLocal/.env` before the first install. The installer keeps that file: it adds the keys it lacks, fills empty passwords, and asks for (or, with `-nonInteractive`, fails on) empty required keys; values that are set stay, unless you pass a parameter for them. For the file to count as a current one, it must set a non-empty `COMPOSE_FILE` and no `DB_PROVIDER` (or `START_LOCAL_LAYOUT=2`); otherwise it is treated as a 1.x file and migrated.
+A wrapper (for example a cloud environment) can write `VirtoLocal/.env` before the first install. The installer keeps that file: it adds the keys it lacks, fills empty passwords, and asks for (or, with `-nonInteractive`, fails on) empty required keys; values that are set stay, unless you pass a parameter for them. For the file to count as a current one, it must set a non-empty `COMPOSE_FILE` or a `STACK_ROLE`, and no `DB_PROVIDER` (or `START_LOCAL_LAYOUT=2`); otherwise it is treated as a 1.x file and migrated.
 
 ## 🧱 Shared services
 
@@ -230,7 +230,7 @@ By default a folder is a **standalone** stack: its own database server, Elastics
 | `services` | the database server, Elasticsearch, Kibana, Redis and the certificates volume; no platform, no storefront, no release channel, no image to build | |
 | `platform` | a platform and a storefront (with their own modules and images) on the servers of a services stack | `SERVICES_FOLDER`, a running services stack |
 
-A `platform` stack uses the services stack's database server always, and Elasticsearch and Redis unless you pass `-skipElasticsearch` or `-skipRedis` (it never uses Kibana). Start refuses a stack that uses a server its services stack does not run.
+A `platform` stack uses the services stack's database server always, and Elasticsearch and Redis unless you pass `-skipElasticsearch` or `-skipRedis` (it never uses Kibana). Start refuses a stack that uses a server its services stack does not run, and tells apart a services folder that does not exist, one that is not a services stack (no `.env` with `STACK_ROLE=services`) and one never started, with the fix for each.
 
 ### Setting up a services stack and two platform stacks
 
@@ -262,21 +262,21 @@ Platforms on one server must not share data, so each `platform` stack has its ow
 
 | Key | Derived default | Isolates |
 |-----|-----------------|----------|
-| `DB_NAME` | `VirtoCommerce_<project name>` | the database |
+| `DB_NAME` | `VirtoCommerce_<project name>`, with each `-` written as `_` | the database |
 | `SEARCH_SCOPE` | `<project name>` | the index and alias prefix |
 | `REDIS_CHANNEL` | `VirtoCommerceChannel-<project name>` | the cache and push notification channels |
-| `REDIS_DATABASE` | the lowest free index (0 to 15) | the key ring and the distributed locks |
-| `PLATFORM_HOSTNAME` | `<project name>.dev.internal` | the platform's URL |
+| `REDIS_DATABASE` | the lowest index (0 to 15) that no other stack using Redis holds; a stack without Redis holds none | the key ring and the distributed locks |
+| `PLATFORM_HOSTNAME` | `<project name>.dev.internal`, with each `_` written as `-`, a leading or trailing `-` dropped and the label cut to 63 characters (a folder `shop_` gets `shop.dev.internal`) | the platform's URL |
 
-`PLATFORM_PORT`, `FRONTEND_PORT` and `VOLUME_PREFIX` are yours to keep apart: give each platform stack its own ports (the `.env.example` defaults would clash), and a `VOLUME_PREFIX` that differs from every other stack's and from the services stack's (empty means the folder name).
+`PLATFORM_PORT`, `FRONTEND_PORT` and `VOLUME_PREFIX` are yours to keep apart: give each platform stack its own ports (the `.env.example` defaults would clash; a stack without a storefront needs no `FRONTEND_PORT`), and a `VOLUME_PREFIX` that differs from every other stack's and from the services stack's (empty means the folder name). `PLATFORM_PORT` must be a port number (1 to 65535) even with `SKIP_PLATFORM=true`, since the registration records it. An empty `REDIS_DATABASE` gets its index written to `.env` only once the stack is registered, so a start that stops before that leaves it empty.
 
-`start.ps1` registers each platform stack in the services folder (`stacks/<project>.json`) and refuses one whose values equal another registered stack's. A registration whose folder was deleted is reported as stale and ignored. Concurrent starts serialise on `stacks/.lock`; a start that cannot take it within a few seconds says so, and you run it again. A services folder on a network share may not lock reliably. The repository root can be a services folder: `/stacks/` is ignored by git.
+`start.ps1` registers each platform stack in the services folder (`stacks/<project>.json`) and refuses one whose values equal another registered stack's. A registration whose folder was deleted is reported as stale and ignored. A registration file that cannot be read (not valid JSON, written by another version, a missing or wrong value, or a name that differs from its project) is never ignored, since it may belong to a running stack: `start.ps1` refuses and names the file, so fix or delete it. Concurrent starts serialise on `stacks/.lock`; a start that finds it held says that it waits for the other start, and after about 30 seconds stops, and you run it again. Any other failure to open it (for example `stacks/` not writable) stops start at once with the cause. A services folder on a network share may not lock reliably. The repository root can be a services folder: `/stacks/` is ignored by git.
 
 The platform listens on `PLATFORM_PORT` inside its container too, in every role, so the same URL works from every caller.
 
 ### What a platform stack's `.env` holds
 
-The services stack's `.env` is read in place, never copied, so the keys it owns (the four passwords, the database server's version and port, `STACK_VERSION`, the Elasticsearch, Kibana and Redis ports, `ES_MEM_LIMIT`, `SERVICES_NETWORK_NAME`, `SERVICES_CERTS_VOLUME`) are removed from a platform stack's `.env`, and every other key stays. If you delete a key that is not the services stack's, such as `VOLUME_PREFIX`, `start.ps1` puts it back from `.env.example`. A plain `docker compose` command in the platform folder sees the same values. Start refuses `STACK_ROLE=services` or `platform` in a folder that still holds the containers or volumes of its own standalone servers, and names them: start from a fresh folder, or run `./remove.ps1` first. A role is set before the first install, never switched in place.
+The services stack's `.env` is read in place, never copied, so the keys it owns (the four passwords, the database server's version and port, `STACK_VERSION`, the Elasticsearch, Kibana and Redis ports, `ES_MEM_LIMIT`, `SERVICES_NETWORK_NAME`, `SERVICES_CERTS_VOLUME`) are removed from a platform stack's `.env`, and every other key stays. If you delete a key that is not the services stack's, such as `VOLUME_PREFIX`, `start.ps1` puts it back from `.env.example`. A plain `docker compose` command in the platform folder sees the same values. Start refuses `STACK_ROLE=services` or `platform` in a folder that still holds the containers or volumes of its own standalone servers, and names them: start from a fresh folder, or remove them (in a services folder `./remove.ps1` does it; in a platform folder it never removes server data, so the message gives the `docker volume rm` or `docker rm -f` command). A role is set before the first install, never switched in place.
 
 ### Keep both stacks on the same release
 
@@ -423,21 +423,25 @@ Run `./remove.ps1` from the solution folder (it asks to confirm; `-nonInteractiv
 
 ### Services and platform stacks
 
-Take a set down **platform stacks first, the services stack last**. A platform stack's `./remove.ps1` removes its containers, its own volumes and images and its folder, drops its database and its own search indexes from the services stack's servers (never another stack's, even one whose scope starts with this scope and a `-`), and removes its registration. It needs the services stack's servers running, to drop that data: it refuses, and removes nothing, while the services folder exists and its servers are not running, and there is no switch to override that. When the services folder is gone, or is no longer a services stack, it removes the stack and warns that the database and indexes went with the services. `./remove.ps1 -keepData` in a platform stack keeps the database, the indexes and the registration, and needs no servers.
+Take a set down **platform stacks first, the services stack last**. A platform stack's `./remove.ps1` removes its containers, its own volumes and images and its folder, drops its database and its own search indexes from the services stack's servers (never another stack's, even one whose scope starts with this scope and a `-`), and removes its registration. It needs the services stack's servers running, to drop that data: it refuses, and removes nothing, while the services folder exists and its servers are not running, and there is no switch to override that. It also refuses, and removes nothing, when `SERVICES_FOLDER` is empty, when the services folder exists but is not a services stack, when its `DB_NAME` or `SEARCH_SCOPE` (ignoring case) or its `VOLUME_PREFIX` is another registered stack's, or when another stack's registration file cannot be read; `-keepData` still works then. An earlier registration of the same folder under another project name counts as its own. When the services folder is gone, or holds neither `.env` nor `stacks/` (what a services stack's full remove leaves around a platform folder it kept), it removes the stack and warns that the database and indexes went with the services. `./remove.ps1 -keepData` in a platform stack keeps the database, the indexes and the registration, and needs no servers.
 
-`./stop.ps1` and `./remove.ps1` in a platform folder refuse when its `.env` has no `COMPOSE_PROJECT_NAME`, or when Docker Compose is older than 2.24.6, because Compose would then act on the services project. A standalone folder can still stop on an older Compose.
+`./stop.ps1` and `./remove.ps1` in a platform folder refuse when its `.env` has no `COMPOSE_PROJECT_NAME`, because Compose would then act on the services project. In a services or platform folder they refuse when Docker Compose is older than 2.24.6, or not available at all, for the same reason. A standalone folder can still stop on an older Compose.
 
 On the services stack, the guards name the registered stacks, and `-ignoreStacks` overrides them:
 
 | Command in the services folder | Refuses while | `-ignoreStacks` |
 |---|---|---|
 | `./stop.ps1` | a registered stack's containers are running | stops the servers anyway: those stacks keep running without their database, search index and cache until `./start.ps1` runs here again (their data stays) |
-| `./remove.ps1 -keepData` | a registered stack's containers are running (like `stop`); registered stacks alone do not stop it | removes the servers' containers anyway. `.env`, `stacks/` and any registered platform folder inside the services folder are kept |
-| `./remove.ps1` (full) | the registry lists any stack, running or not: a stopped stack's database still lives on these servers | removes the services stack, with every database on it. A platform folder inside the services folder goes with it |
+| `./remove.ps1 -keepData` | a registered stack's containers are running (like `stop`); registered stacks alone do not stop it | removes the servers' containers anyway. `.env`, `stacks/` and any platform folder inside the services folder are kept |
+| `./remove.ps1` (full) | the registry lists any stack, running or not: a stopped stack's database still lives on these servers | removes the services stack, with every database on it. Any platform folder inside the services folder is kept; its own `./remove.ps1` then warns that its data went with the services stack, and removes it |
 
-A registration whose folder is gone is reported as stale and ignored by these checks.
+A platform folder inside the services folder is one that a readable registration names, or one whose own `.env` holds `STACK_ROLE=platform` and a `SERVICES_FOLDER` that leads to this services folder (only folders directly inside it are looked at), so it is kept even when its registration is missing or cannot be read. The prompt names every folder that stays.
 
-`remove.ps1` refuses a folder that contains `.git` (a repository checkout); run it from an installed solution folder. When a volume or image cannot be removed, or Docker is not reachable, it says why and keeps the files and `.env`, so you can run it again.
+A registration whose folder is gone is reported as stale and ignored by these checks. A registration file that cannot be read makes `./stop.ps1` and `./remove.ps1` refuse, naming the file, unless you pass `-ignoreStacks`.
+
+The guards see Docker containers only. A platform stack whose platform runs from source and that has no storefront runs no container, so it does not count as running: stop it (`./stop.ps1` in its folder) before you stop or remove the services stack.
+
+`remove.ps1` refuses a folder that contains `.git` (a repository checkout); run it from an installed solution folder. When a volume or image cannot be removed, Docker is not reachable, or something other than Elasticsearch answers on the services stack's `ES_PORT` (so a platform stack's indexes cannot be listed; the message names the request that got no Elasticsearch answer), it says why, exits `1` and keeps the files and `.env`, so you can run it again.
 
 > [!WARNING]
 > A full remove permanently destroys all data.

@@ -56,13 +56,13 @@ Each item gets a pinning test in the task named in parentheses.
   - Orphans are deleted only when they match `^<scope>-(<own doc types>)(-[a-z0-9]{10})?$`.
   - Names come from `ElasticSearch8Provider`/`ElasticSearch9Provider` (`GetIndexName`, `GetIndexAlias`, `SuffixLength = 10`, lowercase). The public modules' document types contain no `-`: `Product`, `Category`, `Member`, `CustomerOrder`, `ContentFile`, `Pages`, `PickupLocation`.
   - Delete by exact name only, never with a wildcard.
-- **P9. A platform stack's full remove refuses** while the services folder exists but its servers aren't running. Nothing is removed, and there is no override. When the services folder is gone, or is no longer a services stack, remove proceeds with a warning that the database and indexes went with it. A `-keepData` remove needs no servers.
+- **P9. A platform stack's full remove refuses** while the services folder exists but its servers aren't running. Nothing is removed, and there is no override. When the services folder is gone, or holds neither `.env` nor `stacks/` (what a services full remove leaves around a platform folder it keeps), remove proceeds with a warning that the database and indexes went with it. It refuses too when the folder exists but is otherwise no longer a services stack, or when `SERVICES_FOLDER` is empty (review, 2026-11-25; DESIGN *Amendments*). A `-keepData` remove needs no servers.
 - **P10. S12 override switch:** `-ignoreStacks` on `stop.ps1` and `remove.ps1`.
 - **P11. Isolation defaults for a platform stack** (S9), derived from the project name `p`:
   - `DB_NAME=VirtoCommerce_<p with - → _>`;
   - `SEARCH_SCOPE=<p>`;
   - `REDIS_CHANNEL=VirtoCommerceChannel-<p>`;
-  - `PLATFORM_HOSTNAME=<p with _ → ->.dev.internal`.
+  - `PLATFORM_HOSTNAME=<p with _ → ->.dev.internal`, with a leading or trailing `-` trimmed and the label capped at 63 characters (review, 2026-11-25).
 
   Standalone compose defaults are `${DB_NAME:-VirtoCommerce3}`, `${SEARCH_SCOPE:-default}` (vc-platform `appsettings.json` `Search:Scope`) and `${REDIS_CHANNEL:-VirtoCommerceChannel}`.
 - **P12. A platform stack with no Compose service** (a source platform and no storefront): start skips `up`. On 5.7.1 such a project passes `config`, `ps` and `down` (exit 0), and only `up` fails ("no service selected"), as verified 2026-11-24.
@@ -70,12 +70,14 @@ Each item gets a pinning test in the task named in parentheses.
 - **P14. The installer skips the vc-build question for a services stack.** `build.ps1` in that role goes straight to "Start now?".
 - **P15. Each platform stack has its own Redis database** (§15.9, the user's choice, 2026-11-24; DESIGN *Amendments*).
   - Why: vc-platform keeps the DataProtection key ring under the fixed key `VirtoCommerce-Keys` and takes locks as `redlock:[KeyPrefix:]<resource>`, and `InternalDistributedLockService` ignores `KeyPrefix`. Two platforms on one database would share both.
-  - New key `REDIS_DATABASE`. Standalone uses `0`, as today. A platform stack takes the lowest index 0–15 that no non-stale registration uses.
+  - New key `REDIS_DATABASE`. Standalone uses `0`, as today. A platform stack takes the lowest index 0–15 that no non-stale registration of a stack using Redis uses; a stack without Redis holds no index, and only two Redis users clash on it (review, 2026-11-25).
   - The Redis connection string gains `,defaultDatabase=${REDIS_DATABASE:-0}`. S9's uniqueness check covers `REDIS_DATABASE`.
   - The backplane channels stay separate through `REDIS_CHANNEL`, because Redis pub/sub ignores the database index.
+  - Concurrent starts serialise the pick and the registration on `<services>/stacks/.lock` (the user's ruling, 2026-11-25; DESIGN *Amendments*; Task 8 amendments).
 - **P16. Who fills a platform stack's `COMPOSE_FILE`.** install, build and start each call `Update-EnvForRole` before `Update-EnvFromOptions`.
   - An empty list becomes `Get-DefaultPlatformComposeFiles`: base, `shared-network.yml`, the services provider's marker, `https.yml` when the services stack has it, the Elasticsearch and Redis markers when the services stack runs them, `platform.yml` when the platform mode is `docker`, and `frontend.yml`.
   - The switches then apply to that list. A platform stack never gets the provider prompt.
+  - A services stack that lists no database provider counts as not answering, so the list stays empty and the preflight names the services folder (Task 3 amendments).
 - **P17. The S18 signal for a services stack** is `SERVICES_NETWORK_NAME` empty in `.env` *as start reads it*. Start writes the P5 keys only after preflight passes, and the installer never writes them.
   - So `services-network.yml` names the network `${SERVICES_NETWORK_NAME:-${COMPOSE_PROJECT_NAME}-shared}`, which loads before the key exists.
   - `shared-network.yml` keeps `:?`.
@@ -307,6 +309,12 @@ Switch matrix for `Update-EnvFromOptions` ("warn" means a warning naming the rol
 - [ ] **Step 4: Run** `-Tier All`. Expected: PASS, including the Compose test "every compose file in the repo is in the catalog".
 - [ ] **Step 5: Commit:** `git add scripts/ tests/ && git commit -m "Make the compose catalog and the switches follow the stack role"`
 
+#### Task 3 amendments (2026-11-25)
+
+- **`platform-extra-ca`'s roles are `''` + `platform`**, not platform only (Task 5 review): DESIGN §6a gives `EXTRA_CA_CERTS` the role "all", and the spec binds over this task's catalog list. It still requires `platform.yml`.
+- **`Update-EnvForRole`: "when `Get-ServicesStackInfo` answers"** now also needs the services stack's provider. A services stack with an empty `Features.Provider` counts as not answering, so a platform's `COMPOSE_FILE` stays empty and `Test-StackRoleValues` reports the services folder (P16). Otherwise the list would get no provider, Elasticsearch or Redis marker and never be filled again.
+- **`-elasticsearchVersion` in a platform stack** warns and is not applied, like the other switches that follow the services stack: it writes `STACK_VERSION`, a services-owned key (P2).
+
 ### Task 4: Per-stack database, index scope, Redis channel and platform port
 
 **Reads:** DESIGN S7, S9, S14, S19, §6a, §14; this plan P7, P11.
@@ -412,6 +420,16 @@ Get-IsolationConflicts [-Registration] <pscustomobject> [-Others] <pscustomobjec
 - [ ] **Step 4: Run** the Unit tier. Expected: PASS.
 - [ ] **Step 5: Commit:** `git add scripts/ tests/unit/ && git commit -m "Add the stack registry and the isolation rules"`
 
+#### Task 6 amendments (2026-11-25)
+
+- **Two folders with one `COMPOSE_PROJECT_NAME`** get no check and no warning (the user's ruling): the second folder's start takes over the first's registration (DESIGN *Amendments*).
+- **`Get-StackRegistrations`: "an unreadable file is Stale with Error" is superseded** (review). A registration is Live, Stale (its folder is gone) or Unreadable: not JSON, not an object, another schema, a missing property, a value of the wrong type or out of range, a `folder` that is not a full path, or a `project` other than the file name. An Unreadable file is reported with its path and never ignored: a platform start refuses (its own project's file excepted), a services stop or remove refuses unless `-ignoreStacks`, and another stack's file stops a platform full remove (DESIGN *Amendments*, review).
+- **`Get-FreeRedisDatabase` and `Get-IsolationConflicts`** (review, P15): a registration that doesn't use Redis holds no index, so the pick skips it and `REDIS_DATABASE` clashes only between two Redis users. The interface comment "not used by a non-stale registration of another project" reads "…of another project that uses Redis".
+- **`frontendPort` 0 means no storefront** (review): a stack without `frontend.yml` needs no `FRONTEND_PORT` and registers 0, and `FRONTEND_PORT` is compared only when both stacks have a storefront.
+- **One rule for writer and reader** (review): `$script:RegistrationNumberRanges` holds the ranges (`platformPort` and `frontendPort` 1–65535, `redisDatabase` 0–15); `ConvertTo-RegistrationNumber [-Property] [-Value]` throws for a value outside them, naming its `.env` key, and `Get-RegistrationValueProblem` reads such a file as Unreadable (`frontendPort` 0 apart). A `folder` must be fully qualified (`IsPathFullyQualified`).
+- **`Get-RemovalOwnershipErrors`** (review) takes `-SolutionFolder` and `-VolumePrefix` too: `VOLUME_PREFIX` is compared exactly, and a Live registration of this same folder under another project counts as the stack's own.
+- **`Open-StackRegistryLock`** (review, P15) retries 120 times 250 ms apart by default (about 30 s), and says once that it waits for another start.
+
 ### Task 7: Preflight for services and platform stacks
 
 **Reads:** DESIGN S4, S9, S11, S16–S18, §10; this plan P3, P5.
@@ -463,6 +481,16 @@ Rules and message heads (each message names its fix):
 - [ ] **Step 3: Implement.** `Invoke-Preflight` runs `Get-StackPreflightErrors` after the port checks. It passes `Get-ComposeProjectArguments` to `Get-ProjectPublishedPorts`.
 - [ ] **Step 4: Run** the Unit tier. Expected: PASS.
 - [ ] **Step 5: Commit:** `git add scripts/ tests/unit/ && git commit -m "Check services and platform stacks before start"`
+
+#### Task 7 amendments (2026-11-25)
+
+- **Rule 6, the certificate half, moved to start** (the user's ruling; DESIGN *Amendments*). Start checks the export right after `Sync-DevCertificate` (Task 8 step 10), only in HTTPS mode. The preflight keeps the own-name check of `PEER_PLATFORMS_FROM_SOURCE`.
+- **`PEER_PLATFORMS_FROM_SOURCE` host names** are validated in `Test-EnvValues`, in every role (Task 5 review; the user confirmed): an entry with a space or a `:` is refused, because it would make `extra_hosts` invalid.
+- **Rule 7, a missing `EXTRA_CA_CERTS` file,** applies in every role, standalone included (Task 3 amendments; the user confirmed).
+- **Later interface changes** (review): `Get-StandaloneServerLeftovers` returns `[pscustomobject]@{ Containers; Volumes }`, not `[string[]]`; `Get-StackPreflightWarnings [-EnvValues]` takes the `.env` table only and returns `[pscustomobject]@{ Messages; UnresolvedHostname }`.
+- **`Test-StackRoleValues`** (review): the `PLATFORM_HOSTNAME` label is at most 63 characters (`[a-z0-9-]{0,61}` inside the pattern), and a platform stack's `PLATFORM_PORT` must be a whole number from 1 to 65535 in every platform mode, `SKIP_PLATFORM=true` included, since the registration records it (Task 6 amendments).
+- **Rule 1 has three messages** (review; DESIGN *Amendments*, S11): a services folder that doesn't exist, one that is not a services stack, and one never started, each with its own fix.
+- **Rule 5 (S18) in a platform stack** (review): "Run ./remove.ps1 first" holds for a services stack only. A platform stack's message names `docker volume rm <volume>` for a volume, which its remove never deletes, and `docker rm -f <container>` for a container.
 
 ### Task 8: `start.ps1` and `stop.ps1` per role
 
@@ -525,6 +553,18 @@ A services stack skips steps 4–6 and 10–11, and lists no platform.
   Report if the database isn't created, a platform's key ring lands outside its database, or `down` breaks the attached platform's network in a way the guard can't prevent.
 - [ ] **Step 7: Commit:** `git add start.ps1 stop.ps1 scripts/ tests/ && git commit -m "Start and stop services and platform stacks"`
 
+#### Task 8 amendments (2026-11-25)
+
+- **The registry lock** (the user's ruling; P15; DESIGN *Amendments*). Before step 4 a platform start opens `<services>/stacks/.lock` exclusively (`Open-StackRegistryLock`: a lock held by another start is retried 120 times 250 ms apart, about 30 s, with a one-time message that it waits, then a message to run start again; any other failure stops start at once with its cause). It holds the lock through step 10's certificate export and check, and releases it after the registration, which moves from step 9 to after step 10 (review): a start refused by the certificate check leaves no registration. The copy into the services stack's certificates volume (`Copy-DevCertificateToVolume`) runs after the lock is released.
+- **Step 6 runs after step 8.** The peer and extra-CA files are written after the preflight, not before: deleting a listed generated file before a preflight that then fails could strand a running stack. The preflight skips a generated file that doesn't exist yet (Task 5).
+- **Step 10 checks the certificate** (Task 7 amendments): after `Sync-DevCertificate`, in HTTPS mode, the export must cover `PLATFORM_HOSTNAME`, else start exits 1 with the `dotnet dev-certs` fix.
+- **A standalone HTTPS start writes the extra-CA file too**, with `-WithElasticsearchCa` when it lists Elasticsearch: the file's `SSL_CERT_DIR` replaces `https.yml`'s.
+- **`.gitignore` gains `/stacks/`**, so the repository root can be a services folder (no task listed it).
+- **stop on a services stack** warns about each stale registration (S10), as remove does; not with `-ignoreStacks`, which skips stop's whole guard (remove still warns then).
+- **Step 10 no longer copies** (review): `Sync-DevCertificate [-SolutionFolder]` only exports into `backend/certs` (`Get-DevCertificateFolder`) and returns whether the certificate changed; start then calls `Copy-DevCertificateToVolume -VolumeName -SourceDir -ProjectName` itself, after the registration. Start prints "Exporting the development certificate..." before the export and "Copying the development certificate into the certificates volume..." right before the copy.
+- **A picked `REDIS_DATABASE` reaches `.env` with the registration** (review, P15): the `.env` written after the preflight leaves it empty, and start writes it again right after `Write-StackRegistration`, so a start stopped by the certificate check or a failed export leaves no index in `.env` that no registration holds.
+- **Its own stale registration** (review): start warns about every stale registration but its own project's, which it writes again with the folder.
+
 ### Task 9: `remove.ps1` per role
 
 **Reads:** DESIGN S10, S12, anti-goal 3; this plan P8, P9, P10, P18, Review Focus 3–6.
@@ -577,6 +617,30 @@ Any failure keeps `.env` and the registration, with the existing leftovers messa
   2. Fully remove `tenant`. Expected: the `tenant-*` aliases and indexes are gone; `mgmt` is healthy and its database is intact; `stacks/` holds only `mgmt.json`.
   3. Report if Elasticsearch 9.5 refuses deletion by exact name under `action.destructive_requires_name`.
 - [ ] **Step 6: Commit:** `git add remove.ps1 scripts/ tests/ && git commit -m "Remove services and platform stacks without touching another stack's data"`
+
+#### Task 9 amendments (2026-11-25)
+
+- **A services remove with `-keepData`. Confirmed by the user, 2026-12-01 (controller ruling; DESIGN *Amendments*).** "A services remove refuses while non-stale registrations exist" now holds for the full remove only, as DESIGN S12 says. `-keepData` instead takes stop's guard: it refuses while a registered stack's containers are running, unless `-ignoreStacks`. It keeps every platform folder inside the services folder, besides `.env` and `stacks/` (see the review changes below for which ones).
+- **Review changes** (DESIGN *Amendments*, review):
+  - a platform full remove also refuses when its `DB_NAME` or `SEARCH_SCOPE` equals another registered stack's, ignoring case, and when `SERVICES_FOLDER` is empty (P9);
+  - P9's "or is no longer a services stack" proceeds no more: such a folder is refused;
+  - a services full remove keeps the platform folders inside it too, `-ignoreStacks` included. A platform folder is one a Live registration names, or a direct child folder whose own `.env` holds `STACK_ROLE=platform` and a `SERVICES_FOLDER` resolving to the services folder (`Get-NestedPlatformFolders`), so a missing or unreadable registration loses none; the prompt names them;
+  - a platform full remove also refuses when its `VOLUME_PREFIX` is another Live registration's, and counts a Live registration of its own folder under an earlier project as its own; a services folder that holds neither `.env` nor `stacks/` (left by a services remove that kept this folder) proceeds with the warning, as a missing one does (P9);
+  - `Get-RemovalPlan`'s `Registrations` is the registry for a services plan and `$null` for any other role;
+  - an unreadable registration makes a services remove refuse unless `-ignoreStacks`, and another stack's unreadable registration stops a platform full remove (Task 6 amendments);
+  - a platform full remove also refuses when the services servers' health can't be queried, or `DB_NAME` is not a database name;
+  - when something other than Elasticsearch answers on `ES_PORT`, the indexes are reported as leftovers: `.env`, the folder and the registration stay, and remove exits 1. An answer passes only as a JSON alias map from `GET /_alias` and an index list whose every entry names its index from `GET /_cat/indices`; the reason names the request that failed;
+  - `Remove-StackSearchIndexes [-EnvValues] [-Scope] [-Https] -> [string]`: `-Https` (the services stack's HTTPS mode) is mandatory;
+  - every refusal of a platform full remove ends with the `-keepData` way out, the unusable services `.env` included.
+- **Interface changes after the review** (supersede the Interfaces block above):
+  ```
+  Get-RemovalPlan [-Folder] [-KeepData] -> adds Role, ServicesFolder, DropDatabase (name or $null), DropIndexScope (or $null),
+    ProjectName (the Compose project), KeptPaths (stack folders inside this one that stay whole),
+    Registrations (services plan only, else $null); no Unregister: a platform full remove unregisters when ServicesInfo is set
+  Get-ServicesStackOrProblem [-EnvValues] [-SolutionFolder] -> { Folder; State (Problem|Missing|NotServices|Ready); Info; Problem }
+  Get-PlatformRemovalBlockers [-Plan] [-EnvValues] [-SolutionFolder] -> { ServicesInfo; Error; Warning }
+  Get-UnreadableRegistrationsError [-Registrations] -Consequence -Alternative [-ExceptProject] -> [string] ($null when all read)
+  ```
 
 ## Phase C — Build, install and source platforms
 
@@ -659,3 +723,5 @@ Changes:
 - [ ] **Step 5: Commit:** `git add tests/smoke/ .github/workflows/smoke.yml README.md && git commit -m "Add the shared-services smoke lane and document stack roles"`
 
 ## Amendments
+
+Corrections made after a task's commit are in the *Task N amendments* blocks after each task; the task text above them is the original. Global Constraints and the decisions `P#` are kept current in place. DESIGN records the design side in its *Amendments*.

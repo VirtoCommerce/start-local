@@ -174,7 +174,8 @@ function Invoke-PayloadInstall {
     # COMPOSE_FILE and no DB_PROVIDER (R35); a layout-1 file never sets COMPOSE_FILE. A layout-2 file gets the keys it
     # lacks from .env.example (and the marker, when it had none), and no migration; its existing values, empty or not,
     # are kept here. Every other file without a marker is left to the migration below, untouched.
-    # A platform .env never gets a key the services stack owns (S5a, P2): Compose would let it override the services value.
+    # A platform .env never gets a key the services stack owns (S5a, shared-services P2): Compose would let it override the
+    # services value.
     $document = Read-EnvFile -Path $envPath
     $unmarked = [string]::IsNullOrWhiteSpace((Get-EnvValue -Document $document -Key 'START_LOCAL_LAYOUT'))
     if ((Get-EnvLayout -Document $document) -ge 2) {
@@ -201,8 +202,8 @@ function Invoke-PayloadInstall {
             Write-Host "Generated $($filled -join ', ')" -ForegroundColor Green
         }
     }
-    # The role's keys (P16): the project name, a platform stack's isolation keys and its first COMPOSE_FILE. A services
-    # stack's network names are not among them (P17): its first start writes those.
+    # The role's keys (shared-services P16): the project name, a platform stack's isolation keys and its first
+    # COMPOSE_FILE. A services stack's network names are not among them (shared-services P17): its first start writes those.
     $null = Update-EnvForRole -Document $document -SolutionFolder $solutionPath -Template (Read-EnvFile -Path $templatePath)
 
     # 5. Apply the first-class parameters. With no COMPOSE_FILE yet and no -dbProvider, the switches that rewrite it
@@ -234,7 +235,7 @@ function Invoke-PayloadInstall {
     }
 
     # 7. The per-run questions (C2); non-interactive runs take the defaults. A services stack builds nothing, so it needs
-    # no vc-build (P14).
+    # no vc-build (shared-services P14).
     if ($role -cne 'services' -and (Read-YesNo -Prompt 'Update vc-build?' -Default $true -NonInteractive $NonInteractive)) {
         if (-not (Update-VcBuildTool)) {
             if (Get-Command vc-build -CommandType Application, ExternalScript -ErrorAction Ignore) {

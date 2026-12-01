@@ -4,6 +4,6 @@ services:
 
   vc-platform-web:
     environment:
-      - ConnectionStrings__RedisConnectionString=redis:6379,password=${REDIS_PASSWORD:?REDIS_PASSWORD is empty in .env},defaultDatabase=${REDIS_DATABASE:?REDIS_DATABASE is empty in .env}
+      - ConnectionStrings__RedisConnectionString=redis:6379,password=${REDIS_PASSWORD:?REDIS_PASSWORD is empty in the services .env; set it there, or run install.ps1 over the services folder (this .env must not set it)},defaultDatabase=${REDIS_DATABASE:?REDIS_DATABASE is empty in .env}
       - Caching__Redis__ChannelName=${REDIS_CHANNEL:?REDIS_CHANNEL is empty in .env}
       - PushNotifications__RedisBackplane__ChannelName=${REDIS_CHANNEL:?REDIS_CHANNEL is empty in .env}

@@ -196,11 +196,19 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
         }
 
         function script:Invoke-RoleRemove {
-            # -Script: the remove.ps1 to run; the folder's own by default.
-            param([Parameter(Mandatory)][string]$Folder, [string[]]$Switches = @(), [string]$Script)
+            # -Script: the remove.ps1 to run; the folder's own by default. -Interactive: remove asks its question, which
+            # the mocked Read-Host records in $global:RemovePrompt and answers with 'n'.
+            param([Parameter(Mandatory)][string]$Folder, [string[]]$Switches = @(), [string]$Script, [switch]$Interactive)
 
             $global:LASTEXITCODE = 0
-            $arguments = @{ solutionFolder = $Folder; nonInteractive = $true }
+            $arguments = @{ solutionFolder = $Folder }
+            if ($Interactive) {
+                Mock Test-NonInteractive { $false }
+                Mock Read-Host { $global:RemovePrompt = $Prompt; 'n' }
+            }
+            else {
+                $arguments['nonInteractive'] = $true
+            }
             foreach ($switch in $Switches) { $arguments[$switch] = $true }
             if (-not $Script) { $Script = Join-Path $Folder 'remove.ps1' }
             $output = & $Script @arguments *>&1 | Out-String
@@ -211,10 +219,19 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
             param([string]$Folder)
             @(Get-ChildItem -LiteralPath $Folder -Recurse -Force | ForEach-Object { $_.FullName } | Sort-Object)
         }
+
+        function script:Assert-NothingRemoved {
+            # A refused remove: exit 1, no call that removes anything, and $Folder listed as $Before was.
+            param([Parameter(Mandatory)][pscustomobject]$Run, [Parameter(Mandatory)][string]$Folder, [Parameter(Mandatory)][string[]]$Before)
+
+            $Run.ExitCode | Should -Be 1 -Because $Run.Output
+            @($global:RemoveCalls) | Should -HaveCount 0
+            Get-FolderListing $Folder | Should -Be $Before
+        }
     }
 
     AfterAll {
-        Remove-Variable -Name RemoveCalls -Scope Global -ErrorAction Ignore
+        Remove-Variable -Name RemoveCalls, RemovePrompt -Scope Global -ErrorAction Ignore
         foreach ($root in $script:RoleRoots) {
             Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Ignore
         }
@@ -222,6 +239,7 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
 
     BeforeEach {
         $global:RemoveCalls = [System.Collections.Generic.List[string]]::new()
+        $global:RemovePrompt = $null
         Mock Test-DockerComposeAvailable { $true }
         Mock Get-ComposeVersion { '2.40.3' }
         Mock Invoke-DockerCompose { $global:RemoveCalls.Add("compose $($args -join ' ')"); $global:LASTEXITCODE = 0 }
@@ -254,13 +272,24 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
                 'remove image vc-platform:tenant-latest'
                 'remove image vc-frontend:tenant-latest'
             )
-            Should -Invoke Remove-StackSearchIndexes -Times 1 -Exactly -ParameterFilter { $EnvValues['STACK_ROLE'] -ceq 'services' -and $EnvValues['ES_PORT'] -and $EnvValues['ELASTIC_PASSWORD'] }
+            Should -Invoke Remove-StackSearchIndexes -Times 1 -Exactly -ParameterFilter { $EnvValues['STACK_ROLE'] -ceq 'services' -and $EnvValues['ES_PORT'] -and $EnvValues['ELASTIC_PASSWORD'] -and $Https }
             Should -Invoke Remove-StackDatabase -Times 1 -Exactly -ParameterFilter { $ServicesFolder -ceq $stacks.ServicesFolder }
             $stacks.PlatformFolder | Should -Not -Exist
             Join-Path $stacks.ServicesFolder 'stacks/tenant.json' | Should -Not -Exist
             # The services stack and the other stack's registration are untouched.
             Join-Path $stacks.ServicesFolder 'stacks/mgmt.json' | Should -Exist
             Join-Path $stacks.ServicesFolder '.env' | Should -Exist
+        }
+
+        It 'asks Elasticsearch over http when the services stack runs in HTTP mode' {
+            $stacks = New-RoleStacks
+            $servicesEnv = Join-Path $stacks.ServicesFolder '.env'
+            Set-Content -LiteralPath $servicesEnv -Value (@(Get-Content -LiteralPath $servicesEnv) -replace '^(COMPOSE_FILE=.*);docker-compose/https\.yml', '$1')
+
+            $run = Invoke-RoleRemove $stacks.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            Should -Invoke Remove-StackSearchIndexes -Times 1 -Exactly -ParameterFilter { $Scope -ceq 'tenant' -and -not $Https }
         }
 
         It 'asks only for the database server when the stack uses no Elasticsearch, and drops no index' {
@@ -281,11 +310,9 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
 
             $run = Invoke-RoleRemove $stacks.PlatformFolder
 
-            $run.ExitCode | Should -Be 1
+            Assert-NothingRemoved $run $stacks.PlatformFolder $before
             $run.Output | Should -BeLike "*vc-db is not running*"
             $run.Output | Should -BeLike '*-keepData*'
-            @($global:RemoveCalls) | Should -HaveCount 0
-            Get-FolderListing $stacks.PlatformFolder | Should -Be $before
             Join-Path $stacks.ServicesFolder 'stacks/tenant.json' | Should -Exist
         }
 
@@ -293,25 +320,105 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
             $stacks = New-RoleStacks
             $servicesEnv = Join-Path $stacks.ServicesFolder '.env'
             Set-Content -LiteralPath $servicesEnv -Value (@(Get-Content -LiteralPath $servicesEnv) -replace '^COMPOSE_FILE=.*$', 'COMPOSE_FILE=docker-compose.yml;docker-compose/services-network.yml')
+            $before = Get-FolderListing $stacks.Root
 
             $run = Invoke-RoleRemove $stacks.PlatformFolder
 
-            $run.ExitCode | Should -Be 1
+            Assert-NothingRemoved $run $stacks.Root $before
             $run.Output | Should -BeLike '*lists no database*-keepData*'
-            @($global:RemoveCalls) | Should -HaveCount 0
-            $stacks.PlatformFolder | Should -Exist
         }
 
         It 'exits 1 and removes nothing when Docker cannot tell whether the servers run' {
             $stacks = New-RoleStacks
             Mock Get-ServicesHealthProblems { throw [System.InvalidOperationException]::new("'docker compose ps' in the services folder 'x' failed: daemon is down") }
+            $before = Get-FolderListing $stacks.Root
 
             $run = Invoke-RoleRemove $stacks.PlatformFolder
 
-            $run.ExitCode | Should -Be 1
-            $run.Output | Should -BeLike '*daemon is down*'
-            @($global:RemoveCalls) | Should -HaveCount 0
-            $stacks.PlatformFolder | Should -Exist
+            Assert-NothingRemoved $run $stacks.Root $before
+            $run.Output | Should -BeLike '*Nothing was removed*daemon is down*./remove.ps1 -keepData*'
+        }
+
+        # S9, S12: a copied .env can name another registered stack's data; its full remove would drop that stack's.
+        It 'refuses, before anything is removed, when <Key> in .env belongs to another registered stack, compared as S9 compares it' -ForEach @(
+            @{ Key = 'DB_NAME'; PlatformEnv = @{ DB_NAME = 'virtocommerce_MGMT' }; Expected = "*Nothing was removed*DB_NAME 'virtocommerce_MGMT' in .env belongs to the registered stack mgmt (*mgmt)*./remove.ps1 -keepData*" }
+            @{ Key = 'SEARCH_SCOPE'; PlatformEnv = @{ SEARCH_SCOPE = 'MGMT' }; Expected = "*Nothing was removed*SEARCH_SCOPE 'MGMT' in .env belongs to the registered stack mgmt (*mgmt)*./remove.ps1 -keepData*" }
+            # The full remove deletes the <VOLUME_PREFIX>_* volumes of the platform.
+            @{ Key = 'VOLUME_PREFIX'; PlatformEnv = @{ VOLUME_PREFIX = 'mgmt' }; Expected = "*Nothing was removed*VOLUME_PREFIX 'mgmt' in .env belongs to the registered stack mgmt (*mgmt)*./remove.ps1 -keepData*" }
+        ) {
+            $stacks = New-RoleStacks -PlatformEnv $PlatformEnv
+            $null = Add-RoleRegistration $stacks.ServicesFolder 'mgmt'
+            $before = Get-FolderListing $stacks.Root
+
+            $run = Invoke-RoleRemove $stacks.PlatformFolder
+
+            Assert-NothingRemoved $run $stacks.Root $before
+            $run.Output | Should -BeLike $Expected
+            # No file is unreadable, so the refusal does not send the user to one.
+            $run.Output | Should -Not -BeLike '*registrations cannot be read*'
+            Should -Invoke Stop-SourcePlatform -Times 0
+        }
+
+        It 'refuses, before anything is removed, while another stack''s registration cannot be read, and names the file' {
+            # mgmt holds this stack's DB_NAME too: only the unreadable file's refusal shows, so that check comes first.
+            $stacks = New-RoleStacks -PlatformEnv @{ DB_NAME = 'VirtoCommerce_mgmt' }
+            $null = Add-RoleRegistration $stacks.ServicesFolder 'mgmt'
+            $brokenFile = Join-Path $stacks.ServicesFolder 'stacks/broken.json'
+            Set-Content -LiteralPath $brokenFile -Value '{ not json'
+            $before = Get-FolderListing $stacks.Root
+
+            $run = Invoke-RoleRemove $stacks.PlatformFolder
+
+            Assert-NothingRemoved $run $stacks.Root $before
+            $run.Output | Should -BeLike "*Nothing was removed. These stack registrations cannot be read, so the stacks they register may hold this database or these search indexes: $brokenFile*Fix or delete each file, or run ./remove.ps1 -keepData, which drops nothing.*"
+            $run.Output | Should -Not -BeLike '*belongs to the registered stack*'
+        }
+
+        # An earlier registration of this folder under another project name (DESIGN review amendments, S12) holds this stack's own data.
+        It 'drops its own data although an earlier registration of its folder, under another project, holds the same values' {
+            $stacks = New-RoleStacks
+            $table = @{
+                COMPOSE_PROJECT_NAME = 'old'; PLATFORM_HOSTNAME = 'tenant.dev.internal'; DB_NAME = 'VirtoCommerce_tenant'; SEARCH_SCOPE = 'tenant'
+                REDIS_CHANNEL = 'VirtoCommerceChannel-tenant'; REDIS_DATABASE = '0'; PLATFORM_PORT = '8091'; FRONTEND_PORT = '9443'; VOLUME_PREFIX = 'tenant'
+            }
+            Write-StackRegistration $stacks.ServicesFolder (New-StackRegistration $table ([string[]]@('docker-compose/shared-redis.yml')) $stacks.PlatformFolder 'old')
+
+            $run = Invoke-RoleRemove $stacks.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:RemoveCalls) | Should -Contain 'database postgres VirtoCommerce_tenant'
+            $stacks.PlatformFolder | Should -Not -Exist
+        }
+
+        It 'drops its own data although its own registration cannot be read, and deletes that file' {
+            $stacks = New-RoleStacks
+            Set-Content -LiteralPath (Join-Path $stacks.ServicesFolder 'stacks/tenant.json') -Value '{ not json'
+
+            $run = Invoke-RoleRemove $stacks.PlatformFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:RemoveCalls) | Should -Contain 'database postgres VirtoCommerce_tenant'
+            Join-Path $stacks.ServicesFolder 'stacks/tenant.json' | Should -Not -Exist
+        }
+
+        It 'refuses, before anything is removed, when SERVICES_FOLDER is empty, naming the database and the index scope' {
+            $stacks = New-RoleStacks -PlatformEnv @{ SERVICES_FOLDER = '' }
+            $before = Get-FolderListing $stacks.Root
+
+            $run = Invoke-RoleRemove $stacks.PlatformFolder
+
+            Assert-NothingRemoved $run $stacks.Root $before
+            $run.Output | Should -BeLike "*Nothing was removed*SERVICES_FOLDER is empty in .env*'VirtoCommerce_tenant'*scope 'tenant'*./remove.ps1 -keepData*"
+        }
+
+        It 'refuses, before anything is removed, when DB_NAME is no database name' {
+            $stacks = New-RoleStacks -PlatformEnv @{ DB_NAME = 'Virto Commerce' }
+            $before = Get-FolderListing $stacks.Root
+
+            $run = Invoke-RoleRemove $stacks.PlatformFolder
+
+            Assert-NothingRemoved $run $stacks.Root $before
+            $run.Output | Should -BeLike "*Nothing was removed*DB_NAME in .env is 'Virto Commerce'*letters, digits and '_'*./remove.ps1 -keepData*"
         }
 
         It 'proceeds with a warning, and skips the indexes, the database and the registration, when the services folder is gone (P9)' {
@@ -333,17 +440,18 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
             $stacks.PlatformFolder | Should -Not -Exist
         }
 
-        It 'proceeds the same way when the services folder is no longer a services stack' {
+        # The folder is still there, and so may be its servers with this stack's database: nothing went with it.
+        It 'refuses, before anything is removed, when the services folder is no longer a services stack' {
             $stacks = New-RoleStacks
             $servicesEnv = Join-Path $stacks.ServicesFolder '.env'
             Set-Content -LiteralPath $servicesEnv -Value (@(Get-Content -LiteralPath $servicesEnv) -replace '^STACK_ROLE=.*$', 'STACK_ROLE=')
+            $before = Get-FolderListing $stacks.Root
 
             $run = Invoke-RoleRemove $stacks.PlatformFolder
 
-            $run.ExitCode | Should -Be 0 -Because $run.Output
-            $run.Output | Should -BeLike '*no longer a services stack*went with it*'
-            @($global:RemoveCalls | Where-Object { $_ -like 'indexes*' -or $_ -like 'database*' -or $_ -like 'health*' }) | Should -HaveCount 0
-            $stacks.PlatformFolder | Should -Not -Exist
+            Assert-NothingRemoved $run $stacks.Root $before
+            $run.Output | Should -BeLike "*Nothing was removed*$($stacks.ServicesFolder)*is no longer a services stack*STACK_ROLE=services*'VirtoCommerce_tenant'*./remove.ps1 -keepData*"
+            $run.Output | Should -Not -BeLike '*went with it*'
         }
 
         It 'keeps .env, the folder and the registration, and exits 1 naming the reason, when the indexes cannot be deleted; the database is still dropped' {
@@ -398,6 +506,20 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
             Join-Path $stacks.PlatformFolder '.env' | Should -Exist
             Join-Path $stacks.ServicesFolder 'stacks/tenant.json' | Should -Exist
         }
+
+        # The way out that the refusal of a full remove names: -keepData drops nothing, so another stack's file can't stop it.
+        It 'goes ahead while another stack''s registration cannot be read, keeping the volumes, the registration and .env' {
+            $stacks = New-RoleStacks
+            Set-Content -LiteralPath (Join-Path $stacks.ServicesFolder 'stacks/broken.json') -Value '{ not json'
+
+            $run = Invoke-RoleRemove $stacks.PlatformFolder @('keepData')
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:RemoveCalls) | Should -Contain 'compose down --remove-orphans'
+            @($global:RemoveCalls | Where-Object { $_ -like 'health*' -or $_ -like 'indexes*' -or $_ -like 'database*' -or $_ -like 'remove volume*' }) | Should -HaveCount 0
+            Join-Path $stacks.PlatformFolder '.env' | Should -Exist
+            Join-Path $stacks.ServicesFolder 'stacks/tenant.json' | Should -Exist
+        }
     }
 
     Context 'a services stack' {
@@ -407,10 +529,8 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
 
             $run = Invoke-RoleRemove $stacks.ServicesFolder
 
-            $run.ExitCode | Should -Be 1
+            Assert-NothingRemoved $run $stacks.ServicesFolder $before
             $run.Output | Should -BeLike "*tenant ($($stacks.PlatformFolder))*-ignoreStacks*"
-            @($global:RemoveCalls) | Should -HaveCount 0
-            Get-FolderListing $stacks.ServicesFolder | Should -Be $before
         }
 
         It 'removes with -ignoreStacks: down -v, the volumes and no image, and the folder with its registry' {
@@ -426,22 +546,141 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
             $stacks.ServicesFolder | Should -Not -Exist
         }
 
-        # Review Focus 4: a registration whose folder is gone is reported and ignored; stacks/ goes with the folder.
-        It 'proceeds when only a stale registration exists, names it, and deletes it with the folder (Review Focus 4)' {
+        # S10: a registration whose folder is gone is reported and ignored; stacks/ goes with the folder.
+        It 'proceeds when only a stale registration exists, names it, and deletes it with the folder' {
             $stacks = New-RoleStacks -Unregistered
             $goneFolder = Add-RoleRegistration $stacks.ServicesFolder 'gone'
             Remove-Item -LiteralPath $goneFolder -Recurse -Force
-            $brokenFile = Join-Path $stacks.ServicesFolder 'stacks/broken.json'
-            Set-Content -LiteralPath $brokenFile -Value 'not json'
 
             $run = Invoke-RoleRemove $stacks.ServicesFolder
 
             $run.ExitCode | Should -Be 0 -Because $run.Output
-            ([regex]::Matches($run.Output, 'stale', 'IgnoreCase')).Count | Should -Be 2 -Because $run.Output
+            ([regex]::Matches($run.Output, 'stale', 'IgnoreCase')).Count | Should -Be 1 -Because $run.Output
             $run.Output | Should -BeLike "*gone*$goneFolder*"
-            $run.Output | Should -BeLike "*$brokenFile*"
             @($global:RemoveCalls) | Should -Contain 'compose down -v --remove-orphans'
             $stacks.ServicesFolder | Should -Not -Exist
+        }
+
+        # A registration that cannot be read is not proven gone: its stack may run here and keep its database here.
+        It 'refuses while a registration cannot be read, naming the file and the switch, and calls nothing (<Mode>)' -ForEach @(
+            @{ Mode = 'full'; Switches = @(); Override = './remove.ps1 -ignoreStacks' }
+            @{ Mode = 'keepData'; Switches = @('keepData'); Override = './remove.ps1 -keepData -ignoreStacks' }
+        ) {
+            $stacks = New-RoleStacks -Unregistered
+            $brokenFile = Join-Path $stacks.ServicesFolder 'stacks/broken.json'
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $brokenFile) -Force
+            Set-Content -LiteralPath $brokenFile -Value '{"schema": 1, "project": "broken"}'
+            $before = Get-FolderListing $stacks.Root
+
+            $run = Invoke-RoleRemove $stacks.ServicesFolder $Switches
+
+            Assert-NothingRemoved $run $stacks.Root $before
+            $run.Output | Should -BeLike "*Nothing was removed*cannot be read*$brokenFile*Fix or delete*$Override*"
+            $run.Output | Should -Not -BeLike '*stale*'
+            Should -Invoke Get-RunningStackProjects -Times 0
+        }
+
+        It 'removes with -ignoreStacks although a registration cannot be read' {
+            $stacks = New-RoleStacks -Unregistered
+            $null = New-Item -ItemType Directory -Path (Join-Path $stacks.ServicesFolder 'stacks') -Force
+            Set-Content -LiteralPath (Join-Path $stacks.ServicesFolder 'stacks/broken.json') -Value '{ not json'
+
+            $run = Invoke-RoleRemove $stacks.ServicesFolder @('ignoreStacks')
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $stacks.ServicesFolder | Should -Not -Exist
+        }
+
+        # A platform stack's files are not the services stack's to delete, even when -ignoreStacks takes its servers away.
+        It 'keeps a registered platform folder that lies inside the services folder on a full remove with -ignoreStacks' {
+            $stacks = New-RoleStacks -Unregistered
+            $nestedFolder = Join-Path $stacks.ServicesFolder 'nested'
+            $null = New-Item -ItemType Directory -Path $nestedFolder -Force
+            Set-Content -LiteralPath (Join-Path $nestedFolder '.env') -Value 'STACK_ROLE=platform'
+            # Add-RoleRegistration puts the folder beside the services folder: this one is registered inside it.
+            $table = @{
+                COMPOSE_PROJECT_NAME = 'nested'; PLATFORM_HOSTNAME = 'nested.dev.internal'; DB_NAME = 'VirtoCommerce_nested'; SEARCH_SCOPE = 'nested'
+                REDIS_CHANNEL = 'VirtoCommerceChannel-nested'; REDIS_DATABASE = '1'; PLATFORM_PORT = '9001'; FRONTEND_PORT = '9444'; VOLUME_PREFIX = 'nested'
+            }
+            Write-StackRegistration $stacks.ServicesFolder (New-StackRegistration $table ([string[]]@('docker-compose/shared-redis.yml')) $nestedFolder 'nested')
+
+            $run = Invoke-RoleRemove $stacks.ServicesFolder @('ignoreStacks')
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:RemoveCalls) | Should -Contain 'compose down -v --remove-orphans'
+            Join-Path $nestedFolder '.env' | Should -Exist
+            (Get-ChildItem -LiteralPath $stacks.ServicesFolder -Force | ForEach-Object { $_.Name }) | Should -Be @('nested')
+        }
+
+        # Its registration names no folder then: the folder's own .env says that it is a platform stack of this services stack.
+        It 'keeps a nested platform folder whose registration is <Registration>, on a <Mode> remove with -ignoreStacks' -ForEach @(
+            @{ Mode = 'full'; Switches = @('ignoreStacks'); Registration = 'unreadable' }
+            @{ Mode = 'full'; Switches = @('ignoreStacks'); Registration = 'missing' }
+            @{ Mode = '-keepData'; Switches = @('keepData', 'ignoreStacks'); Registration = 'unreadable' }
+            @{ Mode = '-keepData'; Switches = @('keepData', 'ignoreStacks'); Registration = 'missing' }
+        ) {
+            $stacks = New-RoleStacks -Unregistered
+            $nestedFolder = Join-Path $stacks.ServicesFolder 'nested'
+            $null = New-Item -ItemType Directory -Path $nestedFolder -Force
+            Set-Content -LiteralPath (Join-Path $nestedFolder '.env') -Value 'STACK_ROLE=platform', 'SERVICES_FOLDER=..'
+            Set-Content -LiteralPath (Join-Path $nestedFolder 'start.ps1') -Value 'x'
+            if ($Registration -ceq 'unreadable') {
+                $null = New-Item -ItemType Directory -Path (Join-Path $stacks.ServicesFolder 'stacks') -Force
+                Set-Content -LiteralPath (Join-Path $stacks.ServicesFolder 'stacks/nested.json') -Value '{ not json'
+            }
+
+            $run = Invoke-RoleRemove $stacks.ServicesFolder $Switches
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            Join-Path $nestedFolder '.env' | Should -Exist
+            Join-Path $nestedFolder 'start.ps1' | Should -Exist
+        }
+
+        It 'deletes a nested folder whose .env is <Case>: no platform stack of this services stack' -ForEach @(
+            @{ Case = 'a platform stack of another services folder'; Lines = @('STACK_ROLE=platform', 'SERVICES_FOLDER=../../elsewhere') }
+            @{ Case = 'a standalone stack'; Lines = @('STACK_ROLE=') }
+            @{ Case = 'of an invalid STACK_ROLE'; Lines = @('STACK_ROLE=Platform', 'SERVICES_FOLDER=..') }
+            @{ Case = 'not UTF-8 text'; Bytes = [byte[]]@(0x53, 0x54, 0xFF, 0x0A) }
+        ) {
+            $stacks = New-RoleStacks -Unregistered
+            $nestedFolder = Join-Path $stacks.ServicesFolder 'nested'
+            $null = New-Item -ItemType Directory -Path $nestedFolder -Force
+            $nestedEnv = Join-Path $nestedFolder '.env'
+            if ($Bytes) { [System.IO.File]::WriteAllBytes($nestedEnv, $Bytes) } else { Set-Content -LiteralPath $nestedEnv -Value $Lines }
+
+            $run = Invoke-RoleRemove $stacks.ServicesFolder @('ignoreStacks')
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $stacks.ServicesFolder | Should -Not -Exist
+        }
+
+        # S12, P9: the platform stack the services remove kept finds a services folder with no stack in it any more.
+        It 'lets the nested platform stack it kept be removed after it, with a warning that its data went with the services stack' {
+            $stacks = New-RoleStacks -Unregistered -PlatformEnv @{ SERVICES_FOLDER = '..' }
+            $nestedFolder = Join-Path $stacks.ServicesFolder 'tenant'
+            Move-Item -LiteralPath $stacks.PlatformFolder -Destination $nestedFolder
+            (Invoke-RoleRemove $stacks.ServicesFolder @('ignoreStacks')).ExitCode | Should -Be 0
+            @(Get-ChildItem -LiteralPath $stacks.ServicesFolder -Force | ForEach-Object { $_.Name }) | Should -Be @('tenant')
+            $global:RemoveCalls.Clear()
+
+            $run = Invoke-RoleRemove $nestedFolder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -BeLike "*The services folder '$($stacks.ServicesFolder)' holds no services stack any more (no .env and no stacks/), so this stack's database 'VirtoCommerce_tenant' and its own search indexes (scope 'tenant') went with it*"
+            @($global:RemoveCalls | Where-Object { $_ -like 'health*' -or $_ -like 'indexes*' -or $_ -like 'database*' }) | Should -HaveCount 0
+            @($global:RemoveCalls) | Should -Contain 'compose down -v --remove-orphans'
+            $nestedFolder | Should -Not -Exist
+        }
+
+        It '-keepData says Nothing was removed, and how to go on, when Docker cannot tell which stacks run' {
+            $stacks = New-RoleStacks
+            Mock Get-RunningStackProjects { throw [System.InvalidOperationException]::new("Docker could not list the running stacks ('docker container ls' failed: daemon is down). Start Docker and run again, or pass -ignoreStacks to skip the check.") }
+            $before = Get-FolderListing $stacks.Root
+
+            $run = Invoke-RoleRemove $stacks.ServicesFolder @('keepData')
+
+            Assert-NothingRemoved $run $stacks.Root $before
+            $run.Output | Should -BeLike '*Nothing was removed. Docker could not list the running stacks*daemon is down*-ignoreStacks*'
         }
 
         It 'removes a services stack with no registry at all' {
@@ -476,10 +715,8 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
 
             $run = Invoke-RoleRemove $stacks.ServicesFolder @('keepData')
 
-            $run.ExitCode | Should -Be 1
+            Assert-NothingRemoved $run $stacks.Root $before
             $run.Output | Should -BeLike "*run on this services stack's servers: tenant ($($stacks.PlatformFolder))*./stop.ps1*-keepData -ignoreStacks*"
-            @($global:RemoveCalls) | Should -HaveCount 0
-            Get-FolderListing $stacks.Root | Should -Be $before
         }
 
         It '-keepData -ignoreStacks removes the containers although a registered stack runs, and asks Docker nothing' {
@@ -528,6 +765,75 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
         }
     }
 
+    # The question is the user's last look at what goes: it names exactly that, and a 'no' removes nothing.
+    Context 'the confirmation prompt' {
+        BeforeAll {
+            function script:Add-NestedRegistration {
+                # A platform stack "nested" registered in the services folder, its folder inside the services folder.
+                param([string]$ServicesFolder)
+
+                $nestedFolder = Join-Path $ServicesFolder 'nested'
+                $null = New-Item -ItemType Directory -Path $nestedFolder -Force
+                $table = @{
+                    COMPOSE_PROJECT_NAME = 'nested'; PLATFORM_HOSTNAME = 'nested.dev.internal'; DB_NAME = 'VirtoCommerce_nested'; SEARCH_SCOPE = 'nested'
+                    REDIS_CHANNEL = 'VirtoCommerceChannel-nested'; REDIS_DATABASE = '1'; PLATFORM_PORT = '9001'; FRONTEND_PORT = '9444'; VOLUME_PREFIX = 'nested'
+                }
+                Write-StackRegistration $ServicesFolder (New-StackRegistration $table ([string[]]@('docker-compose/shared-redis.yml')) $nestedFolder 'nested')
+                $nestedFolder
+            }
+        }
+
+        It '<Case>: names what goes, and a no removes nothing' -ForEach @(
+            @{ Case = 'a platform stack, full'; Role = 'platform'; Switches = @()
+                Like = @("*the containers, the volumes with all their data, the images, this stack's database 'VirtoCommerce_tenant' and its own search indexes (scope 'tenant') on the services stack, its registration and the folder of *")
+                NotLike = @('*tenant-`**') }
+            @{ Case = 'a platform stack, -keepData'; Role = 'platform'; Switches = @('keepData')
+                Like = @('*every file except .env and your own compose files in COMPOSE_FILE, and the containers and images (the volumes stay)*'); NotLike = @() }
+            @{ Case = 'a services stack, full'; Role = 'services'; Switches = @('ignoreStacks')
+                Like = @('Remove the containers, the volumes with all their data and the folder of * (the stack folders inside it stay: *nested)?*'); NotLike = @('*images*') }
+            @{ Case = 'a services stack, -keepData'; Role = 'services'; Switches = @('keepData', 'ignoreStacks')
+                Like = @('Remove every file except .env and stacks/, and the containers (the volumes stay) of * (the stack folders inside it stay: *nested)?*'); NotLike = @('*images*') }
+        ) {
+            $stacks = New-RoleStacks
+            $null = Add-NestedRegistration $stacks.ServicesFolder
+            $folder = if ($Role -ceq 'platform') { $stacks.PlatformFolder } else { $stacks.ServicesFolder }
+            $before = Get-FolderListing $stacks.Root
+
+            $run = Invoke-RoleRemove $folder $Switches -Interactive
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -BeLike '*Nothing was removed.*'
+            foreach ($pattern in $Like) { $global:RemovePrompt | Should -BeLike $pattern }
+            foreach ($pattern in $NotLike) { $global:RemovePrompt | Should -Not -BeLike $pattern }
+            @($global:RemoveCalls | Where-Object { $_ -notlike 'health*' }) | Should -HaveCount 0
+            Get-FolderListing $stacks.Root | Should -Be $before
+        }
+
+        It 'a services stack, full: names a nested platform folder that it keeps although its registration cannot be read' {
+            $stacks = New-RoleStacks -Unregistered
+            $nestedFolder = Join-Path $stacks.ServicesFolder 'nested'
+            $null = New-Item -ItemType Directory -Path $nestedFolder -Force
+            Set-Content -LiteralPath (Join-Path $nestedFolder '.env') -Value 'STACK_ROLE=platform', "SERVICES_FOLDER=$($stacks.ServicesFolder)"
+            $null = New-Item -ItemType Directory -Path (Join-Path $stacks.ServicesFolder 'stacks') -Force
+            Set-Content -LiteralPath (Join-Path $stacks.ServicesFolder 'stacks/nested.json') -Value '{ not json'
+
+            $run = Invoke-RoleRemove $stacks.ServicesFolder @('ignoreStacks') -Interactive
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $global:RemovePrompt | Should -BeLike "Remove the containers, the volumes with all their data and the folder of * (the stack folders inside it stay: $nestedFolder)?*"
+        }
+
+        It 'a standalone stack, full: names the images and the volumes' {
+            $folder = New-RemoveScriptFolder
+
+            $run = Invoke-RoleRemove $folder -Script $script:RemoveScript -Interactive
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $global:RemovePrompt | Should -BeLike "Remove the containers, the volumes with all their data, the images and the folder of $folder*"
+            $folder | Should -Exist
+        }
+    }
+
     # Review Focus 6: an older Compose reads a platform folder as the services stack's project.
     Context 'on Compose 2.23.0' {
         It 'exits 1 naming 2.24.6, runs no docker compose command and deletes nothing: <Role>, <Mode>' -ForEach @(
@@ -543,11 +849,9 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
 
             $run = Invoke-RoleRemove $folder $Switches
 
-            $run.ExitCode | Should -Be 1
+            Assert-NothingRemoved $run $stacks.Root $before
             $run.Output | Should -BeLike "*Docker Compose 2.23.0 is too old for a $Role stack: 2.24.6 or later is required*"
-            @($global:RemoveCalls) | Should -HaveCount 0
             Should -Invoke Stop-SourcePlatform -Times 0
-            Get-FolderListing $stacks.Root | Should -Be $before
         }
 
         It 'still removes a standalone stack' {

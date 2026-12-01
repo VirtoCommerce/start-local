@@ -8,7 +8,8 @@
 #   Kind      base | mode | provider | feature | overlay | optin | link | role | shared
 #             role    the Docker network of a stack role (services-network, shared-network): emitted whenever the role has it
 #             shared  a marker of a platform stack (shared-<provider|elasticsearch|redis>): it declares nothing, says which
-#                     servers of the services stack the platform stack uses, and drives feature inference (P4)
+#                     servers of the services stack the platform stack uses, and drives feature inference
+#                     (shared-services P4)
 #   Feature   switch key of a provider, feature, opt-in or shared marker (postgres, platform, esLimited, ...); else $null
 #   OverlayOf Name of the file an overlay belongs to; else $null
 #   Requires  Names that must be emitted for this file to stay listed (a feature, opt-in or marker without them is
@@ -17,12 +18,12 @@
 #   Generated $true when a script writes the file (it is emitted only on request)
 #   Roles     the STACK_ROLEs the file may be emitted in: '' is a standalone stack, then 'services' and 'platform' (S1).
 #             Update-ComposeFileList drops a listed entry outside its roles, of any kind, with a warning naming STACK_ROLE.
-#   MinComposeVersion  the oldest Docker Compose that accepts the file (P19); else $null
+#   MinComposeVersion  the oldest Docker Compose that accepts the file (shared-services P19); else $null
 #
 # Names are COMPOSE_FILE entries: paths relative to the solution folder, always with '/'. The base file stays in the
 # folder itself, so it is the first file Compose reads and the folder stays the project directory; every other file
 # lives in the docker-compose/ subfolder. A platform stack's list starts with the services folder's docker-compose.yml, the
-# services anchor (P1): it is no catalog file, and Update-ComposeFileList emits it first.
+# services anchor (shared-services P1): it is no catalog file, and Update-ComposeFileList emits it first.
 
 # The database providers, in the order the installer offers them. Parameter ValidateSet attributes must repeat the
 # names literally (an attribute cannot read a variable).
@@ -114,7 +115,8 @@ $script:ComposeFileCatalog = & {
     $entries.Add((New-ComposeCatalogEntry 'services-database.yml' 'link' -Requires 'services-network.yml' -Roles $services))
     $entries.Add((New-ComposeCatalogEntry 'services-elasticsearch.yml' 'link' -Requires 'services-network.yml', 'elasticsearch.yml' -Roles $services))
     $entries.Add((New-ComposeCatalogEntry 'services-redis.yml' 'link' -Requires 'services-network.yml', 'redis.yml' -Roles $services))
-    # A platform stack's wiring to the services stack (P4): the links need platform.yml, the markers say which servers.
+    # A platform stack's wiring to the services stack (shared-services P4): the platform links need platform.yml
+    # (shared-certs.yml only HTTPS and the network: the storefront mounts it too), the markers say which servers.
     $entries.Add((New-ComposeCatalogEntry 'shared-certs.yml' 'link' -Requires 'https.yml', 'shared-network.yml' -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-shared.yml' 'link' -Requires 'platform.yml', 'shared-network.yml' -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-shared.https.yml' 'overlay' -OverlayOf 'platform-shared.yml' -Roles $platform))
@@ -278,8 +280,8 @@ function Resolve-DbProvider {
 }
 
 function Get-ListedServicesAnchor {
-    # The services anchor (P1) that heads a platform stack's list: its first entry, when that is no catalog file and
-    # names a docker-compose.yml. '' when the list has none.
+    # The services anchor (shared-services P1) that heads a platform stack's list: its first entry, when that is no
+    # catalog file and names a docker-compose.yml. '' when the list has none.
     [CmdletBinding()]
     [OutputType([string])]
     param(
@@ -306,11 +308,12 @@ function Get-ListedGeneratedFiles {
 function Update-ComposeFileList {
     # Normalizes a list into the canonical order of the catalog, for the files the role may have (see Roles above).
     #   -Role            '' (standalone), 'services' or 'platform'.
-    #   -ServicesAnchor  A platform stack's first entry (P1): emitted first, never listed again as a user file.
+    #   -ServicesAnchor  A platform stack's first entry (shared-services P1): emitted first, never listed again as a user
+    #                    file.
     #   -GeneratedFiles  The generated files to emit (platform-modules also when -HasSourceModules).
-    #   -ComposeVersion  The Docker Compose version, for a file that needs one (P19): a file with a MinComposeVersion is
-    #                    emitted when the version reaches it and its requirements hold, and dropped, with no warning, when
-    #                    the version is lower. An empty version is an unknown one: the file stays when listed and is never added.
+    #   -ComposeVersion  The Docker Compose version, for a file that needs one (shared-services P19): a file with a
+    #                    MinComposeVersion is emitted when the version reaches it and its requirements hold, and dropped,
+    #                    with no warning, when the version is lower. An empty version is an unknown one: the file stays when listed and is never added.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
@@ -390,7 +393,7 @@ function Test-ComposeHasSourceModules {
 function Update-ComposeFileListKeepingState {
     # Normalizes $ComposeFiles for the role, carrying over what the list holds besides the user's files: the services anchor
     # of a platform stack, the generated files, and the source-modules link. A listed alias file stays too, since
-    # no -ComposeVersion is passed (an unknown version leaves it as listed, P19).
+    # no -ComposeVersion is passed (an unknown version leaves it as listed, shared-services P19).
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
@@ -491,16 +494,17 @@ function Get-DefaultComposeFiles {
         $names.Add($script:ComposeHttpsFile)
     }
     $names.Add((Get-ComposeFileName "$Provider.yml"))
-    $features = if ($Role -ceq 'services') { 'elasticsearch', 'kibana', 'redis' } else { 'platform', 'elasticsearch', 'kibana', 'redis', 'frontend' }
-    foreach ($feature in $features) {
-        $names.Add((Get-ComposeFileName "$feature.yml"))
+    # Every feature the role has a file for.
+    foreach ($entry in @($script:ComposeFileCatalog | Where-Object { $_.Kind -ceq 'feature' -and $_.Roles -ccontains $Role })) {
+        $names.Add($entry.Name)
     }
     Update-ComposeFileList -ComposeFiles $names.ToArray() -HasSourceModules $false -Role $Role
 }
 
 function Get-ServicesAnchorEntry {
-    # The COMPOSE_FILE entry that points a platform stack at its services folder's docker-compose.yml (P1): the relative
-    # path from the platform folder, with '/' separators. Absolute when no relative path exists (another Windows drive).
+    # The COMPOSE_FILE entry that points a platform stack at its services folder's docker-compose.yml (shared-services
+    # P1): the relative path from the platform folder, with '/' separators. Absolute when no relative path exists
+    # (another Windows drive).
     [CmdletBinding()]
     [OutputType([string])]
     param(
@@ -554,8 +558,8 @@ function Sync-PlatformComposeFiles {
 }
 
 function Get-DefaultPlatformComposeFiles {
-    # A platform stack's first list (P16): the services stack's provider, HTTPS mode, and the servers it runs; the Docker
-    # platform when the platform runs in Docker; the storefront.
+    # A platform stack's first list (shared-services P16): the services stack's provider, HTTPS mode, and the servers it
+    # runs; the Docker platform when the platform runs in Docker; the storefront.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
@@ -627,7 +631,7 @@ function Get-SolutionImageNames {
 
 function Test-RemovableFolder {
     # $false for a folder with a .git entry (a checkout, or a worktree whose .git is a file): the repository root is
-    # itself a valid solution folder, and remove must never delete it (P13).
+    # itself a valid solution folder, and remove must never delete it (env-first P13).
     [CmdletBinding()]
     [OutputType([bool])]
     param(
@@ -654,6 +658,32 @@ function Get-SolutionProjectName {
     $projectName
 }
 
+function Get-ProjectNameValue {
+    # The Compose project name from an .env table: COMPOSE_PROJECT_NAME trimmed, else the folder's default (asked only then).
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$SolutionFolder
+    )
+
+    $projectName = ([string]$EnvValues['COMPOSE_PROJECT_NAME']).Trim()
+    if ($projectName) { $projectName } else { Get-ComposeProjectName -FolderPath $SolutionFolder }
+}
+
+function Get-VolumePrefixValue {
+    # The volume prefix from an .env table: VOLUME_PREFIX trimmed, else the project name.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$ProjectName
+    )
+
+    $volumePrefix = ([string]$EnvValues['VOLUME_PREFIX']).Trim()
+    if ($volumePrefix) { $volumePrefix } else { $ProjectName }
+}
+
 function Get-VolumePrefix {
     # The prefix of the solution's named volumes, as the compose files spell it: ${VOLUME_PREFIX:-${COMPOSE_PROJECT_NAME}}.
     [CmdletBinding()]
@@ -670,6 +700,32 @@ function Get-VolumePrefix {
     $volumePrefix
 }
 
+function Get-PathComparison {
+    # How two paths compare: without regard to case on Windows, exactly elsewhere.
+    [CmdletBinding()]
+    [OutputType([System.StringComparison])]
+    param()
+
+    if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+}
+
+function Test-PathInsideFolder {
+    # True when the full path lies under the full folder path, the folder itself excluded, with or without a trailing
+    # separator on either (Get-PathComparison). A root folder ('/', 'C:\') holds every other path on its drive.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Path,
+        [Parameter(Mandatory, Position = 1)][string]$Folder
+    )
+
+    $trimmedPath = [System.IO.Path]::TrimEndingDirectorySeparator($Path)
+    # A root keeps its separator when trimmed.
+    $trimmedFolder = [System.IO.Path]::TrimEndingDirectorySeparator($Folder)
+    $prefix = if ([System.IO.Path]::EndsInDirectorySeparator($trimmedFolder)) { $trimmedFolder } else { $trimmedFolder + [System.IO.Path]::DirectorySeparatorChar }
+    $trimmedPath.Length -gt $prefix.Length -and $trimmedPath.StartsWith($prefix, (Get-PathComparison))
+}
+
 function Get-DeletePathsOutside {
     # The paths under <Folder> to delete when every path in -KeptPaths stays: the children of the folder, entering a folder
     # only when it holds a kept path, and listing the other children. A kept path is never listed. A linked folder is
@@ -682,7 +738,7 @@ function Get-DeletePathsOutside {
         [Parameter(Mandatory, Position = 1)][string[]]$KeptPaths
     )
 
-    $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+    $comparison = Get-PathComparison
     $kept = [System.Collections.Generic.HashSet[string]]::new([string[]]$KeptPaths, [System.StringComparer]::FromComparison($comparison))
     $collect = {
         param([string]$Directory)
@@ -709,8 +765,8 @@ function Get-KeepDataDeletePaths {
     # and the user's own compose files that COMPOSE_FILE names (entries outside the catalog, Update-ComposeFileList keeps
     # them too; an entry outside the folder, a platform stack's services anchor, is skipped). A services stack also keeps
     # its stacks/ folder, the registry of the platform stacks (S10, S12). -KeptPaths names more to keep, whole: a
-    # platform stack's services folder, or a services stack's registered platform folder, when it sits inside this one. A folder that holds a kept file is entered, and
-    # only its other children are deleted (Get-DeletePathsOutside).
+    # platform stack's services folder, or a services stack's platform folder (Get-RemovalPlan), when it sits inside this one.
+    # A folder that holds a kept file is entered, and only its other children are deleted (Get-DeletePathsOutside).
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
@@ -719,7 +775,6 @@ function Get-KeepDataDeletePaths {
         [string[]]$KeptPaths = @()
     )
 
-    $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
     $folderPath = [System.IO.Path]::GetFullPath($Folder)
     $kept = [System.Collections.Generic.List[string]]::new()
     $kept.Add((Join-Path $folderPath '.env'))
@@ -727,14 +782,13 @@ function Get-KeepDataDeletePaths {
     $kept.AddRange([string[]]@($KeptPaths | ForEach-Object { [System.IO.Path]::GetFullPath($_) }))
     if ($Document) {
         if ((Get-StackRole -EnvValues (Get-EnvTable -Document $Document)) -ceq 'services') {
-            $kept.Add((Join-Path $folderPath 'stacks'))
+            $kept.Add((Get-StackRegistryFolder -ServicesFolder $folderPath))
         }
-        $insidePrefix = [System.IO.Path]::TrimEndingDirectorySeparator($folderPath) + [System.IO.Path]::DirectorySeparatorChar
         foreach ($entry in (Get-EnvComposeFiles $Document)) {
             if (-not $script:ComposeFileCatalogNames.Contains($entry)) {
                 $keptPath = [System.IO.Path]::GetFullPath($entry, $folderPath)
                 # An entry outside the folder, like a platform stack's services anchor, is no file of this folder's to keep.
-                if ($keptPath.StartsWith($insidePrefix, $comparison)) {
+                if (Test-PathInsideFolder -Path $keptPath -Folder $folderPath) {
                     $kept.Add($keptPath)
                 }
             }
@@ -755,6 +809,42 @@ function Get-PlatformVolumeNames {
     , [string[]]@('cms-content-data', 'assets-data', 'modules-data' | ForEach-Object { "${Prefix}_$_" })
 }
 
+function Get-NestedPlatformFolders {
+    # S12: the direct child folders of a services folder that hold a platform stack of it, by their own .env: STACK_ROLE
+    # is platform and SERVICES_FOLDER resolves to -ServicesFolder (compared as Get-PathComparison says). They count
+    # whatever the registry says: a missing or unreadable registration names no folder. A .env that can't be read, or
+    # whose STACK_ROLE is invalid, proves nothing, and a linked folder's files live elsewhere: neither is listed. Full
+    # paths, in name order.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$ServicesFolder
+    )
+
+    $folderPath = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath($ServicesFolder))
+    $comparison = Get-PathComparison
+    $children = @(Get-ChildItem -LiteralPath $folderPath -Directory -Force | Where-Object { -not $_.LinkTarget } | Sort-Object -Property Name)
+    $nested = foreach ($child in $children) {
+        $envPath = Join-Path $child.FullName '.env'
+        if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
+            continue
+        }
+        try {
+            $values = Get-EnvTable -Document (Read-EnvFile -Path $envPath)
+            $isPlatform = (Get-StackRole -EnvValues $values) -ceq 'platform'
+            $servicesValue = ([string]$values['SERVICES_FOLDER']).Trim()
+            $pointsHere = $servicesValue -and [string]::Equals((Resolve-ServicesFolder -Value $servicesValue -SolutionFolder $child.FullName), $folderPath, $comparison)
+        }
+        catch [System.FormatException], [System.InvalidOperationException], [System.ArgumentException], [System.IO.IOException], [System.UnauthorizedAccessException] {
+            continue
+        }
+        if ($isPlatform -and $pointsHere) {
+            $child.FullName
+        }
+    }
+    , [string[]]@($nested)
+}
+
 function Get-RemovalPlan {
     # What remove.ps1 does to a solution folder: the `docker compose` arguments, the volumes and images to delete
     # by name, and the paths to delete. The names follow the compose files: volumes use VOLUME_PREFIX, else the project
@@ -762,12 +852,15 @@ function Get-RemovalPlan {
     #   standalone: as above.
     #   platform:   Volumes are the platform's own (Get-PlatformVolumeNames), never a server's or the certificates one. A
     #               full remove also drops its database (DB_NAME) and, when it uses Elasticsearch, its index scope
-    #               (SEARCH_SCOPE), each by the P11 default when .env leaves it empty, and unregisters from the services
-    #               stack. ServicesFolder is the absolute services folder, $null when SERVICES_FOLDER is empty. A services
-    #               folder inside this one stays whole in either mode.
-    #   services:   no image; -KeepData keeps stacks/ and any registered platform stack's folder inside this one.
-    #               ServicesFolder is the folder itself.
-    # DropDatabase and DropIndexScope are $null, and Unregister $false, when there is nothing to drop (-KeepData, other roles).
+    #               (SEARCH_SCOPE), each by the shared-services P11 default when .env leaves it empty, and unregisters
+    #               from the services stack. ServicesFolder is the absolute services folder, $null when SERVICES_FOLDER
+    #               is empty. A services folder inside this one stays whole in either mode.
+    #   services:   no image; the folder of a Live registered platform stack inside this one, and each child folder that
+    #               holds a platform stack of this one by its own .env (Get-NestedPlatformFolders), stays whole in either
+    #               mode, -ignoreStacks included; -KeepData keeps stacks/ too. ServicesFolder is the folder itself;
+    #               Registrations its registry (Get-StackRegistrations), $null for the other roles.
+    # ProjectName is the Compose project. KeptPaths are the stack folders inside this one that stay whole. DropDatabase and
+    # DropIndexScope are $null when there is nothing to drop (-KeepData, other roles).
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -784,6 +877,8 @@ function Get-RemovalPlan {
     $folderPath = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath($Folder))
 
     $servicesFolder = $null
+    # Only a services plan reads its registry: $null elsewhere is "not read", never "nothing registered".
+    $registrations = $null
     $keptPaths = [string[]]@()
     $dropDatabase = $null
     $dropIndexScope = $null
@@ -792,40 +887,33 @@ function Get-RemovalPlan {
             $servicesValue = ([string]$envValues['SERVICES_FOLDER']).Trim()
             if ($servicesValue) {
                 $servicesFolder = Resolve-ServicesFolder -Value $servicesValue -SolutionFolder $Folder
-                $insidePrefix = $folderPath + [System.IO.Path]::DirectorySeparatorChar
-                $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
-                if ($servicesFolder.StartsWith($insidePrefix, $comparison)) {
+                if (Test-PathInsideFolder -Path $servicesFolder -Folder $folderPath) {
                     $keptPaths = [string[]]@($servicesFolder)
                 }
             }
             if (-not $KeepData) {
-                # An empty value takes the P11 default of the project, never what a standalone stack uses.
-                $defaults = Get-IsolationDefaults -ProjectName $projectName
-                $valueOrDefault = {
-                    param([string]$Key)
-
-                    $value = ([string]$envValues[$Key]).Trim()
-                    if ($value) { $value } else { $defaults[$Key] }
-                }
-                $dropDatabase = & $valueOrDefault 'DB_NAME'
+                # An empty value takes the shared-services P11 default of the project, never what a standalone stack
+                # uses.
+                $dropDatabase = Get-IsolationValue -EnvValues $envValues -ProjectName $projectName -Key 'DB_NAME'
                 if ((Get-ComposeFeatures -ComposeFiles (Get-EnvComposeFiles $document)).Elasticsearch) {
-                    $dropIndexScope = & $valueOrDefault 'SEARCH_SCOPE'
+                    $dropIndexScope = Get-IsolationValue -EnvValues $envValues -ProjectName $projectName -Key 'SEARCH_SCOPE'
                 }
             }
         }
         'services' {
             $servicesFolder = $folderPath
-            if ($KeepData) {
-                # A registered platform stack whose folder sits inside this one stays whole: -keepData deletes this folder's
-                # files, and a platform stack's files are not this stack's to delete. A stale registration has no folder.
-                $insidePrefix = $folderPath + [System.IO.Path]::DirectorySeparatorChar
-                $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
-                # Assigned first: the registry returns its array wrapped (unary comma), and the assignment unwraps it.
-                $registrations = Get-StackRegistrations -ServicesFolder $folderPath
-                $keptPaths = [string[]]@($registrations | Where-Object { -not $_.Stale } |
-                        ForEach-Object { [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath($_.folder)) } |
-                        Where-Object { $_.StartsWith($insidePrefix, $comparison) })
-            }
+            # A platform stack whose folder sits inside this one stays whole: a platform stack's files are not this stack's
+            # to delete, even when -ignoreStacks takes its servers away. Only a Live registration names a folder that still
+            # exists; an unreadable one names none, and a stack may have none, so a child folder's own .env counts too.
+            # Assigned first: the registry returns its array wrapped (unary comma), and the assignment unwraps it.
+            $registrations = Get-StackRegistrations -ServicesFolder $folderPath
+            $liveRegistrations = Get-LiveRegistrations -Registrations $registrations
+            $nestedFolders = Get-NestedPlatformFolders -ServicesFolder $folderPath
+            $registeredFolders = @($liveRegistrations |
+                    ForEach-Object { [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath($_.folder)) } |
+                    Where-Object { Test-PathInsideFolder -Path $_ -Folder $folderPath })
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::FromComparison((Get-PathComparison)))
+            $keptPaths = [string[]]@(@($registeredFolders) + @($nestedFolders) | Where-Object { $seen.Add($_) })
         }
     }
 
@@ -842,14 +930,17 @@ function Get-RemovalPlan {
 
     [pscustomobject]@{
         Role           = $role
+        # Trimmed, as remove names the registration by it.
+        ProjectName    = $projectName.Trim()
         DownArgs       = $downArgs
         Volumes        = $volumes
         Images         = if ($role -ceq 'services') { [string[]]@() } else { Get-SolutionImageNames -ProjectName $projectName }
         DeletePaths    = $deletePaths
+        KeptPaths      = $keptPaths
         ServicesFolder = $servicesFolder
         DropDatabase   = $dropDatabase
         DropIndexScope = $dropIndexScope
-        Unregister     = $role -ceq 'platform' -and -not $KeepData
+        Registrations  = $registrations
     }
 }
 

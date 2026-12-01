@@ -91,6 +91,22 @@ Describe 'StackRole' -Tag 'Unit' {
             Get-ServicesStackInfo -ServicesFolder $script:ServicesFolder | Should -BeNullOrEmpty
         }
 
+        # The message names the services .env, so the user does not look for the fault in their own.
+        It 'throws naming the services .env when it cannot be used: <Case>' -ForEach @(
+            @{ Case = 'a quote that is not closed'; Content = "STACK_ROLE=services`nFOO=`"abc"; Expected = '*line 2*' }
+            @{ Case = 'an invalid STACK_ROLE'; Content = 'STACK_ROLE=Services'; Expected = "*STACK_ROLE in .env is 'Services'*" }
+        ) {
+            $envPath = Join-Path $script:ServicesFolder '.env'
+            Set-Content -LiteralPath $envPath -Value $Content
+
+            $thrown = $null
+            try { $null = Get-ServicesStackInfo -ServicesFolder $script:ServicesFolder } catch { $thrown = $_.Exception }
+
+            $thrown | Should -BeOfType ([System.InvalidOperationException])
+            $thrown.Message | Should -BeLike "The services stack's .env ($envPath) cannot be used: *Fix it there."
+            $thrown.Message | Should -BeLike $Expected
+        }
+
         It 'is $null when the .env is not a services stack (<Role>)' -ForEach @(
             @{ Role = '' }
             @{ Role = 'platform' }
@@ -211,11 +227,43 @@ Describe 'StackRole' -Tag 'Unit' {
             $defaults['PLATFORM_HOSTNAME'] | Should -BeExactly 'tenant-2.dev.internal'
         }
 
+        # S6: a derived host name is never one the role check refuses.
+        It 'derives a PLATFORM_HOSTNAME the role check accepts for the project <ProjectName>' -ForEach @(
+            @{ ProjectName = 'a'; Expected = 'a.dev.internal' }
+            @{ ProjectName = 'shop_'; Expected = 'shop.dev.internal' }
+            @{ ProjectName = '9-x-'; Expected = '9-x.dev.internal' }
+            @{ ProjectName = 'a' * 70; Expected = "$('a' * 63).dev.internal" }
+            @{ ProjectName = ('a' * 62) + '_b'; Expected = "$('a' * 62).dev.internal" }
+        ) {
+            $hostname = (Get-IsolationDefaults -ProjectName $ProjectName)['PLATFORM_HOSTNAME']
+
+            $hostname | Should -BeExactly $Expected
+            $hostname | Should -MatchExactly $script:PlatformHostnamePattern
+        }
+
         It 'turns an underscore into a hyphen in the host name, a hyphen into an underscore in the database name' {
             $defaults = Get-IsolationDefaults -ProjectName 'my_tenant-2'
 
             $defaults['PLATFORM_HOSTNAME'] | Should -BeExactly 'my-tenant-2.dev.internal'
             $defaults['DB_NAME'] | Should -BeExactly 'VirtoCommerce_my_tenant_2'
+        }
+    }
+
+    Context 'Get-IsolationValue (P11)' {
+        It 'is the trimmed value of the key' {
+            Get-IsolationValue -EnvValues @{ DB_NAME = ' VirtoCommerce_own ' } -ProjectName 'tenant' -Key 'DB_NAME' | Should -BeExactly 'VirtoCommerce_own'
+        }
+
+        It 'is the default of the project for a <Case> value' -ForEach @(
+            @{ Case = 'missing'; Values = @{} }
+            @{ Case = 'empty'; Values = @{ PLATFORM_HOSTNAME = '' } }
+            @{ Case = 'whitespace-only'; Values = @{ PLATFORM_HOSTNAME = '   ' } }
+        ) {
+            Get-IsolationValue -EnvValues $Values -ProjectName 'my_tenant' -Key 'PLATFORM_HOSTNAME' | Should -BeExactly 'my-tenant.dev.internal'
+        }
+
+        It 'refuses a key that has no default' {
+            { Get-IsolationValue -EnvValues @{} -ProjectName 'tenant' -Key 'REDIS_DATABASE' } | Should -Throw -ErrorId 'ParameterArgumentValidationError,Get-IsolationValue'
         }
     }
 

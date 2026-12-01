@@ -13,7 +13,7 @@ BeforeAll {
     # A platform stack's list as start passes it: the services anchor first (P1), the markers, the HTTPS mode and the platform.
     $script:PlatformFileList = [string[]]@(
         '../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/shared-elasticsearch.yml',
-        'docker-compose/shared-redis.yml', 'docker-compose/https.yml', 'docker-compose/platform.yml'
+        'docker-compose/shared-redis.yml', 'docker-compose/https.yml', 'docker-compose/platform.yml', 'docker-compose/frontend.yml'
     )
     $script:PlatformFileListHttp = [string[]]@(
         '../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/platform.yml'
@@ -266,10 +266,8 @@ Describe 'Get-StandaloneServerLeftovers' -Tag 'Unit' {
 
         $leftovers = Get-StandaloneServerLeftovers -VolumePrefix 'pre' -ProjectName 'solo'
 
-        $leftovers | Should -Be @(
-            'solo-vc-db-1', 'solo-es-1', 'solo-es-setup-1', 'solo-kibana-1', 'solo-redis-1'
-            'pre_postgres_data', 'pre_mysql_data', 'pre_mssql_data', 'pre_esdata01', 'pre_redisdata'
-        )
+        $leftovers.Containers | Should -Be @('solo-vc-db-1', 'solo-es-1', 'solo-es-setup-1', 'solo-kibana-1', 'solo-redis-1')
+        $leftovers.Volumes | Should -Be @('pre_postgres_data', 'pre_mysql_data', 'pre_mssql_data', 'pre_esdata01', 'pre_redisdata')
         # The containers are found by the Compose project label, in every state.
         ($script:dockerCalls -join "`n") | Should -BeLike '*label=com.docker.compose.project=solo*'
         ($script:dockerCalls -join "`n") | Should -BeLike '*--all*'
@@ -278,7 +276,10 @@ Describe 'Get-StandaloneServerLeftovers' -Tag 'Unit' {
     It 'is empty when the project has no server container and the prefix no server volume' {
         function docker { if ($args[0] -eq 'volume') { 'pre_certs' } ; $global:LASTEXITCODE = 0 }
 
-        Get-StandaloneServerLeftovers -VolumePrefix 'pre' -ProjectName 'solo' | Should -BeNullOrEmpty
+        $leftovers = Get-StandaloneServerLeftovers -VolumePrefix 'pre' -ProjectName 'solo'
+
+        $leftovers.Containers | Should -HaveCount 0
+        $leftovers.Volumes | Should -HaveCount 0
     }
 
     It 'throws with Docker''s message when Docker fails' {
@@ -319,6 +320,15 @@ Describe 'Test-DevCertificateCoversHostname' -Tag 'Unit' {
         Test-DevCertificateCoversHostname -CertificatePath $path -Hostname 'localhost' | Should -BeFalse
     }
 
+    It 'throws naming the file when it is there but cannot be read, rather than say it does not cover the name' {
+        $unreadable = Join-Path (New-Folder 'cert-unreadable') 'localhost.pem'
+        # A folder in the file's place: reading it fails as a locked or forbidden file does.
+        $null = New-Item -ItemType Directory -Path $unreadable -Force
+
+        { Test-DevCertificateCoversHostname -CertificatePath $unreadable -Hostname 'localhost' } |
+            Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage "The development certificate '$unreadable' cannot be read:*"
+    }
+
     It 'is false for a missing file and for a file that is no certificate' {
         $garbage = Join-Path (New-Folder 'cert-garbage') 'localhost.pem'
         Set-Content -LiteralPath $garbage -Value 'not a certificate'
@@ -341,6 +351,10 @@ Describe 'Test-HostnameLoopback' -Tag 'Unit' {
 
     It 'is false for a name that does not resolve' {
         Test-HostnameLoopback -Hostname 'no-such-host.invalid' | Should -BeFalse
+    }
+
+    It 'is false for a name the resolver refuses, a label too long' {
+        Test-HostnameLoopback -Hostname "$('a' * 300).dev.internal" | Should -BeFalse
     }
 }
 
@@ -415,6 +429,10 @@ Describe 'Test-StackRoleValues' -Tag 'Unit' {
         @{ Key = 'REDIS_DATABASE'; Value = 'abc' }
         @{ Key = 'REDIS_DATABASE'; Value = '1.5' }
         @{ Key = 'REDIS_DATABASE'; Value = '+1' }
+        @{ Key = 'PLATFORM_PORT'; Value = '' }
+        @{ Key = 'PLATFORM_PORT'; Value = '0' }
+        @{ Key = 'PLATFORM_PORT'; Value = '65536' }
+        @{ Key = 'PLATFORM_PORT'; Value = 'http' }
     ) {
         $errors = Test-StackRoleValues -EnvValues (New-PlatformValues $script:ServicesFolder @{ $Key = $Value }) -SolutionFolder $script:PlatformFolder
 
@@ -422,9 +440,30 @@ Describe 'Test-StackRoleValues' -Tag 'Unit' {
         $errors[0] | Should -BeLike "*$Key*"
     }
 
+    # The registration holds PLATFORM_PORT whatever the platform mode, and the registry reads it only from 1 to 65535.
+    It 'rejects PLATFORM_PORT "<Value>" for a skipped platform too' -ForEach @(
+        @{ Value = '0' }
+        @{ Value = '70000' }
+    ) {
+        $errors = Test-StackRoleValues -EnvValues (New-PlatformValues $script:ServicesFolder @{ SKIP_PLATFORM = 'true'; PLATFORM_PORT = $Value }) -SolutionFolder $script:PlatformFolder
+
+        @($errors) | Should -Be @("PLATFORM_PORT in .env is '$Value'; it must be a whole number from 1 to 65535: the port of this stack's platform, which the stack registry records even when SKIP_PLATFORM=true. Change it.")
+    }
+
+    # A DNS label is at most 63 characters.
+    It 'rejects a PLATFORM_HOSTNAME label of 64 characters, naming the limit' {
+        $errors = Test-StackRoleValues -EnvValues (New-PlatformValues $script:ServicesFolder @{ PLATFORM_HOSTNAME = "$('a' * 64).dev.internal" }) -SolutionFolder $script:PlatformFolder
+
+        @($errors).Count | Should -Be 1
+        $errors[0] | Should -BeLike '*PLATFORM_HOSTNAME*at most 63 characters*'
+    }
+
     It 'accepts <Key> "<Value>"' -ForEach @(
         @{ Key = 'PLATFORM_HOSTNAME'; Value = 'a.dev.internal' }
         @{ Key = 'PLATFORM_HOSTNAME'; Value = 'mgmt-2.dev.internal' }
+        @{ Key = 'PLATFORM_HOSTNAME'; Value = "$('a' * 63).dev.internal" }
+        @{ Key = 'PLATFORM_PORT'; Value = '1' }
+        @{ Key = 'PLATFORM_PORT'; Value = '65535' }
         @{ Key = 'DB_NAME'; Value = 'VirtoCommerce_Tenant_2' }
         @{ Key = 'SEARCH_SCOPE'; Value = 'tenant_2-b' }
         @{ Key = 'REDIS_DATABASE'; Value = '' }
@@ -522,7 +561,7 @@ Describe 'Test-EnvValues in a stack with a role' -Tag 'Unit' {
 Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
     BeforeEach {
         Mock Get-ServicesHealthProblems { [string[]]@() }
-        Mock Get-StandaloneServerLeftovers { [string[]]@() }
+        Mock Get-StandaloneServerLeftovers { [pscustomobject]@{ Containers = [string[]]@(); Volumes = [string[]]@() } }
         $script:ServicesFolder = New-ServicesFolder
         $script:PlatformFolder = New-Folder "platform-$([guid]::NewGuid().ToString('N'))"
     }
@@ -564,7 +603,7 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
         }
 
         It 'names a standalone server volume while SERVICES_NETWORK_NAME is empty, and how to get rid of it' {
-            Mock Get-StandaloneServerLeftovers { [string[]]@('svc_postgres_data') }
+            Mock Get-StandaloneServerLeftovers { [pscustomobject]@{ Containers = [string[]]@(); Volumes = [string[]]@('svc_postgres_data') } }
             $script:servicesEnv['SERVICES_NETWORK_NAME'] = ''
 
             $errors = Get-StackPreflightErrors -EnvValues $script:servicesEnv -ComposeFiles $script:servicesFiles -SolutionFolder $script:PlatformFolder -ProjectName 'services'
@@ -575,7 +614,7 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
         }
 
         It 'reads a missing key as empty, and a missing VOLUME_PREFIX as the project name' {
-            Mock Get-StandaloneServerLeftovers { [string[]]@('services_esdata01') }
+            Mock Get-StandaloneServerLeftovers { [pscustomobject]@{ Containers = [string[]]@(); Volumes = [string[]]@('services_esdata01') } }
 
             $errors = Get-StackPreflightErrors -EnvValues @{ STACK_ROLE = 'services' } -ComposeFiles $script:servicesFiles -SolutionFolder $script:PlatformFolder -ProjectName 'services'
 
@@ -584,7 +623,7 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
         }
 
         It 'treats the volumes as its own once SERVICES_NETWORK_NAME is set' {
-            Mock Get-StandaloneServerLeftovers { [string[]]@('svc_postgres_data') }
+            Mock Get-StandaloneServerLeftovers { [pscustomobject]@{ Containers = [string[]]@(); Volumes = [string[]]@('svc_postgres_data') } }
             $script:servicesEnv['SERVICES_NETWORK_NAME'] = 'services-shared'
 
             $errors = Get-StackPreflightErrors -EnvValues $script:servicesEnv -ComposeFiles $script:servicesFiles -SolutionFolder $script:PlatformFolder -ProjectName 'services'
@@ -622,17 +661,17 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
             $errors | Should -BeNullOrEmpty
         }
 
-        It 'says to start the services stack when <Case>' -ForEach @(
-            @{ Case = 'it has never been started'; Setup = { New-ServicesFolder @{ SERVICES_NETWORK_NAME = '' } } }
-            @{ Case = 'the folder is no services stack'; Setup = { New-ServicesFolder @{ STACK_ROLE = '' } } }
-            @{ Case = 'the folder is not there'; Setup = { Join-Path $TestDrive 'nowhere' } }
+        It 'names the cause and its fix when <Case>' -ForEach @(
+            @{ Case = 'it has never been started'; Setup = { New-ServicesFolder @{ SERVICES_NETWORK_NAME = '' } }; Expected = "The services stack in '<folder>' has not been started yet. Start it first: run ./start.ps1 in it." }
+            @{ Case = 'the folder is no services stack'; Setup = { New-ServicesFolder @{ STACK_ROLE = '' } }; Expected = "The folder '<folder>' (SERVICES_FOLDER in .env) is not a services stack: it has no .env with STACK_ROLE=services. Set SERVICES_FOLDER to the folder of the services stack." }
+            @{ Case = 'the folder has no .env'; Setup = { New-Folder "bare-$([guid]::NewGuid().ToString('N'))" }; Expected = "The folder '<folder>' (SERVICES_FOLDER in .env) is not a services stack: it has no .env with STACK_ROLE=services. Set SERVICES_FOLDER to the folder of the services stack." }
+            @{ Case = 'the folder is not there'; Setup = { Join-Path $TestDrive 'nowhere' }; Expected = "The services folder '<folder>' (SERVICES_FOLDER in .env) does not exist. Fix SERVICES_FOLDER: the folder of the services stack, absolute or relative to this folder." }
         ) {
             $servicesFolder = & $Setup
 
             $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $servicesFolder) -ComposeFiles $script:PlatformFileListHttp -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
 
-            @($errors).Count | Should -Be 1
-            $errors[0] | Should -BeLike "*$servicesFolder*is not a services stack, or it has not been started yet. Start it first*"
+            @($errors) | Should -Be @($Expected.Replace('<folder>', $servicesFolder))
             Should -Invoke Get-ServicesHealthProblems -Times 0
         }
 
@@ -715,6 +754,37 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
                 $errors | Should -BeNullOrEmpty
             }
 
+            # S10 ignores only a registration whose folder is gone; one that cannot be read may hold any of these values.
+            It 'refuses while another stack''s registration cannot be read, naming the file, and picks no Redis database (REDIS_DATABASE <RedisDatabase>, <Label>)' -ForEach @(
+                @{ RedisDatabase = '0'; Label = 'not JSON'; Content = '{ not json' }
+                @{ RedisDatabase = ''; Label = 'not JSON'; Content = '{ not json' }
+                @{ RedisDatabase = ''; Label = 'a redisDatabase that is no number'; Content = 'redisDatabase' }
+            ) {
+                Add-OtherStack $script:ServicesFolder 'other' @{ DB_NAME = 'VirtoCommerce_platform' }
+                $brokenFile = Join-Path $script:ServicesFolder 'stacks/broken.json'
+                if ($Content -ceq 'redisDatabase') {
+                    # A registration that is valid JSON, its redisDatabase text.
+                    $Content = (Get-Content -LiteralPath (Join-Path $script:ServicesFolder 'stacks/other.json') -Raw).Replace('"project": "other"', '"project": "broken"') -replace '"redisDatabase": \d+', '"redisDatabase": "abc"'
+                }
+                Set-Content -LiteralPath $brokenFile -Value $Content
+                Mock Get-FreeRedisDatabase { 0 }
+
+                $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder @{ REDIS_DATABASE = $RedisDatabase }) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
+
+                @($errors).Count | Should -Be 1
+                $errors[0] | Should -BeLike "A stack registration cannot be read*$brokenFile*Fix or delete the file, then run start again."
+                Should -Invoke Get-FreeRedisDatabase -Times 0
+            }
+
+            It 'does not refuse its own registration that cannot be read: start writes it again' {
+                $stacksFolder = New-Item -ItemType Directory -Path (Get-StackRegistryFolder $script:ServicesFolder) -Force
+                Set-Content -LiteralPath (Join-Path $stacksFolder 'platform.json') -Value '{ not json'
+
+                $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
+
+                $errors | Should -BeNullOrEmpty
+            }
+
             It 'lets an empty REDIS_DATABASE take the lowest free index, not clash with stack one at 0' {
                 Add-OtherStack $script:ServicesFolder 'other' @{ REDIS_DATABASE = '0' }
 
@@ -732,6 +802,17 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
 
                 @($errors).Count | Should -Be 1
                 $errors[0] | Should -BeLike 'All 16 Redis databases of the services stack are used by registered stacks: stack-0, stack-1*stack-15. Remove one first.'
+            }
+
+            It 'counts no index of a registered stack that uses no Redis as taken' {
+                foreach ($index in 0..15) {
+                    $files = if ($index -eq 7) { $script:PlatformFileListHttp } else { $script:PlatformFileList }
+                    Add-OtherStack $script:ServicesFolder "stack-$index" @{ REDIS_DATABASE = [string]$index; DB_NAME = "db$index"; SEARCH_SCOPE = "scope$index"; REDIS_CHANNEL = "ch$index"; PLATFORM_HOSTNAME = "h$index.dev.internal"; PLATFORM_PORT = [string](9100 + $index); FRONTEND_PORT = [string](9500 + $index); VOLUME_PREFIX = "stack-$index" } -Files $files
+                }
+
+                $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder @{ REDIS_DATABASE = '' }) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
+
+                $errors | Should -BeNullOrEmpty
             }
 
             It 'does not look for a Redis database when the stack uses no Redis, and its index clashes with nothing' {
@@ -753,6 +834,14 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
                 $errors | Should -BeNullOrEmpty
             }
 
+            It 'asks no FRONTEND_PORT of a stack with no storefront, and compares none' {
+                Add-OtherStack $script:ServicesFolder 'other' @{ FRONTEND_PORT = '443' }
+
+                $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder @{ FRONTEND_PORT = '' }) -ComposeFiles $script:PlatformFileListHttp -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
+
+                $errors | Should -BeNullOrEmpty
+            }
+
             It 'names the key when a port in .env is not a number' {
                 $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder @{ PLATFORM_PORT = 'abc' }) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
 
@@ -763,13 +852,14 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
 
         Context 'standalone servers (S18)' {
             It 'names a server container or volume the folder still holds, with its volume prefix and project' {
-                Mock Get-StandaloneServerLeftovers { [string[]]@('platform-vc-db-1', 'pfx_postgres_data') }
+                Mock Get-StandaloneServerLeftovers { [pscustomobject]@{ Containers = [string[]]@('platform-vc-db-1'); Volumes = [string[]]@('pfx_postgres_data') } }
 
                 $errors = Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder @{ VOLUME_PREFIX = 'pfx' }) -ComposeFiles $script:PlatformFileListHttp -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
 
+                # ./remove.ps1 in a platform stack removes no server volume: the fix is the docker command.
                 @($errors).Count | Should -Be 2
-                $errors[0] | Should -BeLike '*holds platform-vc-db-1 from a standalone start*./remove.ps1*fresh folder*'
-                $errors[1] | Should -BeLike '*holds pfx_postgres_data from a standalone start*'
+                $errors[0] | Should -BeExactly 'The folder holds platform-vc-db-1 from a standalone start. Remove it (docker rm -f platform-vc-db-1), or use a fresh folder.'
+                $errors[1] | Should -BeExactly 'The folder holds pfx_postgres_data from a standalone start, which ./remove.ps1 does not remove in a platform stack. Remove it (docker volume rm pfx_postgres_data; its data goes with it), or use a fresh folder.'
                 Should -Invoke Get-StandaloneServerLeftovers -Times 1 -ParameterFilter { $VolumePrefix -ceq 'pfx' -and $ProjectName -ceq 'platform' }
             }
 
@@ -807,7 +897,7 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
             $errors = Get-StackPreflightErrors -EnvValues $values -ComposeFiles $script:PlatformFileListHttp -SolutionFolder $script:PlatformFolder -ProjectName 'platform'
 
             @($errors).Count | Should -Be 2
-            $errors[0] | Should -BeLike '*Start it first*'
+            $errors[0] | Should -BeLike '*does not exist*'
             $errors[1] | Should -BeLike '*EXTRA_CA_CERTS*'
         }
     }
@@ -820,24 +910,31 @@ Describe 'Get-StackPreflightWarnings' -Tag 'Unit' {
     }
 
     It 'prints the hosts line of a platform whose name is not loopback' {
-        $warnings = Get-StackPreflightWarnings -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $TestDrive
+        $warnings = Get-StackPreflightWarnings -EnvValues (New-PlatformValues $script:ServicesFolder)
 
-        @($warnings).Count | Should -Be 1
-        $warnings[0] | Should -BeLike '*Add this line to your hosts file: 127.0.0.1 platform.dev.internal*'
+        @($warnings.Messages).Count | Should -Be 1
+        $warnings.Messages[0] | Should -BeLike '*Add this line to your hosts file: 127.0.0.1 platform.dev.internal*'
+        $warnings.UnresolvedHostname | Should -BeExactly 'platform.dev.internal'
         Should -Invoke Test-HostnameLoopback -Times 1 -ParameterFilter { $Hostname -ceq 'platform.dev.internal' }
     }
 
     It 'is empty when the name is loopback' {
         Mock Test-HostnameLoopback { $true }
 
-        Get-StackPreflightWarnings -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $TestDrive | Should -BeNullOrEmpty
+        $warnings = Get-StackPreflightWarnings -EnvValues (New-PlatformValues $script:ServicesFolder)
+
+        $warnings.Messages | Should -BeNullOrEmpty
+        $warnings.UnresolvedHostname | Should -BeNullOrEmpty
     }
 
     It 'asks about no name in a <Role> stack' -ForEach @(
         @{ Role = '' }
         @{ Role = 'services' }
     ) {
-        Get-StackPreflightWarnings -EnvValues @{ STACK_ROLE = $Role; PLATFORM_HOSTNAME = 'x.dev.internal' } -ComposeFiles ([string[]]@('docker-compose.yml')) -SolutionFolder $TestDrive | Should -BeNullOrEmpty
+        $warnings = Get-StackPreflightWarnings -EnvValues @{ STACK_ROLE = $Role; PLATFORM_HOSTNAME = 'x.dev.internal' }
+
+        $warnings.Messages | Should -BeNullOrEmpty
+        $warnings.UnresolvedHostname | Should -BeNullOrEmpty
         Should -Invoke Test-HostnameLoopback -Times 0
     }
 }
@@ -877,36 +974,46 @@ Describe 'Get-RunningStackProjects' -Tag 'Unit' {
         $env:PATH = $script:PreviousPath
     }
 
-    It 'lists the non-stale projects that have running containers, and never asks about a stale one' -Skip:$IsWindows {
+    It 'lists the Live projects that have running containers, in the order of the registrations, with one call to Docker' -Skip:$IsWindows {
+        # Docker lists the project of every running container, a project once per container; a stale one's runs too, and so
+        # does the project of an unreadable file's name (the callers refuse that one first).
         $log = New-FakeCommand $script:Bin 'docker' @'
 case "$*" in
-  *project=tenant*) echo abc123; exit 0 ;;
-  *project=mgmt*) exit 0 ;;
+  'container ls --filter label=com.docker.compose.project --format {{.Label "com.docker.compose.project"}}') printf 'tenant\nunregistered\ngone\ntenant\nbeta\n'; exit 0 ;;
 esac
 echo "unexpected: $*" >&2
 exit 99
 '@
         $env:PATH = "$script:Bin$([System.IO.Path]::PathSeparator)$script:PreviousPath"
         $registrations = [pscustomobject[]]@(
-            [pscustomobject]@{ project = 'mgmt'; folder = '/m'; Stale = $false }
-            [pscustomobject]@{ project = 'tenant'; folder = '/t'; Stale = $false }
-            [pscustomobject]@{ project = 'gone'; folder = '/g'; Stale = $true }
+            New-TestRegistration 'mgmt' '/m'
+            New-TestRegistration 'tenant' '/t'
+            New-TestRegistration 'gone' '/g' -State Stale
+            New-TestRegistration 'unregistered' -State Unreadable
+            New-TestRegistration 'beta' '/b'
+            # The label matches exactly, case included.
+            New-TestRegistration 'Tenant' '/T'
         )
 
         $running = Get-RunningStackProjects -Registrations $registrations
 
-        $running | Should -Be @('tenant')
-        $calls = @(Get-FakeCommandCalls $log)
-        $calls | Should -HaveCount 2
-        $calls | ForEach-Object { $_ | Should -BeLike 'container ls --quiet --filter label=com.docker.compose.project=*' }
-        $calls -join "`n" | Should -Not -BeLike '*gone*'
+        $running | Should -Be @('tenant', 'beta')
+        @(Get-FakeCommandCalls $log) | Should -HaveCount 1
+        @(Get-FakeCommandArgumentCounts $log) | Should -Be @(6)
     }
 
-    It 'asks Docker nothing for no registration' -Skip:$IsWindows {
+    It 'asks Docker nothing when <Case>' -Skip:$IsWindows -ForEach @(
+        @{ Case = 'there is no registration'; Registrations = [pscustomobject[]]@() }
+        # Built here, at discovery, before TestHelpers.ps1 is loaded: the shapes of New-TestRegistration.
+        @{ Case = 'no registration is Live'; Registrations = [pscustomobject[]]@(
+                [pscustomobject]@{ project = 'gone'; folder = '/g'; State = 'Stale' }
+                [pscustomobject]@{ project = 'broken'; folder = ''; State = 'Unreadable'; Error = '/s/stacks/broken.json: not JSON' }
+            ) }
+    ) {
         $log = New-FakeCommand $script:Bin 'docker'
         $env:PATH = "$script:Bin$([System.IO.Path]::PathSeparator)$script:PreviousPath"
 
-        $running = Get-RunningStackProjects -Registrations ([pscustomobject[]]@())
+        $running = Get-RunningStackProjects -Registrations $Registrations
 
         @($running) | Should -HaveCount 0
         @(Get-FakeCommandCalls $log) | Should -HaveCount 0
@@ -915,18 +1022,286 @@ exit 99
     It 'throws with Docker''s message when Docker cannot answer' -Skip:$IsWindows {
         $null = New-FakeCommand $script:Bin 'docker' "echo 'daemon is down' >&2; exit 1"
         $env:PATH = "$script:Bin$([System.IO.Path]::PathSeparator)$script:PreviousPath"
-        $registrations = [pscustomobject[]]@([pscustomobject]@{ project = 'tenant'; folder = '/t'; Stale = $false })
+        $registrations = [pscustomobject[]]@(New-TestRegistration 'tenant' '/t')
 
         { Get-RunningStackProjects -Registrations $registrations } |
             Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage "*'docker container ls' failed*daemon is down*"
     }
 }
 
+Describe 'Get-ServicesStackOrProblem' -Tag 'Unit' {
+    It 'is Ready with the services stack''s info' {
+        $servicesFolder = New-ServicesFolder
+
+        $services = Get-ServicesStackOrProblem -EnvValues @{ SERVICES_FOLDER = $servicesFolder } -SolutionFolder $TestDrive
+
+        $services.State | Should -BeExactly 'Ready'
+        $services.Folder | Should -BeExactly $servicesFolder
+        $services.Info.ProjectName | Should -BeExactly 'services'
+        $services.Problem | Should -BeNullOrEmpty
+    }
+
+    It 'is <State> when the folder <Case>' -ForEach @(
+        @{ Case = 'does not exist'; State = 'Missing' }
+        @{ Case = 'is no services stack'; State = 'NotServices' }
+    ) {
+        $folder = Join-Path $TestDrive "elsewhere-$([guid]::NewGuid().ToString('N'))"
+        if ($State -ceq 'NotServices') {
+            $null = New-Item -ItemType Directory -Path $folder
+            Write-TestEnv $folder ([ordered]@{ STACK_ROLE = '' })
+        }
+
+        $services = Get-ServicesStackOrProblem -EnvValues @{ SERVICES_FOLDER = $folder } -SolutionFolder $TestDrive
+
+        $services.State | Should -BeExactly $State
+        $services.Info | Should -BeNullOrEmpty
+        $services.Problem | Should -BeNullOrEmpty
+    }
+
+    It 'is Problem, naming the services .env, when that .env cannot be used' {
+        $servicesFolder = New-ServicesFolder @{ STACK_ROLE = 'bogus' }
+
+        $services = Get-ServicesStackOrProblem -EnvValues @{ SERVICES_FOLDER = $servicesFolder } -SolutionFolder $TestDrive
+
+        $services.State | Should -BeExactly 'Problem'
+        $services.Problem | Should -BeLike "*$(Join-Path $servicesFolder '.env')*"
+    }
+}
+
+Describe 'Get-UnreadableRegistrationsError' -Tag 'Unit' {
+    It 'is null when every registration reads' {
+        $registrations = [pscustomobject[]]@((New-TestRegistration 'alpha' '/a'), (New-TestRegistration 'gone' '/g' -State Stale))
+
+        Get-UnreadableRegistrationsError -Registrations $registrations -Consequence 'x' -Alternative 'y' | Should -BeNullOrEmpty
+    }
+
+    It 'names each unreadable file, with the consequence and the alternative' {
+        $registrations = [pscustomobject[]]@((New-TestRegistration 'one' -State Unreadable), (New-TestRegistration 'alpha' '/a'), (New-TestRegistration 'two' -State Unreadable))
+
+        $message = Get-UnreadableRegistrationsError -Registrations $registrations -Consequence 'the stacks they register may still use this services stack' -Alternative './stop.ps1 -ignoreStacks to go ahead anyway'
+
+        $message | Should -BeExactly 'These stack registrations cannot be read, so the stacks they register may still use this services stack: /s/stacks/one.json: not JSON /s/stacks/two.json: not JSON Fix or delete each file, or run ./stop.ps1 -ignoreStacks to go ahead anyway.'
+    }
+
+    It 'leaves out the project of -ExceptProject' {
+        $registrations = [pscustomobject[]]@(New-TestRegistration 'tenant' -State Unreadable)
+
+        Get-UnreadableRegistrationsError -Registrations $registrations -ExceptProject 'tenant' -Consequence 'x' -Alternative 'y' | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-RegisteredStacksGuardError' -Tag 'Unit' {
+    BeforeAll {
+        $script:GuardArguments = @{ Override = './stop.ps1 -ignoreStacks'; NothingDone = 'Nothing was stopped.'; Consequence = 'Stop them first.' }
+    }
+
+    BeforeEach {
+        Mock Get-RunningStackProjects { , [string[]]@() }
+        Mock Write-Warning { }
+    }
+
+    It 'warns about each stale registration and refuses nothing with -IgnoreStacks, asking Docker nothing' {
+        $registrations = [pscustomobject[]]@((New-TestRegistration 'gone' '/g' -State Stale), (New-TestRegistration 'broken' -State Unreadable), (New-TestRegistration 'tenant' '/t'))
+
+        Get-RegisteredStacksGuardError -Registrations $registrations -Check Running -IgnoreStacks @script:GuardArguments | Should -BeNullOrEmpty
+
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like "*stale registration of stack 'gone'*" }
+        Should -Invoke Get-RunningStackProjects -Times 0
+    }
+
+    It 'refuses an unreadable registration first, with -NothingDone and -Override, and asks Docker nothing (<Check>)' -ForEach @(
+        @{ Check = 'Running' }, @{ Check = 'Registered' }
+    ) {
+        $registrations = [pscustomobject[]]@((New-TestRegistration 'broken' -State Unreadable), (New-TestRegistration 'tenant' '/t'))
+
+        $message = Get-RegisteredStacksGuardError -Registrations $registrations -Check $Check @script:GuardArguments
+
+        $message | Should -BeExactly 'Nothing was stopped. These stack registrations cannot be read, so the stacks they register may still use this services stack: /s/stacks/broken.json: not JSON Fix or delete each file, or run ./stop.ps1 -ignoreStacks to go ahead anyway.'
+        Should -Invoke Get-RunningStackProjects -Times 0
+    }
+
+    It 'Running: names the stacks that run, then the consequence' {
+        Mock Get-RunningStackProjects { , [string[]]@('tenant') }
+        $registrations = [pscustomobject[]]@((New-TestRegistration 'mgmt' '/m'), (New-TestRegistration 'tenant' '/t'))
+
+        $message = Get-RegisteredStacksGuardError -Registrations $registrations -Check Running @script:GuardArguments
+
+        $message | Should -BeExactly "Platform stacks run on this services stack's servers: tenant (/t). Stop them first."
+    }
+
+    It 'Running: is null when no registered stack runs' {
+        $registrations = [pscustomobject[]]@(New-TestRegistration 'tenant' '/t')
+
+        Get-RegisteredStacksGuardError -Registrations $registrations -Check Running @script:GuardArguments | Should -BeNullOrEmpty
+        Should -Invoke Get-RunningStackProjects -Times 1 -Exactly
+    }
+
+    It 'Running: refuses with -NothingDone and Docker''s message when Docker cannot tell' {
+        Mock Get-RunningStackProjects { throw [System.InvalidOperationException]::new('Docker could not list the running stacks.') }
+
+        $message = Get-RegisteredStacksGuardError -Registrations ([pscustomobject[]]@(New-TestRegistration 'tenant' '/t')) -Check Running @script:GuardArguments
+
+        $message | Should -BeExactly 'Nothing was stopped. Docker could not list the running stacks.'
+    }
+
+    It 'Registered: names every Live registered stack, running or not, and asks Docker nothing' {
+        $registrations = [pscustomobject[]]@((New-TestRegistration 'mgmt' '/m'), (New-TestRegistration 'gone' '/g' -State Stale), (New-TestRegistration 'tenant' '/t'))
+
+        $message = Get-RegisteredStacksGuardError -Registrations $registrations -Check Registered @script:GuardArguments
+
+        $message | Should -BeExactly 'Platform stacks are registered on this services stack: mgmt (/m), tenant (/t). Stop them first.'
+        Should -Invoke Get-RunningStackProjects -Times 0
+    }
+
+    It 'Registered: is null with only a stale registration' {
+        $registrations = [pscustomobject[]]@(New-TestRegistration 'gone' '/g' -State Stale)
+
+        Get-RegisteredStacksGuardError -Registrations $registrations -Check Registered @script:GuardArguments | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Format-PlatformDroppedData' -Tag 'Unit' {
+    It 'names the database, and the index scope when there is one' {
+        Format-PlatformDroppedData -Plan ([pscustomobject]@{ DropDatabase = 'VirtoCommerce_t'; DropIndexScope = 't' }) |
+            Should -BeExactly "this stack's database 'VirtoCommerce_t' and its own search indexes (scope 't')"
+        Format-PlatformDroppedData -Plan ([pscustomobject]@{ DropDatabase = 'VirtoCommerce_t'; DropIndexScope = $null }) |
+            Should -BeExactly "this stack's database 'VirtoCommerce_t'"
+    }
+}
+
+Describe 'Get-PlatformRemovalBlockers' -Tag 'Unit' {
+    BeforeAll {
+        $script:KeepDataTail = 'or run ./remove.ps1 -keepData, which drops nothing.'
+    }
+
+    BeforeEach {
+        Mock Get-ServicesHealthProblems { , [string[]]@() }
+        $script:ServicesFolder = New-ServicesFolder
+        $script:PlatformFolder = New-Folder "platform-$([guid]::NewGuid().ToString('N'))"
+        $script:Plan = [pscustomobject]@{ ServicesFolder = $script:ServicesFolder; ProjectName = 'platform'; DropDatabase = 'VirtoCommerce_platform'; DropIndexScope = 'platform' }
+        $script:Values = New-PlatformValues $script:ServicesFolder
+    }
+
+    It 'lets the drop run: ServicesInfo set, no error, no warning, and the servers it drops from asked last' {
+        $blockers = Get-PlatformRemovalBlockers -Plan $script:Plan -EnvValues $script:Values -SolutionFolder $script:PlatformFolder
+
+        $blockers.Error | Should -BeNullOrEmpty
+        $blockers.Warning | Should -BeNullOrEmpty
+        $blockers.ServicesInfo.Folder | Should -BeExactly $script:ServicesFolder
+        Should -Invoke Get-ServicesHealthProblems -Times 1 -Exactly -ParameterFilter { ($Needs -join ',') -ceq 'vc-db,es' }
+    }
+
+    It 'warns, and lets the remove go on without a drop, when the services folder no longer exists' {
+        Remove-Item -LiteralPath $script:ServicesFolder -Recurse -Force
+
+        $blockers = Get-PlatformRemovalBlockers -Plan $script:Plan -EnvValues $script:Values -SolutionFolder $script:PlatformFolder
+
+        $blockers.Error | Should -BeNullOrEmpty
+        $blockers.ServicesInfo | Should -BeNullOrEmpty
+        $blockers.Warning | Should -BeExactly "The services folder '$($script:ServicesFolder)' no longer exists, so this stack's database 'VirtoCommerce_platform' and its own search indexes (scope 'platform') went with it, and they are not dropped here."
+    }
+
+    # What a services remove leaves when it keeps the platform folders inside it: the servers went with their volumes.
+    It 'warns, and lets the remove go on without a drop, when the services folder holds neither .env nor stacks/' {
+        Remove-Item -LiteralPath (Join-Path $script:ServicesFolder '.env') -Force
+
+        $blockers = Get-PlatformRemovalBlockers -Plan $script:Plan -EnvValues $script:Values -SolutionFolder $script:PlatformFolder
+
+        $blockers.Error | Should -BeNullOrEmpty
+        $blockers.ServicesInfo | Should -BeNullOrEmpty
+        $blockers.Warning | Should -BeExactly "The services folder '$($script:ServicesFolder)' holds no services stack any more (no .env and no stacks/), so this stack's database 'VirtoCommerce_platform' and its own search indexes (scope 'platform') went with it, and they are not dropped here."
+        Should -Invoke Get-ServicesHealthProblems -Times 0
+    }
+
+    It 'refuses a services folder that has stacks/ but no .env: its servers may still run' {
+        Remove-Item -LiteralPath (Join-Path $script:ServicesFolder '.env') -Force
+        $null = New-Item -ItemType Directory -Path (Join-Path $script:ServicesFolder 'stacks') -Force
+
+        $blockers = Get-PlatformRemovalBlockers -Plan $script:Plan -EnvValues $script:Values -SolutionFolder $script:PlatformFolder
+
+        $blockers.Error | Should -BeLike '*is no longer a services stack*'
+        $blockers.Warning | Should -BeNullOrEmpty
+    }
+
+    It 'refuses, with the one -keepData ending, when <Case>' -ForEach @(
+        @{ Case = 'SERVICES_FOLDER is empty'; Expected = '*SERVICES_FOLDER is empty in .env*' }
+        @{ Case = 'the folder is no services stack'; Expected = '*is no longer a services stack*' }
+        @{ Case = 'the services stack lists no database'; Expected = '*lists no database in its COMPOSE_FILE*' }
+        @{ Case = 'DB_NAME is no database name'; Expected = "*DB_NAME in .env is 'Virto Commerce'*" }
+        @{ Case = 'another stack''s registration cannot be read'; Expected = '*cannot be read, so the stacks they register may hold this database or these search indexes: *broken.json*Fix or delete each file*' }
+        @{ Case = 'the services .env cannot be used'; Expected = "*The services stack's .env (*) cannot be used: STACK_ROLE*Fix it there. Or run*" }
+        @{ Case = 'another registered stack holds the database'; Expected = "*DB_NAME 'VirtoCommerce_platform' in .env belongs to the registered stack other*A full remove would drop another stack's data. Set this stack's own DB_NAME, SEARCH_SCOPE and VOLUME_PREFIX in .env, or run*" }
+        @{ Case = 'another registered stack holds the volume prefix'; Expected = "*VOLUME_PREFIX 'other' in .env belongs to the registered stack other*A full remove would drop another stack's data.*" }
+        @{ Case = 'Docker cannot tell whether the servers run'; Expected = '*Docker could not tell*daemon is down Fix the cause and run again*' }
+        @{ Case = 'the servers do not run'; Expected = "*its servers must be running to drop them. The services stack's vc-db is not running. Then run again*" }
+    ) {
+        switch ($Case) {
+            'SERVICES_FOLDER is empty' { $script:Plan.ServicesFolder = $null }
+            'the folder is no services stack' { Write-TestEnv $script:ServicesFolder ([ordered]@{ STACK_ROLE = '' }) }
+            'the services stack lists no database' { Write-TestEnv $script:ServicesFolder ([ordered]@{ STACK_ROLE = 'services'; COMPOSE_FILE = 'docker-compose.yml;docker-compose/services-network.yml' }) }
+            'DB_NAME is no database name' { $script:Plan.DropDatabase = 'Virto Commerce' }
+            'another stack''s registration cannot be read' {
+                $null = New-Item -ItemType Directory -Path (Join-Path $script:ServicesFolder 'stacks') -Force
+                Set-Content -LiteralPath (Join-Path $script:ServicesFolder 'stacks/broken.json') -Value '{ not json'
+            }
+            'the services .env cannot be used' { Write-TestEnv $script:ServicesFolder ([ordered]@{ STACK_ROLE = 'bogus' }) }
+            'another registered stack holds the database' { Add-OtherStack $script:ServicesFolder 'other' @{ DB_NAME = 'VirtoCommerce_platform' } }
+            'another registered stack holds the volume prefix' {
+                Add-OtherStack $script:ServicesFolder 'other'
+                $script:Values['VOLUME_PREFIX'] = 'other'
+            }
+            'Docker cannot tell whether the servers run' { Mock Get-ServicesHealthProblems { throw [System.InvalidOperationException]::new('daemon is down') } }
+            'the servers do not run' { Mock Get-ServicesHealthProblems { , [string[]]@("The services stack's vc-db is not running.") } }
+        }
+
+        $blockers = Get-PlatformRemovalBlockers -Plan $script:Plan -EnvValues $script:Values -SolutionFolder $script:PlatformFolder
+
+        $blockers.Error | Should -BeLike $Expected
+        $blockers.Error | Should -BeLike "*$script:KeepDataTail"
+        $blockers.ServicesInfo | Should -BeNullOrEmpty
+        $blockers.Warning | Should -BeNullOrEmpty
+    }
+
+    # A state added to Get-ServicesStackOrProblem must be handled, not fall through to the provider check.
+    It 'throws on a services state it does not know' {
+        Mock Get-ServicesStackOrProblem { [pscustomobject]@{ Folder = '/s'; State = 'Elsewhere'; Info = $null; Problem = $null } }
+
+        { Get-PlatformRemovalBlockers -Plan $script:Plan -EnvValues $script:Values -SolutionFolder $script:PlatformFolder } |
+            Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage "*'Elsewhere'*"
+    }
+
+    It 'asks Docker nothing when a check before the servers refuses' {
+        $script:Plan.DropDatabase = 'Virto Commerce'
+
+        $null = Get-PlatformRemovalBlockers -Plan $script:Plan -EnvValues $script:Values -SolutionFolder $script:PlatformFolder
+
+        Should -Invoke Get-ServicesHealthProblems -Times 0
+    }
+
+    # The stack's own registration, readable or not, goes with it.
+    It 'counts neither its own unreadable registration nor its own values' {
+        $null = New-Item -ItemType Directory -Path (Join-Path $script:ServicesFolder 'stacks') -Force
+        Set-Content -LiteralPath (Join-Path $script:ServicesFolder 'stacks/platform.json') -Value '{ not json'
+
+        (Get-PlatformRemovalBlockers -Plan $script:Plan -EnvValues $script:Values -SolutionFolder $script:PlatformFolder).Error | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Format-StackRegistration' -Tag 'Unit' {
+    It 'names the project and its folder' {
+        Format-StackRegistration -Project 'tenant' -Folder '/work/tenant' | Should -BeExactly 'tenant (/work/tenant)'
+    }
+
+    It 'leaves the parentheses empty without a folder' {
+        Format-StackRegistration -Project 'tenant' | Should -BeExactly 'tenant ()'
+    }
+}
+
 Describe 'Format-RunningStacks' -Tag 'Unit' {
     It 'names each running project with the folder of its registration, in the order given' {
         $registrations = [pscustomobject[]]@(
-            [pscustomobject]@{ project = 'mgmt'; folder = '/work/mgmt'; Stale = $false }
-            [pscustomobject]@{ project = 'tenant'; folder = '/work/tenant'; Stale = $false }
+            New-TestRegistration 'mgmt' '/work/mgmt'
+            New-TestRegistration 'tenant' '/work/tenant'
         )
 
         $names = Format-RunningStacks -Registrations $registrations -Projects ([string[]]@('tenant', 'mgmt'))
@@ -987,13 +1362,39 @@ Describe 'Get-StackComposeVersionError' -Tag 'Unit' {
     ) {
         Mock Get-ComposeVersion { '2.23.0' }
 
-        Get-StackComposeVersionError -EnvValues @{ STACK_ROLE = $Role } | Should -BeLike "Docker Compose 2.23.0 is too old for a $Role stack: 2.24.6 or later is required.*"
+        Get-StackComposeVersionError -EnvValues @{ STACK_ROLE = $Role } | Should -BeExactly "Docker Compose 2.23.0 is too old for a $Role stack: 2.24.6 or later is required. An older Compose reads a platform stack's folder as the services stack's project, so a command here could act on the wrong stack. Update Docker Desktop, or install the Compose plugin v2.24.6+ (https://docs.docker.com/compose/install/)."
     }
 
-    It 'says not found when Compose does not answer' {
-        Mock Get-ComposeVersion { throw [System.InvalidOperationException]::new('no plugin') }
+    It 'says Compose is not available, with Compose''s reason, when Compose does not answer' {
+        Mock Get-ComposeVersion { throw [System.InvalidOperationException]::new("'docker compose version --short' failed: no plugin") }
 
-        Get-StackComposeVersionError -EnvValues @{ STACK_ROLE = 'platform' } | Should -BeLike 'Docker Compose not found is too old for a platform stack: 2.24.6 or later is required.*'
+        $message = Get-StackComposeVersionError -EnvValues @{ STACK_ROLE = 'platform' }
+
+        $message | Should -BeLike "'docker compose' (the Compose plugin, 2.24.6 or later) is not available.*Docker says: 'docker compose version --short' failed: no plugin"
+        $message | Should -Not -BeLike '*too old*'
+    }
+}
+
+Describe 'Get-StackGuardError' -Tag 'Unit' {
+    It 'is the Compose version error first, and then asks nothing else' {
+        Mock Get-StackComposeVersionError { 'too old' }
+        Mock Get-StackProjectNameError { 'no project name' }
+
+        Get-StackGuardError -EnvValues @{ STACK_ROLE = 'platform' } | Should -BeExactly 'too old'
+        Should -Invoke Get-StackProjectNameError -Times 0
+    }
+
+    It 'is the project name error when the version is enough' {
+        Mock Get-ComposeVersion { '2.40.3' }
+
+        Get-StackGuardError -EnvValues @{ STACK_ROLE = 'platform' } | Should -BeLike 'COMPOSE_PROJECT_NAME is empty in .env*'
+    }
+
+    It 'is null when both guards pass' {
+        Mock Get-ComposeVersion { '2.40.3' }
+
+        Get-StackGuardError -EnvValues @{ STACK_ROLE = 'platform'; COMPOSE_PROJECT_NAME = 'tenant' } | Should -BeNullOrEmpty
+        Get-StackGuardError -EnvValues @{ STACK_ROLE = '' } | Should -BeNullOrEmpty
     }
 }
 
@@ -1099,15 +1500,15 @@ Describe 'Remove-StackSearchIndexes (S12)' -Tag 'Unit' {
                 [pscustomobject]@{ acknowledged = $true }
             }
         }
-        $script:EsValues = [ordered]@{ ES_PORT = '9201'; ELASTIC_PASSWORD = 'es-secret'; COMPOSE_FILE = 'docker-compose.yml;docker-compose/elasticsearch.yml' }
+        $script:EsValues = [ordered]@{ ES_PORT = '9201'; ELASTIC_PASSWORD = 'es-secret' }
     }
 
     AfterAll {
         Remove-Variable -Name IndexCalls -Scope Global -ErrorAction Ignore
     }
 
-    It 'lists the aliases and the indexes, then deletes each own index by its exact name, over http without HTTPS' {
-        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+    It 'lists the aliases and the indexes, then deletes each own index by its exact name, over http without -Https' {
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' -Https $false
 
         $reason | Should -BeNullOrEmpty
         @($global:IndexCalls) | Should -Be @(
@@ -1118,10 +1519,8 @@ Describe 'Remove-StackSearchIndexes (S12)' -Tag 'Unit' {
         )
     }
 
-    It 'uses https and skips the certificate check when the services stack lists https.yml, and sends the elastic user''s basic credentials' {
-        $script:EsValues['COMPOSE_FILE'] = 'docker-compose.yml;docker-compose/https.yml;docker-compose/elasticsearch.yml'
-
-        $null = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+    It 'uses https and skips the certificate check with -Https (the services stack lists https.yml), and sends the elastic user''s basic credentials' {
+        $null = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' -Https $true
 
         @($global:IndexCalls) | ForEach-Object { $_ | Should -BeLike '* https://localhost:9201/*' }
         $expected = 'Basic ' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('elastic:es-secret'))
@@ -1142,7 +1541,7 @@ Describe 'Remove-StackSearchIndexes (S12)' -Tag 'Unit' {
             }
         }
 
-        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' -Https $false
 
         $reason | Should -BeLike '*tenant-product-ab12cd34ef*400*'
         @($global:IndexCalls) | Should -Contain 'Delete http://localhost:9201/tenant-product-0123456789'
@@ -1162,13 +1561,49 @@ Describe 'Remove-StackSearchIndexes (S12)' -Tag 'Unit' {
             }
         }
 
-        Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' | Should -BeNullOrEmpty
+        Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' -Https $false | Should -BeNullOrEmpty
+    }
+
+    # Something else may listen on ES_PORT and answer 200: its page is no empty alias map.
+    It 'returns a reason, deleting nothing, when what answers is not Elasticsearch' {
+        Mock Invoke-RestMethod { $global:IndexCalls.Add("$Method $Uri"); '<html>not Elasticsearch</html>' }
+
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' -Https $false
+
+        $reason | Should -BeLike "http://localhost:9201 did not answer as Elasticsearch (GET /_alias returned no alias map)*search indexes of 'tenant'*ES_PORT*"
+        @($global:IndexCalls | Where-Object { $_ -like 'Delete*' }) | Should -HaveCount 0
+    }
+
+    # A JSON API answers both requests with an object: the alias map passes, the index list names no index.
+    It 'returns a reason naming GET /_cat/indices, deleting nothing, when what answers sends JSON objects' {
+        Mock Invoke-RestMethod { $global:IndexCalls.Add("$Method $Uri"); '{"status":"ok"}' | ConvertFrom-Json }
+
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' -Https $false
+
+        $reason | Should -BeExactly "http://localhost:9201 did not answer as Elasticsearch (GET /_cat/indices returned no index list), so the search indexes of 'tenant' were not listed. Check ES_PORT in the services stack's .env."
+        @($global:IndexCalls | Where-Object { $_ -like 'Delete*' }) | Should -HaveCount 0
+    }
+
+    It 'deletes nothing, and succeeds, when Elasticsearch holds no index (the index list is <Case>)' -ForEach @(
+        @{ Case = 'an empty array'; Empty = $true }
+        @{ Case = 'nothing'; Empty = $false }
+    ) {
+        $global:EmptyIndexList = $Empty
+        Mock Invoke-RestMethod {
+            $global:IndexCalls.Add("$Method $Uri")
+            if ("$Uri" -like '*/_alias') { '{}' | ConvertFrom-Json }
+            elseif ($global:EmptyIndexList) { , @() }
+        }
+
+        Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' -Https $false | Should -BeNullOrEmpty
+        @($global:IndexCalls | Where-Object { $_ -like 'Delete*' }) | Should -HaveCount 0
+        Remove-Variable -Name EmptyIndexList -Scope Global -ErrorAction Ignore
     }
 
     It 'returns the reason when Elasticsearch cannot be reached, deleting nothing' {
         Mock Invoke-RestMethod { throw [System.Net.Http.HttpRequestException]::new('Connection refused (localhost:9201)') }
 
-        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' -Https $false
 
         $reason | Should -BeLike '*Connection refused*'
         Should -Invoke Invoke-RestMethod -Times 1 -Exactly
@@ -1181,7 +1616,7 @@ Describe 'Remove-StackSearchIndexes (S12)' -Tag 'Unit' {
     ) {
         $script:EsValues[$Key] = ''
 
-        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant'
+        $reason = Remove-StackSearchIndexes -EnvValues $script:EsValues -Scope 'tenant' -Https $false
 
         $reason | Should -BeLike "*$Key*"
         Should -Invoke Invoke-RestMethod -Times 0

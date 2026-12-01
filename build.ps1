@@ -93,13 +93,9 @@ try {
 
     $isNonInteractive = Test-NonInteractive -Switch $nonInteractive.IsPresent -InputRedirected ([Console]::IsInputRedirected) -CiValue ([string]$env:CI)
 
-    # The role's keys first (P16): the project name, the isolation keys and a platform stack's first COMPOSE_FILE. Then the
-    # parameters, which apply to the list the role gave.
-    $templatePath = Join-Path $solutionPath '.env.example'
-    if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) {
-        $templatePath = Join-Path $PSScriptRoot '.env.example'
-    }
-    $null = Update-EnvForRole -Document $document -SolutionFolder $solutionPath -Template (Read-EnvFile -Path $templatePath)
+    # The role's keys first (shared-services P16): the project name, the isolation keys and a platform stack's first
+    # COMPOSE_FILE. Then the parameters, which apply to the list the role gave.
+    $null = Update-EnvForRole -Document $document -SolutionFolder $solutionPath -Template (Read-EnvFile -Path (Get-EnvTemplatePath $solutionPath))
     $role = Get-StackRole -EnvValues (Get-EnvTable -Document $document)
     foreach ($warning in (Update-EnvFromOptions -Document $document -Bound $PSBoundParameters)) {
         Write-Warning $warning
@@ -126,8 +122,8 @@ try {
         exit 1
     }
 
-    # P13: a services stack has no platform, no storefront and no image, so it needs no release channel, no vc-build and
-    # no certificate export (start syncs none for it either): it goes straight to "Start now?".
+    # Shared-services P13: a services stack has no platform, no storefront and no image, so it needs no release channel, no
+    # vc-build and no certificate export (start syncs none for it either): it goes straight to "Start now?".
     if ($role -cne 'services') {
         $channel = ConvertTo-ReleaseChannel -Value (Get-EnvValue -Document $document -Key 'RELEASE_CHANNEL')
         if (-not $channel) {
@@ -246,7 +242,7 @@ try {
 
         if ($features.Https) {
             Write-Host 'Exporting the development certificate...' -ForegroundColor Yellow
-            $certsDirectory = Join-Path (Join-Path $solutionPath 'backend') 'certs'
+            $certsDirectory = Get-DevCertificateFolder -SolutionFolder $solutionPath
             if (-not (Export-DevCertificate -Destination $certsDirectory)) {
                 throw [System.InvalidOperationException]::new("The development certificate could not be exported into '$certsDirectory'. Install the .NET SDK (dotnet dev-certs), or switch to HTTP mode with ./start.ps1 -allowInsecureHttp.")
             }

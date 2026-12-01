@@ -31,7 +31,7 @@ $script:RoleIgnoredSwitches = @{
 function Update-EnvFromOptions {
     # Applies the bound first-class parameters to the document; returns warnings for the user.
     # COMPOSE_FILE is rewritten through Update-ComposeFileList. A change of HTTP/HTTPS mode moves
-    # FRONTEND_PORT between the two standard ports (P17); any other value is the user's.
+    # FRONTEND_PORT between the two standard ports (env-first P17); any other value is the user's.
     # The stack role of the document decides which switches apply ($script:RoleIgnoredSwitches); in a platform stack
     # -skipElasticsearch and -skipRedis switch the shared markers (S17).
     [CmdletBinding()]
@@ -151,10 +151,11 @@ function Test-NonInteractive {
 }
 
 function Get-MissingRequiredKeys {
-    # The required .env keys (P12) that are empty: COMPOSE_FILE and RELEASE_CHANNEL, plus
+    # The required .env keys (env-first P12) that are empty: COMPOSE_FILE and RELEASE_CHANNEL, plus
     # CUSTOM_PACKAGES_JSON on the custom channel. -ForStart: COMPOSE_FILE only (start never reads the channel).
-    # By role: a services stack needs no release channel (P13), and a platform stack never lacks COMPOSE_FILE here,
-    # since Update-EnvForRole fills it from the services stack (P16).
+    # By role: a services stack needs no release channel (shared-services P13), and a platform stack's COMPOSE_FILE is not
+    # asked for: Update-EnvForRole fills it from the services stack (shared-services P16), and when it cannot, the role
+    # check names SERVICES_FOLDER instead.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(

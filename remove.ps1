@@ -4,14 +4,18 @@
 # the volumes stay, and re-running the installer
 # over the folder brings the stack back with its data (SPEC §8.1).
 # In a services or platform stack (STACK_ROLE, S12): a platform stack's full remove also drops its database and its
-# search indexes from the services stack's servers, which must be running (P9), and unregisters it. A services stack's
-# full remove refuses while platform stacks are registered; its -keepData remove keeps the registry with .env and refuses
-# only while a registered stack runs, as stop does. A refusal calls nothing.
+# search indexes from the services stack's servers, which must be running (shared-services P9), and unregisters it; it
+# refuses when another registered stack holds that database, scope or volume prefix, or when another stack's
+# registration file can't be read (-ignoreStacks does not override either). Its -keepData remove drops nothing and
+# refuses nothing of the kind. A services stack's full remove refuses while platform stacks are registered; its -keepData
+# remove keeps the registry with .env and refuses while a registered stack runs, as stop does. A services stack's remove,
+# full or -keepData, also refuses while a registration file can't be read; -ignoreStacks overrides both, and the platform
+# folders inside the services folder stay. A refusal removes nothing (it may first ask Docker what runs).
 param (
     [string]$solutionFolder = $PSScriptRoot,
     [switch]$keepData,
     [switch]$nonInteractive,
-    # S12 (P10): remove a services stack although registered platform stacks use it.
+    # S12 (shared-services P10): remove a services stack although registered platform stacks use it.
     [switch]$ignoreStacks
 )
 
@@ -20,7 +24,8 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/scripts/_init.ps1"
 
 $solutionPath = (Resolve-Path -LiteralPath $solutionFolder -ErrorAction Stop).Path
-# Before anything else, even the migration: the repository root is a valid solution folder and must never be removed (P13).
+# Before anything else, even the migration: the repository root is a valid solution folder and must never be removed
+# (env-first P13).
 if (-not (Test-RemovableFolder -Folder $solutionPath)) {
     Write-ScriptError "$solutionPath contains .git, so it is a repository checkout. Run remove.ps1 from an installed solution folder."
     exit 1
@@ -32,13 +37,11 @@ if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
 }
 Push-Location -LiteralPath $solutionPath
 try {
-    # The guards come first, before any Compose call, as in stop.ps1 (Review Focus 5, 6). Layout 1 holds no STACK_ROLE, so
-    # the migration below changes none of what they read.
+    # The guards come first, before any Compose call, as in stop.ps1: an older Compose (shared-services P18) or a
+    # platform .env without COMPOSE_PROJECT_NAME would act on the services stack's project. Layout 1 holds no
+    # STACK_ROLE, so the migration below changes none of what they read.
     $envValues = Get-EnvTable -Document (Read-EnvFile -Path $envPath)
-    $guardError = Get-StackComposeVersionError -EnvValues $envValues
-    if (-not $guardError) {
-        $guardError = Get-StackProjectNameError -EnvValues $envValues
-    }
+    $guardError = Get-StackGuardError -EnvValues $envValues
     if ($guardError) {
         Write-ScriptError $guardError
         exit 1
@@ -53,59 +56,45 @@ try {
     $plan = Get-RemovalPlan -Folder $solutionPath -KeepData $keepData.IsPresent
 
     if ($plan.Role -ceq 'services') {
-        # Assigned first: the registry returns its array wrapped (unary comma), and the assignment unwraps it.
-        $registrations = Get-StackRegistrations -ServicesFolder $solutionPath
-        # S10: a stale registration is reported, then ignored; it goes with stacks/.
-        Write-StaleRegistrationWarnings -Registrations $registrations
-        if (-not $ignoreStacks) {
-            if ($keepData) {
-                # The registry stays with .env (S12), so registered stacks are no reason to refuse; the containers go, and
-                # that is what stop guards: a registered stack that runs on these servers keeps running without them.
-                $runningProjects = Get-RunningStackProjects -Registrations $registrations
-                if ($runningProjects.Count -gt 0) {
-                    $runningStacks = Format-RunningStacks -Registrations $registrations -Projects $runningProjects
-                    Write-ScriptError "Platform stacks run on this services stack's servers: $($runningStacks -join ', '). Removing the containers takes the servers away from them, and those stacks keep running without their database, search index and cache until this stack starts again (the data stays). Stop each stack first (./stop.ps1 in its folder), or run ./remove.ps1 -keepData -ignoreStacks to remove the servers' containers anyway."
-                    exit 1
-                }
+        # S10: a stale registration is reported, then ignored; a full remove deletes it with stacks/. One that can't be read
+        # refuses. -keepData keeps the registry with .env (S12), so registered stacks are no reason to refuse; the containers
+        # go, and that is what stop guards: a registered stack that runs on these servers keeps running without them.
+        $guardArguments = if ($keepData) {
+            @{
+                Check       = 'Running'
+                Override    = './remove.ps1 -keepData -ignoreStacks'
+                Consequence = "Removing the containers takes the servers away from them, and those stacks keep running without their database, search index and cache until this stack starts again (the data stays). Stop each stack first (./stop.ps1 in its folder), or run ./remove.ps1 -keepData -ignoreStacks to remove the servers' containers anyway."
             }
-            else {
-                $registeredStacks = @($registrations | Where-Object { -not $_.Stale } | ForEach-Object { "$($_.project) ($($_.folder))" })
-                if ($registeredStacks.Count -gt 0) {
-                    Write-ScriptError "Platform stacks are registered on this services stack: $($registeredStacks -join ', '). Removing it takes the servers away from them (a full remove deletes their databases' server and its data with it). Remove each stack first (./remove.ps1 in its folder), or run ./remove.ps1 -ignoreStacks to remove the services stack anyway."
-                    exit 1
-                }
+        }
+        else {
+            @{
+                Check       = 'Registered'
+                Override    = './remove.ps1 -ignoreStacks'
+                Consequence = "Removing it takes the servers away from them (a full remove deletes their databases' server and its data with it). Remove each stack first (./remove.ps1 in its folder), or run ./remove.ps1 -ignoreStacks to remove the services stack anyway."
             }
+        }
+        $stacksError = Get-RegisteredStacksGuardError -Registrations $plan.Registrations -NothingDone 'Nothing was removed.' -IgnoreStacks:$ignoreStacks @guardArguments
+        if ($stacksError) {
+            Write-ScriptError $stacksError
+            exit 1
         }
     }
 
-    # P9: a platform stack's full remove drops its data from the servers, so they must run; without the services stack
-    # there is nothing to drop, and the remove goes on with a warning. $servicesInfo is set when the servers are there.
+    # Shared-services P9: a platform stack's full remove drops its data from the services stack's servers, so they must
+    # run. Whatever keeps it from dropping exactly its own data refuses before anything is removed
+    # (Get-PlatformRemovalBlockers). Only a services folder that no longer exists lets the remove go on, with a warning.
+    # $servicesInfo is set when the drop will run.
     $servicesInfo = $null
-    if ($plan.Role -ceq 'platform' -and -not $keepData -and $plan.ServicesFolder) {
-        $services = Get-ServicesStackOrProblem -EnvValues $envValues -SolutionFolder $solutionPath
-        if ($services.Problem) {
-            Write-ScriptError "Nothing was removed. $($services.Problem)"
+    if ($plan.Role -ceq 'platform' -and -not $keepData) {
+        $blockers = Get-PlatformRemovalBlockers -Plan $plan -EnvValues $envValues -SolutionFolder $solutionPath
+        if ($blockers.Error) {
+            Write-ScriptError "Nothing was removed. $($blockers.Error)"
             exit 1
         }
-        if ($services.Info) {
-            # Without a provider there is no way to drop the database, and `down` would already have run by then.
-            if (-not $services.Info.Features.Provider) {
-                Write-ScriptError "Nothing was removed. The services stack in '$($services.Folder)' lists no database in its COMPOSE_FILE, so this stack's database '$($plan.DropDatabase)' cannot be dropped. Add the database file back to COMPOSE_FILE in its .env, or run ./remove.ps1 -keepData."
-                exit 1
-            }
-            $servers = @('vc-db') + @(if ($plan.DropIndexScope) { 'es' })
-            # Assigned first: the function returns its array wrapped (unary comma), and the assignment unwraps it.
-            $problems = Get-ServicesHealthProblems -ServicesFolder $services.Folder -Needs $servers
-            if (@($problems).Count -gt 0) {
-                Write-ScriptError "Nothing was removed. This stack's database and search indexes live on the services stack in '$($services.Folder)', and its servers must be running to drop them. $($problems -join ' ') ./remove.ps1 -keepData needs no servers."
-                exit 1
-            }
-            $servicesInfo = $services.Info
+        if ($blockers.Warning) {
+            Write-Warning $blockers.Warning
         }
-        else {
-            $reason = if (Test-Path -LiteralPath $services.Folder -PathType Container) { 'is no longer a services stack' } else { 'no longer exists' }
-            Write-Warning "The services folder '$($services.Folder)' $reason, so this stack's database '$($plan.DropDatabase)' and its search indexes went with it, and they are not dropped here."
-        }
+        $servicesInfo = $blockers.ServicesInfo
     }
 
     $isNonInteractive = Test-NonInteractive -Switch $nonInteractive.IsPresent -InputRedirected ([Console]::IsInputRedirected) -CiValue ([string]$env:CI)
@@ -115,11 +104,14 @@ try {
             else { "every file except .env and your own compose files in COMPOSE_FILE, and the containers and images (the volumes stay)" }
         }
         else {
-            $dropped = if ($servicesInfo) { ", this stack's database '$($plan.DropDatabase)'$(if ($plan.DropIndexScope) { " and its search indexes '$($plan.DropIndexScope)-*'" }) on the services stack, its registration" } else { '' }
-            $images = if ($plan.Role -ceq 'services') { '' } else { ', the images' }
+            # Shared-services P8: only the scope's own indexes go, by exact name, never another scope that starts with
+            # this one.
+            $dropped = if ($servicesInfo) { ", $(Format-PlatformDroppedData -Plan $plan) on the services stack, its registration" } else { '' }
+            $images = if ($plan.Images.Count -gt 0) { ', the images' } else { '' }
             "the containers, the volumes with all their data$images$dropped and the folder"
         }
-        $answer = Read-Host "Remove $scope of $solutionPath? [y/N]"
+        $kept = if ($plan.KeptPaths.Count -gt 0) { " (the stack folders inside it stay: $($plan.KeptPaths -join ', '))" } else { '' }
+        $answer = Read-Host "Remove $scope of $solutionPath${kept}? [y/N]"
         if ($answer -notmatch '^\s*y(es)?\s*$') {
             Write-Host 'Nothing was removed.' -ForegroundColor Yellow
             exit 0
@@ -161,7 +153,7 @@ try {
     if ($servicesInfo) {
         if ($plan.DropIndexScope) {
             Write-Host "Deleting the search indexes of '$($plan.DropIndexScope)'..." -ForegroundColor Yellow
-            $reason = Remove-StackSearchIndexes -EnvValues $servicesInfo.EnvTable -Scope $plan.DropIndexScope
+            $reason = Remove-StackSearchIndexes -EnvValues $servicesInfo.EnvTable -Scope $plan.DropIndexScope -Https $servicesInfo.Features.Https
             if ($reason) { $leftovers.Add("search indexes of '$($plan.DropIndexScope)': $reason") }
         }
         if ($plan.DropDatabase) {
@@ -187,9 +179,11 @@ try {
         exit 1
     }
 
-    # Last before the files: the registration says the stack is still there until all its data is gone.
-    if ($plan.Unregister -and $servicesInfo) {
-        $null = Remove-StackRegistration -ServicesFolder $servicesInfo.Folder -ProjectName ([string]$envValues['COMPOSE_PROJECT_NAME']).Trim()
+    # Last before the files: the registration says the stack is still there until all its data is gone. $servicesInfo is
+    # set only when a platform stack's full remove found its services stack with running servers (above); without it
+    # there is no registry to edit.
+    if ($servicesInfo) {
+        $null = Remove-StackRegistration -ServicesFolder $servicesInfo.Folder -ProjectName $plan.ProjectName
     }
 }
 catch {

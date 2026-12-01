@@ -373,6 +373,7 @@ Describe 'Start' -Tag 'Unit' {
             Set-EnvValue -Document $document -Key 'COMPOSE_FILE' -Value 'docker-compose.yml;docker-compose/https.yml;docker-compose/postgres.yml;docker-compose/elasticsearch.yml'
             Write-EnvFile -Document $document -Path (Join-Path $folder '.env')
             Mock Sync-DevCertificate { }
+            Mock Copy-DevCertificateToVolume { }
             Mock Test-DevCertificateTrusted { $true }
             Mock Get-ElasticsearchCaFingerprint { 'ab' * 32 }
 

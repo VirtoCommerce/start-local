@@ -1,4 +1,5 @@
-# The compose files start generates for a platform stack (S8, S13): hosts of peers run from source, and extra CA files.
+# The compose files start generates for the Docker platform: hosts of peers run from source (a platform stack, S8), and
+# extra CA files (any role, S13).
 # Needs compose-files.ps1 and source-mode.ps1 (ConvertTo-ComposeYamlString, Write-GeneratedComposeFile,
 # Split-ModuleSourcePaths for every ';'-separated value, $script:PlatformServiceName).
 
@@ -6,7 +7,8 @@ $script:ComposePeersFile = Get-ComposeFileName 'platform-peers.yml'
 $script:ComposeExtraCaFile = Get-ComposeFileName 'platform-extra-ca.yml'
 # Where the extra CA files appear in the platform container, a folder SSL_CERT_DIR names (S13).
 $script:ExtraCaTarget = '/usr/local/share/start-local-ca'
-# The system roots, and the services stack's Elasticsearch CA in the certificates volume (platform-shared-elasticsearch.https.yml).
+# The system roots, and the Elasticsearch CA in the certificates volume (the services stack's in a platform stack,
+# platform-shared-elasticsearch.https.yml; the stack's own in a standalone one, platform-elasticsearch.https.yml).
 $script:SystemCaFolder = '/etc/ssl/certs'
 $script:ElasticsearchCaFolder = '/certs/ca'
 
@@ -82,8 +84,9 @@ function Get-ExtraCaMountPlan {
 
 function New-ExtraCaComposeYaml {
     # The content of docker-compose/platform-extra-ca.yml: the CA files mounted read-only, and SSL_CERT_DIR naming their
-    # folder next to the system roots. -WithElasticsearchCa keeps the services Elasticsearch CA in it: this file's
-    # SSL_CERT_DIR replaces the one of platform-shared-elasticsearch.https.yml, which is listed before it.
+    # folder next to the system roots. -WithElasticsearchCa keeps the Elasticsearch CA in it: this file's SSL_CERT_DIR
+    # replaces the one of the Elasticsearch HTTPS overlay listed before it (platform-elasticsearch.https.yml, or
+    # platform-shared-elasticsearch.https.yml in a platform stack).
     [CmdletBinding()]
     [OutputType([string])]
     param(

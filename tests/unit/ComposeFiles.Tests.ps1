@@ -242,6 +242,56 @@ Describe 'ComposeFiles' -Tag 'Unit' {
         Get-SolutionProjectName -Document $document -SolutionFolder $folder | Should -BeExactly $Project
     }
 
+    It 'Get-VolumePrefixValue and Get-ProjectNameValue take the trimmed .env value, else the fallback: <Case>' -ForEach @(
+        @{ Case = 'values set'; Values = @{ VOLUME_PREFIX = ' virto '; COMPOSE_PROJECT_NAME = ' other ' }; Prefix = 'virto'; Project = 'other' }
+        @{ Case = 'whitespace only'; Values = @{ VOLUME_PREFIX = '  '; COMPOSE_PROJECT_NAME = '  ' }; Prefix = 'tenant'; Project = 'my-stack' }
+        @{ Case = 'keys missing'; Values = @{}; Prefix = 'tenant'; Project = 'my-stack' }
+    ) {
+        Get-VolumePrefixValue -EnvValues $Values -ProjectName 'tenant' | Should -BeExactly $Prefix
+        Get-ProjectNameValue -EnvValues $Values -SolutionFolder (Join-Path 'TestDrive:' 'My-Stack') | Should -BeExactly $Project
+    }
+
+    It 'Get-ProjectNameValue asks the folder for no name when .env has one' {
+        Mock Get-ComposeProjectName { throw 'the folder was asked' }
+
+        Get-ProjectNameValue -EnvValues @{ COMPOSE_PROJECT_NAME = 'tenant' } -SolutionFolder '/home/user/..' | Should -BeExactly 'tenant'
+    }
+
+    It 'Get-PathComparison ignores case on Windows only' {
+        $expected = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+
+        Get-PathComparison | Should -Be $expected
+    }
+
+    It 'Test-PathInsideFolder is <Expected> for <Case>' -ForEach @(
+        @{ Case = 'a child'; Path = 'a/b'; Folder = 'a'; Expected = $true }
+        @{ Case = 'a grandchild of a folder given with a trailing separator'; Path = 'a/b/c'; Folder = 'a/'; Expected = $true }
+        @{ Case = 'the folder itself'; Path = 'a'; Folder = 'a'; Expected = $false }
+        @{ Case = 'a sibling that starts with the folder''s name'; Path = 'ab/c'; Folder = 'a'; Expected = $false }
+        @{ Case = 'the parent'; Path = ''; Folder = 'a'; Expected = $false }
+        @{ Case = 'the folder itself with a trailing separator'; Path = 'a/'; Folder = 'a'; Expected = $false; KeepSeparator = $true }
+    ) {
+        $root = [System.IO.Path]::GetTempPath()
+        $fullPath = [System.IO.Path]::GetFullPath((Join-Path $root $Path))
+        if (-not $KeepSeparator) { $fullPath = [System.IO.Path]::TrimEndingDirectorySeparator($fullPath) }
+        $fullFolder = [System.IO.Path]::GetFullPath((Join-Path $root $Folder))
+
+        Test-PathInsideFolder -Path $fullPath -Folder $fullFolder | Should -Be $Expected
+    }
+
+    It 'Test-PathInsideFolder counts every other path on the drive as inside a root folder, and the root itself not' {
+        $rootFolder = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath())
+
+        Test-PathInsideFolder -Path (Join-Path $rootFolder 'srv/x') -Folder $rootFolder | Should -BeTrue
+        Test-PathInsideFolder -Path $rootFolder -Folder $rootFolder | Should -BeFalse
+    }
+
+    It 'Test-PathInsideFolder compares the case of the names as the file system does' {
+        $folder = Join-Path ([System.IO.Path]::GetTempPath()) 'Stack'
+
+        Test-PathInsideFolder -Path (Join-Path (Join-Path ([System.IO.Path]::GetTempPath()) 'stack') 'child') -Folder $folder | Should -Be ([bool]$IsWindows)
+    }
+
     It 'Get-SolutionVolumeNames lists the nine volumes' {
         $volumes = Get-SolutionVolumeNames -Prefix virto
         $volumes | Should -Be @(

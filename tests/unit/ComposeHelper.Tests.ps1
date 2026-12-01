@@ -5,8 +5,9 @@ BeforeAll {
 Describe 'Compose helper' -Tag 'Unit' {
     Context 'Get-ComposeVersion' {
         AfterEach {
-            # Get-ComposeVersion remembers a plugin that answered; no later test may inherit that.
-            $script:DockerComposeAvailable = $false
+            # Get-ComposeVersion remembers a plugin that answered, and its version; no later test may inherit that.
+            $script:CachedDockerComposeAvailable = $false
+            $script:CachedComposeVersion = $null
         }
 
         It 'returns the version alone when the Docker CLI also writes a warning to stderr' {
@@ -24,11 +25,33 @@ Describe 'Compose helper' -Tag 'Unit' {
 
             { Get-ComposeVersion } | Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage "*'compose' is not a docker command*"
         }
+
+        It 'asks docker once and remembers the version it answered' {
+            $script:probes = 0
+            function docker { $script:probes++; '2.40.3'; $global:LASTEXITCODE = 0 }
+
+            Get-ComposeVersion | Should -BeExactly '2.40.3'
+            Get-ComposeVersion | Should -BeExactly '2.40.3'
+
+            $script:probes | Should -Be 1
+        }
+
+        It 'remembers no failure: the next call asks again' {
+            $script:probes = 0
+            function docker { $script:probes++; Write-Error -Message 'Cannot connect to the Docker daemon' -ErrorAction Continue; $global:LASTEXITCODE = 1 }
+
+            { Get-ComposeVersion } | Should -Throw -ExceptionType ([System.InvalidOperationException])
+            function docker { $script:probes++; '2.40.3'; $global:LASTEXITCODE = 0 }
+            Get-ComposeVersion | Should -BeExactly '2.40.3'
+
+            $script:probes | Should -Be 2
+        }
     }
 
     Context 'Get-ComposeVersionOrEmpty' {
         AfterEach {
-            $script:DockerComposeAvailable = $false
+            $script:CachedDockerComposeAvailable = $false
+            $script:CachedComposeVersion = $null
         }
 
         It 'returns the version when Compose answers' {
@@ -77,6 +100,49 @@ Describe 'Compose helper' -Tag 'Unit' {
             function docker { throw [System.ArgumentException]::new('unexpected') }
 
             { Get-ComposeVersionOrEmpty } | Should -Throw -ExceptionType ([System.ArgumentException])
+        }
+    }
+
+    Context 'Get-ComposeVersionResult' {
+        AfterEach {
+            $script:CachedDockerComposeAvailable = $false
+            $script:CachedComposeVersion = $null
+        }
+
+        It 'gives the version and no error when Compose answers' {
+            function docker { '2.40.3'; $global:LASTEXITCODE = 0 }
+
+            $result = Get-ComposeVersionResult
+
+            $result.Version | Should -BeExactly '2.40.3'
+            $result.Error | Should -BeNullOrEmpty
+        }
+
+        It 'gives an empty version and Compose''s reason when Compose does not answer' {
+            function docker { Write-Error -Message 'no plugin' -ErrorAction Continue; $global:LASTEXITCODE = 1 }
+
+            $result = Get-ComposeVersionResult
+
+            $result.Version | Should -BeExactly ''
+            $result.Error | Should -BeLike "'docker compose version --short' failed: *no plugin*"
+        }
+
+        It 'lets an unexpected exception propagate' {
+            function docker { throw [System.ArgumentException]::new('unexpected') }
+
+            { Get-ComposeVersionResult } | Should -Throw -ExceptionType ([System.ArgumentException])
+        }
+    }
+
+    Context 'Get-ComposeTooOldMessage' {
+        It 'names the version and the minimum, as the preflight says it' {
+            Get-ComposeTooOldMessage -Version '2.23.0' |
+                Should -BeExactly 'Docker Compose 2.23.0 is too old: 2.24.6 or later is required. Update Docker Desktop, or install the Compose plugin v2.24.6+ (https://docs.docker.com/compose/install/).'
+        }
+
+        It 'names the role and why an older Compose harms it, with -Role' {
+            Get-ComposeTooOldMessage -Version '2.23.0' -Role 'services' |
+                Should -BeExactly "Docker Compose 2.23.0 is too old for a services stack: 2.24.6 or later is required. An older Compose reads a platform stack's folder as the services stack's project, so a command here could act on the wrong stack. Update Docker Desktop, or install the Compose plugin v2.24.6+ (https://docs.docker.com/compose/install/)."
         }
     }
 

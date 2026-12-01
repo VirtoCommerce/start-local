@@ -86,7 +86,7 @@ function Get-ProjectPublishedPorts {
     # when .env sets no COMPOSE_PROJECT_NAME (the default): with a name, `ps` finds the containers by it without reading
     # the files, and a broken list surfaces at `up`.
     # -ProjectArguments say which project and .env files the call reads: the current folder's by default, a platform
-    # stack's from Get-ComposeProjectArguments (P3).
+    # stack's from Get-ComposeProjectArguments (shared-services P3).
     [CmdletBinding()]
     [OutputType([int[]])]
     param(
@@ -97,9 +97,10 @@ function Get-ProjectPublishedPorts {
     # A generated file (platform-modules.yml, platform-peers.yml, platform-extra-ca.yml) may be missing: start writes it
     # after the preflight, and it adds bind mounts, hosts and certificate folders, not ports. Any other missing file stays
     # in, so that Compose can name it here and not only at `up`.
-    $generatedNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@($script:ComposeFileCatalog | Where-Object { $_.Generated } | ForEach-Object { $_.Name }), [System.StringComparer]::Ordinal)
+    # Assigned first: the function returns its array wrapped (unary comma), and the assignment unwraps it.
+    $generatedNames = Get-ListedGeneratedFiles $ComposeFiles
     $fileArguments = foreach ($file in $ComposeFiles) {
-        if (-not $generatedNames.Contains($file) -or (Test-Path -LiteralPath $file -PathType Leaf)) { '-f'; $file }
+        if ($generatedNames -cnotcontains $file -or (Test-Path -LiteralPath $file -PathType Leaf)) { '-f'; $file }
     }
     if (-not $fileArguments) {
         # Without -f, Compose would load the COMPOSE_FILE of .env after all.
@@ -109,7 +110,7 @@ function Get-ProjectPublishedPorts {
     $output = & docker compose @ProjectArguments @fileArguments ps --format json 2>&1
     $lines = @($output | Select-NativeStdout | ForEach-Object { [string]$_ })
     if ($LASTEXITCODE -ne 0) {
-        $message = ConvertTo-NativeMessage @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }) ''
+        $message = ConvertTo-NativeMessage @($output | Select-NativeStderr) ''
         throw [System.InvalidOperationException]::new("'docker compose ps' failed (exit code $LASTEXITCODE): $message")
     }
     ConvertTo-PublishedPorts -Json ([string[]]$lines)
@@ -186,7 +187,8 @@ function Test-EnvValues {
     }
     $errors = [System.Collections.Generic.List[string]]::new()
 
-    # The generated hosts file (S8) takes each entry as <name>:host-gateway: a space or a ':' in a name breaks it.
+    # The generated peers file (platform-peers.yml, S8) writes each entry as extra_hosts <name>:host-gateway: a space or a
+    # ':' in a name breaks it.
     foreach ($peer in (Get-PeerHostnames -Value ([string]$EnvValues['PEER_PLATFORMS_FROM_SOURCE']))) {
         if ($peer -match '[\s:]') {
             $errors.Add("PEER_PLATFORMS_FROM_SOURCE in .env lists '$peer', which is not a host name (no spaces, no port). List the PLATFORM_HOSTNAMEs of the platforms run from source, separated by ';'.")
@@ -259,9 +261,10 @@ function Test-EnvValues {
 }
 
 function Get-ServiceUrls {
-    # The URLs of the services a run makes available, as [pscustomobject]@{ Name; Url }. The platform is listed except in
-    # a services stack (P13); Elasticsearch and Kibana are not when the list is a platform stack's (the services stack
-    # publishes them). The host stays localhost in every role: the readiness probe doesn't depend on the hosts line (S19).
+    # The URLs of the services a run makes available, as [pscustomobject]@{ Name; Url }. The platform is listed except
+    # in a services stack (shared-services P13); Elasticsearch and Kibana are not when the list is a platform stack's
+    # (the services stack publishes them). The host stays localhost in every role: the readiness probe doesn't depend on
+    # the hosts line (S19).
     [CmdletBinding()]
     [OutputType([pscustomobject[]])]
     param(
@@ -366,7 +369,8 @@ function Invoke-Preflight {
     # Runs the checks and returns the errors, each naming its fix; an empty array means go.
     # Run it in the solution folder: the published-ports query uses its Compose project. -ProjectName: also check that
     # the images the folder builds exist. -SolutionFolder (the current folder by default) is the folder of $EnvValues,
-    # the stack's own .env table: a platform stack finds its services folder and its certificate from it.
+    # the stack's own .env table: a platform stack finds its services folder from it (start checks the certificate, after
+    # the export: Get-DevCertificateCoverageError).
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
@@ -414,7 +418,7 @@ function Invoke-Preflight {
         try {
             $composeVersion = Get-ComposeVersion
             if (-not (Test-ComposeVersion $composeVersion $script:ComposeMinimumVersion)) {
-                $errors.Add("Docker Compose $composeVersion is too old: $($script:ComposeMinimumVersion) or later is required. Update Docker Desktop, or install the Compose plugin v$($script:ComposeMinimumVersion)+ (https://docs.docker.com/compose/install/).")
+                $errors.Add((Get-ComposeTooOldMessage -Version $composeVersion))
             }
         }
         catch [System.InvalidOperationException], [System.Management.Automation.ApplicationFailedException] {
@@ -430,11 +434,10 @@ function Invoke-Preflight {
     $ownPorts = [int[]]@()
     $projectReadable = $true
     # The Compose project of the stack: the caller's name, else COMPOSE_PROJECT_NAME of .env, else the folder's default.
-    $stackProjectName = if ($ProjectName) { $ProjectName }
-    elseif (-not [string]::IsNullOrWhiteSpace([string]$EnvValues['COMPOSE_PROJECT_NAME'])) { ([string]$EnvValues['COMPOSE_PROJECT_NAME']).Trim() }
-    else { Get-ComposeProjectName -FolderPath $SolutionFolder }
+    $stackProjectName = if ($ProjectName) { $ProjectName } else { Get-ProjectNameValue -EnvValues $EnvValues -SolutionFolder $SolutionFolder }
     if ($dockerRunning) {
-        # A platform stack's Compose project reads the services folder's .env too (P3): ask it the same way.
+        # A platform stack's Compose project reads the services folder's .env too (shared-services P3): ask it the same
+        # way.
         $projectArguments = Get-ComposeProjectArguments -EnvValues $EnvValues -SolutionFolder $SolutionFolder -ProjectName $stackProjectName
         try {
             $ownPorts = Get-ProjectPublishedPorts -ComposeFiles $ComposeFiles -ProjectArguments $projectArguments

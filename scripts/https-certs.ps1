@@ -4,6 +4,18 @@
 $script:DevCertificateFileName = 'localhost.pem'
 $script:DevCertificateKeyFileName = 'localhost.key'
 
+function Get-DevCertificateFolder {
+    # <SolutionFolder>/backend/certs: the exported development certificate and its private key. The export stages beside
+    # it, never in the shared temp folder; start copies it into the certificates volume (Copy-DevCertificateToVolume).
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$SolutionFolder
+    )
+
+    Join-Path (Join-Path $SolutionFolder 'backend') 'certs'
+}
+
 function Get-MissingDevCertificateFiles {
     # The files of an exported development certificate (localhost.pem, localhost.key) that <Directory> lacks.
     [CmdletBinding()]
@@ -104,21 +116,20 @@ function Get-DevCertificateFile {
 $script:DevCertificateStagingPrefix = '.dev-certificate-'
 
 function Sync-DevCertificate {
-    # Puts dotnet's current development certificate in <SolutionFolder>/backend/certs and in the certificates volume.
-    # It is exported into a staging folder on every run and replaces the files only when its thumbprint differs, so a
-    # renewed certificate (expiry, or dotnet dev-certs https --clean) reaches the stack, and a half export is never copied.
-    # Without dotnet, or when the export fails, a usable earlier export is kept (with a warning for a failed export).
-    # Warns when the certificate in use has expired.
-    # Returns $true when it replaced a usable certificate: running containers keep the old one until they restart.
+    # Puts dotnet's current development certificate in <SolutionFolder>/backend/certs (Get-DevCertificateFolder); start
+    # then copies that folder into the certificates volume (Copy-DevCertificateToVolume). It is exported into a staging
+    # folder on every run and replaces the files only when its thumbprint differs, so a renewed certificate (expiry, or
+    # dotnet dev-certs https --clean) reaches the stack, and a half export is never copied. Without dotnet, or when the
+    # export fails, a usable earlier export is kept (with a warning for a failed export). Warns when the certificate in
+    # use has expired. Returns $true when it replaced a usable certificate: running containers keep the old one until they
+    # restart.
     [CmdletBinding()]
     [OutputType([bool])]
     param(
-        [Parameter(Mandatory, Position = 0)][string]$SolutionFolder,
-        [Parameter(Mandatory, Position = 1)][string]$VolumeName,
-        [Parameter(Mandatory, Position = 2)][string]$ProjectName
+        [Parameter(Mandatory, Position = 0)][string]$SolutionFolder
     )
 
-    $certsDirectory = Join-Path (Join-Path $SolutionFolder 'backend') 'certs'
+    $certsDirectory = Get-DevCertificateFolder -SolutionFolder $SolutionFolder
     $inUse = Get-DevCertificateFile $certsDirectory
     $changed = $false
     # Beside backend/certs, with its permissions: the private key never lands in the shared temp folder.
@@ -163,7 +174,6 @@ function Sync-DevCertificate {
     if ($inUse.NotAfter -lt [datetime]::Now) {
         Write-Warning "The development certificate expired on $($inUse.NotAfter.ToString('yyyy-MM-dd')). Renew it with: dotnet dev-certs https --clean, then dotnet dev-certs https --trust, and run start again."
     }
-    Copy-DevCertificateToVolume -VolumeName $VolumeName -SourceDir $certsDirectory -ProjectName $ProjectName
     $changed
 }
 
@@ -198,9 +208,10 @@ function Get-TrustInstructions {
 }
 
 function Get-CertsVolumeName {
-    # The certificates volume of a solution folder, named as docker-compose/https.yml names it. A platform stack uses the
-    # services stack's volume (P6): -EnvValues is the merged table (Get-StackEnvTable), whose SERVICES_CERTS_VOLUME the
-    # services start wrote. Throws InvalidOperationException when that is empty: the services stack has not started.
+    # The certificates volume of a solution folder, named as docker-compose/https.yml names it. A platform stack uses
+    # the services stack's volume (shared-services P6): -EnvValues is the merged table (Get-StackEnvTable), whose
+    # SERVICES_CERTS_VOLUME the services start wrote. Throws InvalidOperationException when that is empty: the services
+    # stack has not started.
     [CmdletBinding()]
     [OutputType([string])]
     param(

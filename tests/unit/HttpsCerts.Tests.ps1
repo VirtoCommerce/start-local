@@ -20,6 +20,10 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
         @($patterns | Where-Object { $staging -like $_ }) | Should -Not -BeNullOrEmpty
     }
 
+    It 'Get-DevCertificateFolder is backend/certs of the solution folder' {
+        Get-DevCertificateFolder -SolutionFolder '/work/solution' | Should -Be (Join-Path (Join-Path '/work/solution' 'backend') 'certs')
+    }
+
     Context 'Sync-DevCertificate' {
         BeforeAll {
             # A self-signed localhost certificate as the PEM pair `dotnet dev-certs https --format PEM` writes.
@@ -53,9 +57,17 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
             Mock Copy-DevCertificateToVolume { }
         }
 
+        # The copy into the certificates volume is start's, after a platform stack's registration (P15).
+        It 'exports into backend/certs only, and copies nothing into the certificates volume' {
+            $null = Sync-DevCertificate -SolutionFolder $solution
+
+            Get-Content -LiteralPath (Join-Path $certsDirectory 'localhost.pem') -Raw | Should -BeExactly $script:CurrentCertificate.Pem
+            Should -Invoke Copy-DevCertificateToVolume -Times 0
+        }
+
         # The private key is staged inside the solution folder, never in the shared temp folder other users can list.
         It 'exports into a staging folder under backend, never straight into backend/certs' {
-            $null = Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl'
+            $null = Sync-DevCertificate -SolutionFolder $solution
 
             Should -Invoke Export-DevCertificate -Times 1 -Exactly -ParameterFilter {
                 $normalized = $Destination -replace '\\', '/'
@@ -79,30 +91,26 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
                 'other' { Write-TestDevCertificate -Directory $certsDirectory -Certificate $script:OtherCertificate }
             }
 
-            Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl' | Should -Be $Changed
+            Sync-DevCertificate -SolutionFolder $solution | Should -Be $Changed
 
             Get-Content -LiteralPath (Join-Path $certsDirectory 'localhost.pem') -Raw | Should -BeExactly $script:CurrentCertificate.Pem
             Get-Content -LiteralPath (Join-Path $certsDirectory 'localhost.key') -Raw | Should -BeExactly $script:CurrentCertificate.Key
-            Should -Invoke Copy-DevCertificateToVolume -Times 1 -Exactly -ParameterFilter {
-                $VolumeName -eq 'sl_certs' -and $ProjectName -eq 'sl' -and ($SourceDir -replace '\\', '/') -like '*/backend/certs'
-            }
         }
 
         It 'keeps the files and reports no change when they hold the current certificate' {
             Write-TestDevCertificate -Directory $certsDirectory -Certificate $script:CurrentCertificate
             $before = (Get-Item -LiteralPath (Join-Path $certsDirectory 'localhost.pem')).LastWriteTimeUtc
 
-            Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl' | Should -BeFalse
+            Sync-DevCertificate -SolutionFolder $solution | Should -BeFalse
 
             (Get-Item -LiteralPath (Join-Path $certsDirectory 'localhost.pem')).LastWriteTimeUtc | Should -Be $before
-            Should -Invoke Copy-DevCertificateToVolume -Times 1 -Exactly
         }
 
         It 'leaves no staging folder behind' {
             $script:Staging = $null
             Mock Export-DevCertificate { $script:Staging = $Destination; Write-TestDevCertificate -Directory $Destination -Certificate $script:DotnetCertificate; $true }
 
-            $null = Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl'
+            $null = Sync-DevCertificate -SolutionFolder $solution
 
             $script:Staging | Should -Not -BeNullOrEmpty
             Test-Path -LiteralPath $script:Staging | Should -BeFalse
@@ -112,10 +120,9 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
             Mock Export-DevCertificate { $false }
             Write-TestDevCertificate -Directory $certsDirectory -Certificate $script:OtherCertificate
 
-            Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl' | Should -BeFalse
+            Sync-DevCertificate -SolutionFolder $solution | Should -BeFalse
 
             Get-Content -LiteralPath (Join-Path $certsDirectory 'localhost.pem') -Raw | Should -BeExactly $script:OtherCertificate.Pem
-            Should -Invoke Copy-DevCertificateToVolume -Times 1 -Exactly
         }
 
         It 'keeps a usable certificate and warns when the export fails (<Label>)' -ForEach @(
@@ -125,40 +132,37 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
             Mock Export-DevCertificate { $null = New-Item -ItemType Directory -Path $Destination -Force; & $Export }
             Write-TestDevCertificate -Directory $certsDirectory -Certificate $script:OtherCertificate
 
-            Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl' -WarningVariable warnings 3>$null | Should -BeFalse
+            Sync-DevCertificate -SolutionFolder $solution -WarningVariable warnings 3>$null | Should -BeFalse
 
             "$warnings" | Should -BeLike '*could not be exported*keeps*'
             Get-Content -LiteralPath (Join-Path $certsDirectory 'localhost.pem') -Raw | Should -BeExactly $script:OtherCertificate.Pem
-            Should -Invoke Copy-DevCertificateToVolume -Times 1 -Exactly
         }
 
         It 'throws when the export fails and no usable certificate is there' {
             Mock Export-DevCertificate { throw [System.InvalidOperationException]::new('dev-certs failed') }
 
-            { Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl' } | Should -Throw '*dev-certs failed*'
+            { Sync-DevCertificate -SolutionFolder $solution } | Should -Throw '*dev-certs failed*'
 
-            Should -Invoke Copy-DevCertificateToVolume -Times 0 -Exactly
         }
 
         It 'throws and copies nothing when dotnet is missing and the export is incomplete' {
             Mock Export-DevCertificate { $false }
 
-            { Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl' } | Should -Throw '*could not be exported*'
+            { Sync-DevCertificate -SolutionFolder $solution } | Should -Throw '*could not be exported*'
 
-            Should -Invoke Copy-DevCertificateToVolume -Times 0 -Exactly
         }
 
         It 'warns with the renewal commands when the certificate in use has expired' {
             $script:DotnetCertificate = New-TestDevCertificate -NotAfter ([datetimeoffset]::Now.AddDays(-1))
 
-            $null = Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl' -WarningVariable warnings 3>$null
+            $null = Sync-DevCertificate -SolutionFolder $solution -WarningVariable warnings 3>$null
 
             $warnings | Should -HaveCount 1
             "$warnings" | Should -BeLike '*expired*dotnet dev-certs https --clean*'
         }
 
         It 'does not warn about a certificate that is still valid' {
-            $null = Sync-DevCertificate -SolutionFolder $solution -VolumeName 'sl_certs' -ProjectName 'sl' -WarningVariable warnings 3>$null
+            $null = Sync-DevCertificate -SolutionFolder $solution -WarningVariable warnings 3>$null
 
             $warnings | Should -HaveCount 0
         }

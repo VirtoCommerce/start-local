@@ -20,6 +20,26 @@ BeforeAll {
 }
 
 Describe 'Migrate' -Tag 'Unit' {
+    Context 'Get-EnvTemplatePath' {
+        It 'is the solution folder''s own .env.example' {
+            $folder = Join-Path $TestDrive "solution-$([guid]::NewGuid().ToString('N'))"
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            Set-Content -LiteralPath (Join-Path $folder '.env.example') -Value 'KEY='
+
+            Get-EnvTemplatePath $folder | Should -BeExactly (Join-Path $folder '.env.example')
+        }
+
+        It 'is the repository''s .env.example when the folder has none' {
+            $folder = Join-Path $TestDrive "solution-$([guid]::NewGuid().ToString('N'))"
+            $null = New-Item -ItemType Directory -Path $folder -Force
+
+            $path = Get-EnvTemplatePath $folder
+
+            $path | Should -Exist
+            [System.IO.Path]::GetFullPath($path) | Should -BeExactly ([System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../.env.example')))
+        }
+    }
+
     Context 'Get-EnvLayout' {
         It 'treats a missing START_LOCAL_LAYOUT as layout 1' {
             Get-EnvLayout -Document (Read-Fixture 'layout1-postgres') | Should -Be 1

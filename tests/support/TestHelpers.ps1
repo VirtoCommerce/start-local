@@ -133,6 +133,23 @@ function New-SharedStackFixture {
     [pscustomobject]@{ Root = $root; ServicesFolder = $servicesFolder; PlatformFolder = $platformFolder }
 }
 
+function New-TestRegistration {
+    # A registration as Read-StackRegistration returns it, for the checks that read only its State, project and folder.
+    # Live or Stale: the project and the folder. Unreadable: no folder, and an Error naming /s/stacks/<project>.json.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Project,
+        [Parameter(Position = 1)][string]$Folder = '',
+        [ValidateSet('Live', 'Stale', 'Unreadable')][string]$State = 'Live'
+    )
+
+    if ($State -ceq 'Unreadable') {
+        return [pscustomobject]@{ project = $Project; folder = ''; State = $State; Error = "/s/stacks/$Project.json: not JSON" }
+    }
+    [pscustomobject]@{ project = $Project; folder = $Folder; State = $State }
+}
+
 function Invoke-ComposeConfigJson {
     # `docker compose config --format json` in the folder, parsed. $env:SL_COMPOSE_BINARY, when set, is a
     # standalone Compose binary used instead of the `docker compose` plugin. Throws with Compose's message on failure.
@@ -157,11 +174,26 @@ function Invoke-ComposeConfigJson {
         Pop-Location
     }
 
-    $errorText = ($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }) -join [Environment]::NewLine
+    $errorText = @($output | Select-NativeStderr) -join [Environment]::NewLine
     if ($exitCode -ne 0) {
         throw [System.InvalidOperationException]::new("docker compose config failed in '$Folder' (exit $exitCode): $errorText")
     }
     ($output | Select-NativeStdout) -join [Environment]::NewLine | ConvertFrom-Json
+}
+
+function Get-PublishedPorts {
+    # Every port entry that a service publishes in a parsed `docker compose config --format json` (Invoke-ComposeConfigJson).
+    [CmdletBinding()]
+    [OutputType([psobject])]
+    param(
+        [Parameter(Mandatory, Position = 0)][psobject]$Config
+    )
+
+    foreach ($service in $Config.services.PSObject.Properties.Value) {
+        foreach ($port in $service.ports) {
+            $port
+        }
+    }
 }
 
 function New-ScratchSolution {

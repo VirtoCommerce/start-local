@@ -5,4 +5,4 @@ services:
   vc-platform-web:
     environment:
       - DatabaseProvider=MySql
-      - ConnectionStrings__VirtoCommerce=Server=vc-db;Port=3306;Database=${DB_NAME:?DB_NAME is empty in .env};User=root;Password=${DB_PASSWORD:?DB_PASSWORD is empty in .env}
+      - ConnectionStrings__VirtoCommerce=Server=vc-db;Port=3306;Database=${DB_NAME:?DB_NAME is empty in .env};User=root;Password=${DB_PASSWORD:?DB_PASSWORD is empty in the services .env; set it there, or run install.ps1 over the services folder (this .env must not set it)}

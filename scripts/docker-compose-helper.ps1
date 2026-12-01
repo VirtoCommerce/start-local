@@ -1,7 +1,12 @@
 # The Compose plugin only (D4): 'docker compose', version 2.24.6 or later (5.x included), never the old docker-compose.
-# 2.24.6 is the first release that reads the services stack's .env beside the platform one (P18).
+# 2.24.6 is the first release that reads the services stack's .env beside the platform one (shared-services P18).
 
 $script:ComposeMinimumVersion = '2.24.6'
+
+# The answers remembered for the session (Test-DockerComposeAvailable, Get-ComposeVersion). Functions dot-sourced into an
+# entry script share its script scope, so the names are ones no entry script uses.
+$script:CachedDockerComposeAvailable = $null
+$script:CachedComposeVersion = $null
 
 function Get-ComposeMissingMessage {
     [CmdletBinding()]
@@ -9,6 +14,21 @@ function Get-ComposeMissingMessage {
     param()
 
     "'docker compose' (the Compose plugin, $script:ComposeMinimumVersion or later) is not available. Install Docker with Compose $script:ComposeMinimumVersion or later."
+}
+
+function Get-ComposeTooOldMessage {
+    # The message for a Compose older than the minimum, naming the version it reports. -Role (services, platform) names the
+    # stack and why an older Compose would harm it (shared-services P18); without it, the message is the preflight's.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][AllowEmptyString()][AllowNull()][string]$Version,
+        [string]$Role
+    )
+
+    $stack = if ($Role) { " for a $Role stack" } else { '' }
+    $harm = if ($Role) { " An older Compose reads a platform stack's folder as the services stack's project, so a command here could act on the wrong stack." } else { '' }
+    "Docker Compose $Version is too old${stack}: $script:ComposeMinimumVersion or later is required.$harm Update Docker Desktop, or install the Compose plugin v$script:ComposeMinimumVersion+ (https://docs.docker.com/compose/install/)."
 }
 
 function Test-DockerCommand {
@@ -35,44 +55,62 @@ function Test-DockerComposeAvailable {
     [OutputType([bool])]
     param()
 
-    if ($script:DockerComposeAvailable) {
+    if ($script:CachedDockerComposeAvailable) {
         return $true
     }
     if (-not (Test-DockerCommand)) {
         return $false
     }
     $null = & docker compose version 2>&1
-    $script:DockerComposeAvailable = $LASTEXITCODE -eq 0
-    $script:DockerComposeAvailable
+    $script:CachedDockerComposeAvailable = $LASTEXITCODE -eq 0
+    $script:CachedDockerComposeAvailable
 }
 
 function Get-ComposeVersion {
+    # The version `docker compose version --short` reports. A successful answer is remembered for the session, like
+    # Test-DockerComposeAvailable's: start and its preflight both ask, and the plugin does not change mid-run. A failure
+    # is not remembered.
     [CmdletBinding()]
     [OutputType([string])]
     param()
 
+    if ($script:CachedComposeVersion) {
+        return $script:CachedComposeVersion
+    }
     $output = & docker compose version --short 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw [System.InvalidOperationException]::new("'docker compose version --short' failed: $(ConvertTo-NativeMessage $output "exit code $LASTEXITCODE")")
     }
-    $script:DockerComposeAvailable = $true
+    $script:CachedDockerComposeAvailable = $true
     # The Docker CLI writes warnings (a broken config.json, ...) to stderr; only stdout is the version.
-    (@($output | Select-NativeStdout) -join '').Trim()
+    $script:CachedComposeVersion = (@($output | Select-NativeStdout) -join '').Trim()
+    $script:CachedComposeVersion
+}
+
+function Get-ComposeVersionResult {
+    # Get-ComposeVersion as [pscustomobject]@{ Version; Error }. When Compose doesn't answer (no docker command, a docker
+    # that cannot run, or the plugin fails), Version is '' and Error the reason; otherwise Error is $null. Other exceptions
+    # are programming errors and propagate.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+
+    try {
+        [pscustomobject]@{ Version = (Get-ComposeVersion); Error = $null }
+    }
+    catch [System.InvalidOperationException], [System.Management.Automation.CommandNotFoundException], [System.Management.Automation.ApplicationFailedException] {
+        [pscustomobject]@{ Version = ''; Error = $_.Exception.Message }
+    }
 }
 
 function Get-ComposeVersionOrEmpty {
-    # Get-ComposeVersion, or '' when Compose doesn't answer (no docker command, a docker that cannot run, or the plugin fails).
-    # Other exceptions are programming errors and propagate: preflight is the one that reports a missing Compose.
+    # Get-ComposeVersion, or '' when Compose doesn't answer (Get-ComposeVersionResult): preflight is the one that reports
+    # a missing Compose.
     [CmdletBinding()]
     [OutputType([string])]
     param()
 
-    try {
-        Get-ComposeVersion
-    }
-    catch [System.InvalidOperationException], [System.Management.Automation.CommandNotFoundException], [System.Management.Automation.ApplicationFailedException] {
-        ''
-    }
+    (Get-ComposeVersionResult).Version
 }
 
 function Test-ComposeVersion {

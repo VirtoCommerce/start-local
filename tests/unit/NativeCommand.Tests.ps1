@@ -33,11 +33,35 @@ Describe 'Native command helpers' -Tag 'Unit' {
             $global:LASTEXITCODE = 0
         }
     }
+
+    Context 'Select-NativeStdout and Select-NativeStderr' {
+        BeforeAll {
+            # Output captured with 2>&1: stdout lines as text, stderr lines as error records.
+            $script:CapturedOutput = @(
+                'first line'
+                [System.Management.Automation.ErrorRecord]::new([System.Exception]::new('a warning'), 'NativeCommandError', 'NotSpecified', $null)
+                'second line'
+                [System.Management.Automation.ErrorRecord]::new([System.Exception]::new('an error'), 'NativeCommandError', 'NotSpecified', $null)
+            )
+        }
+
+        It 'Select-NativeStdout keeps the stdout lines, in order' {
+            @($script:CapturedOutput | Select-NativeStdout) | Should -Be @('first line', 'second line')
+        }
+
+        It 'Select-NativeStderr keeps the stderr records, in order' {
+            $records = @($script:CapturedOutput | Select-NativeStderr)
+
+            $records | Should -HaveCount 2
+            $records | ForEach-Object { $_ | Should -BeOfType ([System.Management.Automation.ErrorRecord]) }
+            @($records | ForEach-Object { $_.Exception.Message }) | Should -Be @('a warning', 'an error')
+        }
+    }
 }
 
 Describe 'Test-DockerComposeAvailable' -Tag 'Unit' {
     It 'asks docker once and remembers a positive answer (Invoke-DockerCompose checks before every call)' {
-        $script:DockerComposeAvailable = $false
+        $script:CachedDockerComposeAvailable = $false
         $script:probes = 0
         function script:docker { $script:probes++; $global:LASTEXITCODE = 0 }
         Mock Get-Command { [pscustomobject]@{ Name = 'docker' } } -ParameterFilter { $Name -eq 'docker' }
@@ -47,6 +71,6 @@ Describe 'Test-DockerComposeAvailable' -Tag 'Unit' {
 
         $script:probes | Should -Be 1
         Remove-Item -LiteralPath function:script:docker
-        $script:DockerComposeAvailable = $false
+        $script:CachedDockerComposeAvailable = $false
     }
 }

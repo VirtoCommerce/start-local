@@ -23,10 +23,11 @@ BeforeAll {
         Mock Get-AuthToken { if ($Password -ceq 'store') { 'tok' } else { $null } }
         Mock Start-SourcePlatform { 4242 }
         Mock Stop-SourcePlatform { $false }
-        Mock Sync-DevCertificate { $global:StartScriptCalls.Add("sync $VolumeName $ProjectName"); $false }
+        Mock Sync-DevCertificate { $global:StartScriptCalls.Add('export'); $false }
+        Mock Copy-DevCertificateToVolume { $global:StartScriptCalls.Add("copy $VolumeName $ProjectName") }
         Mock Test-DevCertificateTrusted { $true }
         # The Compose of a platform stack's start (P19), the resolver (S11), the certificate check of start (S11: the mocked
-        # sync exports nothing) and the CA fingerprint, read in the folder the call runs in (S14).
+        # export writes nothing) and the CA fingerprint, read in the folder the call runs in (S14).
         Mock Get-ComposeVersion { '2.40.3' }
         Mock Test-HostnameLoopback { $true }
         Mock Test-DevCertificateCoversHostname { $true }
@@ -116,7 +117,7 @@ BeforeAll {
 }
 
 AfterAll {
-    Remove-Variable -Name StartScriptCalls -Scope Global -ErrorAction Ignore
+    Remove-Variable -Name StartScriptCalls, StartScriptServicesFolder -Scope Global -ErrorAction Ignore
     foreach ($root in $script:StackRoots) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Ignore
     }
@@ -128,7 +129,7 @@ Describe 'start.ps1' -Tag 'Unit' {
     }
 
     Context 'HTTPS with a Docker platform' {
-        It 'syncs the dev certificate into the certificates volume before up, prints the trust steps, and exits 0' {
+        It 'exports the dev certificate and copies it into the certificates volume before up, prints the trust steps, and exits 0' {
             $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/elasticsearch.yml' -Values @{ VOLUME_PREFIX = 'acme' }
             $projectName = Get-SolutionProjectName -Document (Read-EnvFile (Join-Path $folder '.env')) -SolutionFolder $folder
             # `dotnet dev-certs https --check --trust` exits 1 for an untrusted certificate; start.ps1 must not pass that on.
@@ -137,7 +138,7 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run = Invoke-StartScript $folder
 
             $run.ExitCode | Should -Be 0
-            @($global:StartScriptCalls) | Should -Be @("sync acme_certs $projectName", 'compose up -d --remove-orphans')
+            @($global:StartScriptCalls) | Should -Be @('export', "copy acme_certs $projectName", 'compose up -d --remove-orphans')
             $run.Output | Should -BeLike '*dotnet dev-certs https --trust*'
             $run.Output | Should -BeLike '*sudo update-ca-certificates*'
             $run.Output | Should -BeLike '*docker compose cp es-setup:/usr/share/elasticsearch/config/certs/ca/ca.crt ./ca.crt*'
@@ -194,6 +195,7 @@ Describe 'start.ps1' -Tag 'Unit' {
             (Invoke-StartScript $folder).ExitCode | Should -Be 0
 
             Should -Invoke Sync-DevCertificate -Times 0
+            Should -Invoke Copy-DevCertificateToVolume -Times 0
             Should -Invoke Test-DevCertificateTrusted -Times 0
         }
 
@@ -219,9 +221,9 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike '*has not set the kibana_system password yet*'
         }
 
-        It 'exits 1 and does not start the stack when the certificate cannot be synced' {
+        It 'exits 1 and does not start the stack when the certificate cannot be copied into the volume' {
             $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml'
-            Mock Sync-DevCertificate { throw [System.InvalidOperationException]::new('docker cp failed') }
+            Mock Copy-DevCertificateToVolume { throw [System.InvalidOperationException]::new('docker cp failed') }
 
             $run = Invoke-StartScript $folder
 
@@ -443,6 +445,7 @@ Describe 'start.ps1 in a services stack' -Tag 'Unit' {
         Should -Invoke Watch-Url-Up -Times 0
         Should -Invoke Get-AuthToken -Times 0
         Should -Invoke Sync-DevCertificate -Times 0
+        Should -Invoke Copy-DevCertificateToVolume -Times 0
         Should -Invoke Test-DevCertificateTrusted -Times 0
         $document = Read-EnvFile (Join-Path $stacks.ServicesFolder '.env')
         Get-EnvValue -Document $document -Key 'SERVICES_NETWORK_NAME' | Should -BeExactly 'svc-shared'
@@ -479,13 +482,13 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
         Mock-StartScriptPlatform
     }
 
-    It 'writes COMPOSE_PROJECT_NAME and the isolation keys, registers, syncs into the services volume labelled with the services project, and prints the public URL' {
+    It 'writes COMPOSE_PROJECT_NAME and the isolation keys, registers, copies into the services volume labelled with the services project, and prints the public URL' {
         $stacks = New-StartStacks -PlatformEnv @{ COMPOSE_PROJECT_NAME = ''; PLATFORM_HOSTNAME = ''; DB_NAME = ''; SEARCH_SCOPE = ''; REDIS_CHANNEL = '' }
 
         $run = Invoke-StartScript $stacks.PlatformFolder
 
         $run.ExitCode | Should -Be 0 -Because $run.Output
-        @($global:StartScriptCalls) | Should -Be @('sync svc_certs svc', 'compose up -d --remove-orphans')
+        @($global:StartScriptCalls) | Should -Be @('export', 'copy svc_certs svc', 'compose up -d --remove-orphans')
         $document = Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')
         Get-EnvValue -Document $document -Key 'COMPOSE_PROJECT_NAME' | Should -BeExactly 'tenant'
         Get-EnvValue -Document $document -Key 'DB_NAME' | Should -BeExactly 'VirtoCommerce_tenant'
@@ -554,6 +557,7 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
         Get-EnvValue -Document $document -Key 'REDIS_DATABASE' | Should -BeNullOrEmpty
         Should -Invoke Invoke-DockerCompose -Times 0
         Should -Invoke Sync-DevCertificate -Times 0
+        Should -Invoke Copy-DevCertificateToVolume -Times 0
     }
 
     It 'registers again on a second start: the stack is not its own conflict' {
@@ -597,15 +601,164 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
         $afterFailure.Dispose()
     }
 
-    It 'stops with the certificate message when the exported certificate does not cover the name (S11), after the sync and before up' {
+    # P15: the export and its check run under the registry lock; the copy's Docker calls run after the registration, out of it.
+    It 'copies the certificate into the services volume only once the registration is written and the lock released' {
         $stacks = New-StartStacks
+        $global:StartScriptServicesFolder = $stacks.ServicesFolder
+        Mock Copy-DevCertificateToVolume {
+            $lock = try { (Open-StackRegistryLock -ServicesFolder $global:StartScriptServicesFolder -Attempts 1).Dispose(); 'free' } catch [System.InvalidOperationException] { 'held' }
+            $global:StartScriptCalls.Add("copy registered:$(Test-Path -LiteralPath (Join-Path $global:StartScriptServicesFolder 'stacks/tenant.json')) lock:$lock")
+        }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        @($global:StartScriptCalls) | Should -Be @('export', 'copy registered:True lock:free', 'compose up -d --remove-orphans')
+        $run.Output | Should -BeLike '*Copying the development certificate into the certificates volume...*... Development certificate ready*'
+    }
+
+    It 'exits 1, registers nothing and copies nothing when the certificate cannot be exported' {
+        $stacks = New-StartStacks -PlatformEnv @{ REDIS_DATABASE = '' }
+        Mock Sync-DevCertificate { throw [System.InvalidOperationException]::new('dev-certs failed') }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeLike '*dev-certs failed*'
+        Should -Invoke Copy-DevCertificateToVolume -Times 0
+        Should -Invoke Invoke-DockerCompose -Times 0
+        (Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder).Count | Should -Be 0
+        # P15: the index picked for it reaches .env only with its registration, so no other stack can register it meanwhile.
+        Get-EnvValue -Document (Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')) -Key 'REDIS_DATABASE' | Should -BeNullOrEmpty
+    }
+
+    # The copy runs after the registration (P15): a copy that fails leaves the registration, which the next start writes again.
+    It 'exits 1 before up, keeping the registration, when the certificate cannot be copied into the services volume' {
+        $stacks = New-StartStacks
+        Mock Copy-DevCertificateToVolume { throw [System.InvalidOperationException]::new('docker cp failed') }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeLike '*docker cp failed*'
+        Should -Invoke Invoke-DockerCompose -Times 0
+        $registrations = Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder
+        $registrations.Count | Should -Be 1
+        $again = Open-StackRegistryLock -ServicesFolder $stacks.ServicesFolder -Attempts 1
+        $again.Dispose()
+    }
+
+    It 'stops with the certificate message when the exported certificate does not cover the name (S11), after the export and before the copy and up, and registers nothing' {
+        $stacks = New-StartStacks -PlatformEnv @{ REDIS_DATABASE = '' }
         Mock Test-DevCertificateCoversHostname { $false }
 
         $run = Invoke-StartScript $stacks.PlatformFolder
 
         $run.ExitCode | Should -Be 1
-        $run.Output | Should -BeLike '*does not cover PLATFORM_HOSTNAME tenant.dev.internal*dotnet dev-certs https --clean, then dotnet dev-certs https --trust*'
-        @($global:StartScriptCalls) | Should -Be @('sync svc_certs svc')
+        $run.Output | Should -BeLike '*Exporting the development certificate...*does not cover PLATFORM_HOSTNAME tenant.dev.internal*dotnet dev-certs https --clean, then dotnet dev-certs https --trust*'
+        # Nothing was copied, so nothing says so.
+        $run.Output | Should -Not -BeLike '*Copying the development certificate*'
+        @($global:StartScriptCalls) | Should -Be @('export')
+        # A refused stack holds no Redis index and no S9 value, and the lock is free again.
+        $registrations = Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder
+        $registrations.Count | Should -Be 0
+        # P15: .env is written (the preflight passed), but not with the index picked for it, which nothing registers.
+        $document = Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')
+        Get-EnvValue -Document $document -Key 'REDIS_DATABASE' | Should -BeNullOrEmpty
+        Get-EnvValue -Document $document -Key 'COMPOSE_FILE' | Should -BeLike '../services/docker-compose.yml;docker-compose.yml;*'
+        $again = Open-StackRegistryLock -ServicesFolder $stacks.ServicesFolder -Attempts 1
+        $again.Dispose()
+    }
+
+    # The preflight refuses an unreadable registration of another stack before the Redis index picked for it is used.
+    It 'warns about a stale registration, and writes nothing while another stack''s registration cannot be read' {
+        $stacks = New-StartStacks -PlatformEnv @{ REDIS_DATABASE = '' }
+        $goneFolder = Add-StartRegistration $stacks.ServicesFolder 'gone'
+        Remove-Item -LiteralPath $goneFolder -Recurse -Force
+        $brokenFile = Join-Path $stacks.ServicesFolder 'stacks/broken.json'
+        Set-Content -LiteralPath $brokenFile -Value '{ not json'
+        $platformEnv = Join-Path $stacks.PlatformFolder '.env'
+        $envBefore = Get-Content -LiteralPath $platformEnv -Raw
+        $stacksBefore = @(Get-ChildItem -LiteralPath (Join-Path $stacks.ServicesFolder 'stacks') -Filter '*.json' -Force | ForEach-Object { $_.Name } | Sort-Object)
+        Mock Invoke-Preflight { Get-StackPreflightErrors -EnvValues $EnvValues -ComposeFiles $ComposeFiles -SolutionFolder $SolutionFolder -ProjectName $ProjectName -WithoutDocker }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeLike "*Ignoring the stale registration of stack 'gone': its folder '$goneFolder' no longer exists.*"
+        $run.Output | Should -BeLike "*A stack registration cannot be read*$brokenFile*"
+        Get-Content -LiteralPath $platformEnv -Raw | Should -BeExactly $envBefore
+        @(Get-ChildItem -LiteralPath (Join-Path $stacks.ServicesFolder 'stacks') -Filter '*.json' -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be $stacksBefore
+        Should -Invoke Sync-DevCertificate -Times 0
+        Should -Invoke Copy-DevCertificateToVolume -Times 0
+        Should -Invoke Invoke-DockerCompose -Times 0
+    }
+
+    # S10: a folder moved under the same project leaves its own registration stale; start writes it again, so it says nothing.
+    It 'gives no stale warning for its own registration, and writes it again with the folder' {
+        $stacks = New-StartStacks
+        $movedFolder = Join-Path $stacks.Root 'moved-away'
+        $null = New-Item -ItemType Directory -Path $movedFolder -Force
+        $table = @{
+            COMPOSE_PROJECT_NAME = 'tenant'; PLATFORM_HOSTNAME = 'tenant.dev.internal'; DB_NAME = 'VirtoCommerce_tenant'; SEARCH_SCOPE = 'tenant'
+            REDIS_CHANNEL = 'VirtoCommerceChannel-tenant'; REDIS_DATABASE = '0'; PLATFORM_PORT = '8091'; FRONTEND_PORT = '443'; VOLUME_PREFIX = 'tenant'
+        }
+        Write-StackRegistration $stacks.ServicesFolder (New-StackRegistration $table ([string[]]@('docker-compose/shared-redis.yml')) $movedFolder 'tenant')
+        Remove-Item -LiteralPath $movedFolder -Recurse -Force
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        $run.Output | Should -Not -BeLike '*stale registration*'
+        $registrations = Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder
+        $registrations[0].folder | Should -BeExactly $stacks.PlatformFolder
+    }
+
+    # P15: whether the stack uses Redis is read from the list Compose gets, as the preflight reads it.
+    It 'picks the Redis database by the normalized list: none when normalizing drops the Redis marker' {
+        $stacks = New-StartStacks -PlatformEnv @{ REDIS_DATABASE = '' }
+        Mock Update-ComposeFileList { [string[]]@($ComposeFiles | Where-Object { $_ -cne 'docker-compose/shared-redis.yml' }) }
+
+        $null = Invoke-StartScript $stacks.PlatformFolder
+
+        Should -Invoke Invoke-Preflight -Times 1 -Exactly -ParameterFilter { -not $EnvValues['REDIS_DATABASE'] }
+    }
+
+    # S11, Open-StackRegistryLock: the lock creates stacks/, so start takes it only in a folder that is a services stack.
+    It 'stops at the preflight, creates no stacks folder and changes no .env, when SERVICES_FOLDER is <Case>' -ForEach @(
+        @{ Case = 'missing'; Expected = '*does not exist*' }
+        @{ Case = 'a standalone stack'; Expected = '*is not a services stack*' }
+    ) {
+        $stacks = New-StartStacks
+        $target = Join-Path $stacks.Root 'elsewhere'
+        if ($Case -ceq 'a standalone stack') {
+            $null = New-Item -ItemType Directory -Path $target -Force
+            Set-Content -LiteralPath (Join-Path $target '.env') -Value 'STACK_ROLE=', 'COMPOSE_PROJECT_NAME=elsewhere'
+        }
+        $platformEnv = Join-Path $stacks.PlatformFolder '.env'
+        Set-Content -LiteralPath $platformEnv -Value (@(Get-Content -LiteralPath $platformEnv) -replace '^SERVICES_FOLDER=.*$', 'SERVICES_FOLDER=../elsewhere')
+        $envBefore = Get-Content -LiteralPath $platformEnv -Raw
+        Mock Invoke-Preflight { Get-StackPreflightErrors -EnvValues $EnvValues -ComposeFiles $ComposeFiles -SolutionFolder $SolutionFolder -ProjectName $ProjectName -WithoutDocker }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeLike $Expected
+        Join-Path $target 'stacks' | Should -Not -Exist
+        Get-Content -LiteralPath $platformEnv -Raw | Should -BeExactly $envBefore
+        Should -Invoke Invoke-DockerCompose -Times 0
+    }
+
+    # S19: the closing hosts line follows the hostname check alone, not any warning.
+    It 'prints no hosts line for a preflight warning that is not about the name' {
+        $stacks = New-StartStacks
+        Mock Get-StackPreflightWarnings { [pscustomobject]@{ Messages = [string[]]@('something else'); UnresolvedHostname = $null } }
+
+        $run = Invoke-StartScript $stacks.PlatformFolder
+
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        $run.Output | Should -BeLike '*something else*'
+        $run.Output | Should -Not -BeLike '*Add this line to your hosts file*'
     }
 
     It 'does not look at the certificate in HTTP mode' {
@@ -614,6 +767,7 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
         (Invoke-StartScript $stacks.PlatformFolder).ExitCode | Should -Be 0
 
         Should -Invoke Sync-DevCertificate -Times 0
+        Should -Invoke Copy-DevCertificateToVolume -Times 0
         Should -Invoke Test-DevCertificateCoversHostname -Times 0
     }
 
@@ -832,23 +986,46 @@ Describe 'stop.ps1 in a stack role' -Tag 'Unit' {
             @($global:StartScriptCalls) | Should -Contain 'compose down --remove-orphans'
         }
 
-        It 'warns once about each stale registration (folder gone, or file unreadable), and still stops' {
+        It 'warns once about each stale registration (its folder is gone), and still stops' {
             $stacks = New-StartStacks
             $goneFolder = Add-StartRegistration $stacks.ServicesFolder 'gone'
             Remove-Item -LiteralPath $goneFolder -Recurse -Force
-            $stacksFolder = Join-Path $stacks.ServicesFolder 'stacks'
-            $brokenFile = Join-Path $stacksFolder 'broken.json'
-            Set-Content -LiteralPath $brokenFile -Value 'not json'
 
             $run = Invoke-StopScript $stacks.ServicesFolder
 
             $run.ExitCode | Should -Be 0 -Because $run.Output
-            ([regex]::Matches($run.Output, 'stale', 'IgnoreCase')).Count | Should -Be 2 -Because $run.Output
+            ([regex]::Matches($run.Output, 'stale', 'IgnoreCase')).Count | Should -Be 1 -Because $run.Output
             $run.Output | Should -BeLike "*gone*$goneFolder*"
-            $run.Output | Should -BeLike "*$brokenFile*"
             @($global:StartScriptCalls) | Should -Contain 'compose down --remove-orphans'
             # Stop still asks who runs, once; Get-RunningStackProjects itself skips a stale entry (SharedServices.Tests.ps1).
             Should -Invoke Get-RunningStackProjects -Times 1 -Exactly
+        }
+
+        # A registration that cannot be read is not proven gone: its stack may run on these servers.
+        It 'refuses while a registration cannot be read, naming the file and the switch, and calls nothing' {
+            $stacks = New-StartStacks
+            $brokenFile = Join-Path $stacks.ServicesFolder 'stacks/broken.json'
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $brokenFile) -Force
+            Set-Content -LiteralPath $brokenFile -Value '{"":1}'
+
+            $run = Invoke-StopScript $stacks.ServicesFolder
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike "*Nothing was stopped*cannot be read*$brokenFile*Fix or delete*./stop.ps1 -ignoreStacks*"
+            $run.Output | Should -Not -BeLike '*stale*'
+            @($global:StartScriptCalls) | Should -HaveCount 0
+            Should -Invoke Get-RunningStackProjects -Times 0
+        }
+
+        It 'stops with -ignoreStacks although a registration cannot be read' {
+            $stacks = New-StartStacks
+            $null = New-Item -ItemType Directory -Path (Join-Path $stacks.ServicesFolder 'stacks') -Force
+            Set-Content -LiteralPath (Join-Path $stacks.ServicesFolder 'stacks/broken.json') -Value '{ not json'
+
+            $run = Invoke-StopScript $stacks.ServicesFolder -IgnoreStacks
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            @($global:StartScriptCalls) | Should -Contain 'compose down --remove-orphans'
         }
 
         It 'prints no stale warning for a registration whose folder exists' {
@@ -864,12 +1041,12 @@ Describe 'stop.ps1 in a stack role' -Tag 'Unit' {
         It 'exits 1 when Docker cannot tell who runs, and calls nothing' {
             $stacks = New-StartStacks
             $null = Add-StartRegistration $stacks.ServicesFolder 'tenant'
-            Mock Get-RunningStackProjects { throw [System.InvalidOperationException]::new("'docker container ls' failed: daemon is down") }
+            Mock Get-RunningStackProjects { throw [System.InvalidOperationException]::new("Docker could not list the running stacks ('docker container ls' failed: daemon is down). Start Docker and run again, or pass -ignoreStacks to skip the check.") }
 
             $run = Invoke-StopScript $stacks.ServicesFolder
 
             $run.ExitCode | Should -Be 1
-            $run.Output | Should -BeLike '*daemon is down*'
+            $run.Output | Should -BeLike '*Nothing was stopped. Docker could not list the running stacks*daemon is down*-ignoreStacks*'
             @($global:StartScriptCalls) | Should -HaveCount 0
         }
     }

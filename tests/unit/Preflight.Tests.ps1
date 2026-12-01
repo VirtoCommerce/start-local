@@ -526,6 +526,7 @@ Describe 'Preflight' -Tag 'Unit' {
             $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true
 
             ($errors -join "`n") | Should -Match '2\.24\.6'
+            $errors | Should -Contain 'Docker Compose 2.24.5 is too old: 2.24.6 or later is required. Update Docker Desktop, or install the Compose plugin v2.24.6+ (https://docs.docker.com/compose/install/).'
         }
 
         It 'reports a missing Compose plugin' {

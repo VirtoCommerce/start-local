@@ -8,15 +8,6 @@ BeforeAll {
 
     $script:roots = [System.Collections.Generic.List[string]]::new()
 
-    function script:Get-PublishedPorts {
-        param($Config)
-        foreach ($service in $Config.services.PSObject.Properties.Value) {
-            foreach ($port in $service.ports) {
-                $port
-            }
-        }
-    }
-
     function script:New-Fixture {
         # New-SharedStackFixture, its scratch root remembered for cleanup.
         param([string[]]$ServicesFiles, [string[]]$PlatformFiles, [hashtable]$PlatformEnv = @{}, [hashtable]$ServicesEnv = @{})
@@ -119,7 +110,7 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             # P2: a key present but empty in the platform .env wins over the services value, so Task 2 removes the services-owned keys.
             $fixture = New-Fixture -ServicesFiles $script:servicesFiles.Http -PlatformFiles $script:platformFiles.Http -PlatformEnv @{ DB_PASSWORD = '' }
 
-            { Invoke-ComposeConfigJson $fixture.PlatformFolder } | Should -Throw '*DB_PASSWORD is empty in .env*'
+            { Invoke-ComposeConfigJson $fixture.PlatformFolder } | Should -Throw '*DB_PASSWORD is empty in the services .env*'
         }
 
         It 'joins the external network with its alias' {

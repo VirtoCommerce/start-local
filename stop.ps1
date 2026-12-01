@@ -1,11 +1,11 @@
 #Requires -Version 7.4
 # Stops the solution folder's Docker stack and removes its containers, and stops a platform run from source. Volumes and images stay.
 # In a services or platform stack (STACK_ROLE) the guards below run first, and a refusal calls nothing: a platform stack's
-# `down` must target its own project (Review Focus 5, 6), and a services stack's `down` takes the servers from the
-# registered platform stacks that run on them (S12).
+# `down` must target its own project (shared-services P18; a platform .env without COMPOSE_PROJECT_NAME would name the services
+# project), and a services stack's `down` takes the servers from the registered platform stacks that run on them (S12).
 param (
     [string]$solutionFolder = $PSScriptRoot,
-    # S12 (P10): stop a services stack although registered platform stacks run on it.
+    # S12 (shared-services P10): stop a services stack although registered platform stacks run on it.
     [switch]$ignoreStacks
 )
 
@@ -23,10 +23,7 @@ try {
     # guard looks for.
     $envPath = Join-Path $solutionPath '.env'
     $envValues = if (Test-Path -LiteralPath $envPath -PathType Leaf) { Get-EnvTable -Document (Read-EnvFile -Path $envPath) } else { @{} }
-    $guardError = Get-StackComposeVersionError -EnvValues $envValues
-    if (-not $guardError) {
-        $guardError = Get-StackProjectNameError -EnvValues $envValues
-    }
+    $guardError = Get-StackGuardError -EnvValues $envValues
     if ($guardError) {
         Write-ScriptError $guardError
         exit 1
@@ -34,12 +31,12 @@ try {
     if ((Get-StackRole -EnvValues $envValues) -ceq 'services' -and -not $ignoreStacks) {
         # Assigned first: the registry returns its array wrapped (unary comma), and the assignment unwraps it.
         $registrations = Get-StackRegistrations -ServicesFolder $solutionPath
-        # S10: a stale registration (its folder is gone, or its file can't be read) is reported, then ignored.
-        Write-StaleRegistrationWarnings -Registrations $registrations
-        $runningProjects = Get-RunningStackProjects -Registrations $registrations
-        if ($runningProjects.Count -gt 0) {
-            $runningStacks = Format-RunningStacks -Registrations $registrations -Projects $runningProjects
-            Write-ScriptError "Platform stacks run on this services stack's servers: $($runningStacks -join ', '). Stopping removes the servers' containers, and those stacks keep running without their database, search index and cache until this stack starts again (the data stays, and the shared network stays while a stack is attached; start puts the servers back on it). Stop each stack first (./stop.ps1 in its folder), or run ./stop.ps1 -ignoreStacks to stop the servers anyway."
+        # S10: a stale registration (its folder is gone) is reported, then ignored. One whose file can't be read is not
+        # proven gone, and its stack may run on these servers: refused, as is a registered stack that runs.
+        $stacksError = Get-RegisteredStacksGuardError -Registrations $registrations -Check Running -Override './stop.ps1 -ignoreStacks' -NothingDone 'Nothing was stopped.' `
+            -Consequence "Stopping removes the servers' containers, and those stacks keep running without their database, search index and cache until this stack starts again (the data stays, and the shared network stays while a stack is attached; start puts the servers back on it). Stop each stack first (./stop.ps1 in its folder), or run ./stop.ps1 -ignoreStacks to stop the servers anyway."
+        if ($stacksError) {
+            Write-ScriptError $stacksError
             exit 1
         }
     }

@@ -62,15 +62,6 @@ BeforeDiscovery {
 BeforeAll {
     . "$PSScriptRoot/../../scripts/_init.ps1"
     . "$PSScriptRoot/../support/TestHelpers.ps1"
-
-    function script:Get-PublishedPorts {
-        param($Config)
-        foreach ($service in $Config.services.PSObject.Properties.Value) {
-            foreach ($port in $service.ports) {
-                $port
-            }
-        }
-    }
 }
 
 Describe 'Compose config' -Tag 'Compose' -Skip:(-not $script:hasDocker) {

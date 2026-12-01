@@ -192,30 +192,32 @@ Describe 'Remove' -Tag 'Unit' {
     }
 
     Context 'Get-RemovalPlan in a stack role' {
-        It 'a standalone plan has no role, no services folder and nothing to drop or unregister' {
+        It 'a standalone plan has no role, no services folder and nothing to drop' {
             $plan = Get-RemovalPlan -Folder (New-RemoveFolder) -KeepData $false
 
             $plan.Role | Should -BeExactly ''
+            # Not applicable, which is not "nothing registered".
+            $null -eq $plan.Registrations | Should -BeTrue
             $plan.ServicesFolder | Should -BeNullOrEmpty
             $plan.DropDatabase | Should -BeNullOrEmpty
             $plan.DropIndexScope | Should -BeNullOrEmpty
-            $plan.Unregister | Should -BeFalse
         }
 
-        It 'full platform plan: its own three volumes, the images, its database and index scope, the registration, the folder' {
+        It 'full platform plan: its own three volumes, the images, its database and index scope, the folder' {
             $servicesFolder = New-ServicesPlanFolder
             $folder = New-PlatformPlanFolder -ServicesFolder $servicesFolder
 
             $plan = Get-RemovalPlan -Folder $folder -KeepData $false
 
             $plan.Role | Should -BeExactly 'platform'
+            $plan.ProjectName | Should -BeExactly 'tenant'
+            $null -eq $plan.Registrations | Should -BeTrue
             $plan.DownArgs | Should -Be @('down', '-v', '--remove-orphans')
             $plan.Volumes | Should -Be @('tenant_cms-content-data', 'tenant_assets-data', 'tenant_modules-data')
             $plan.Images | Should -Be @('vc-platform:tenant-latest', 'vc-frontend:tenant-latest')
             $plan.ServicesFolder | Should -BeExactly $servicesFolder
             $plan.DropDatabase | Should -BeExactly 'VirtoCommerce_tenant'
             $plan.DropIndexScope | Should -BeExactly 'tenant'
-            $plan.Unregister | Should -BeTrue
             $plan.DeletePaths | Should -Be @($folder)
         }
 
@@ -259,7 +261,7 @@ Describe 'Remove' -Tag 'Unit' {
             $plan.Volumes[0] | Should -BeExactly 'my-tenant_cms-content-data'
         }
 
-        It 'keepData platform plan: down without -v, no volume, nothing to drop or unregister, every child but .env' {
+        It 'keepData platform plan: down without -v, no volume, nothing to drop, every child but .env' {
             $folder = New-PlatformPlanFolder -ServicesFolder (New-ServicesPlanFolder)
             foreach ($child in 'start.ps1', 'docker-compose.yml') {
                 $null = New-Item -ItemType File -Path (Join-Path $folder $child)
@@ -271,11 +273,10 @@ Describe 'Remove' -Tag 'Unit' {
             @($plan.Volumes) | Should -HaveCount 0
             $plan.DropDatabase | Should -BeNullOrEmpty
             $plan.DropIndexScope | Should -BeNullOrEmpty
-            $plan.Unregister | Should -BeFalse
             ($plan.DeletePaths | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object) | Should -Be @('docker-compose.yml', 'start.ps1')
         }
 
-        It 'full services plan: no image, the servers'' volumes, nothing to drop or unregister, the folder' {
+        It 'full services plan: no image, the servers'' volumes, nothing to drop, the folder' {
             $folder = New-ServicesPlanFolder
 
             $plan = Get-RemovalPlan -Folder $folder -KeepData $false
@@ -288,7 +289,6 @@ Describe 'Remove' -Tag 'Unit' {
             $plan.ServicesFolder | Should -BeExactly $folder
             $plan.DropDatabase | Should -BeNullOrEmpty
             $plan.DropIndexScope | Should -BeNullOrEmpty
-            $plan.Unregister | Should -BeFalse
             $plan.DeletePaths | Should -Be @($folder)
         }
 
@@ -307,7 +307,8 @@ Describe 'Remove' -Tag 'Unit' {
         }
 
         # Review fix: -keepData keeps the registry, and a registered platform stack that sits inside the services folder is not
-        # the services stack's to delete. A stale registration, and an unregistered folder, are no such stack.
+        # the services stack's to delete. A stale registration, and an unregistered folder whose .env names no platform
+        # stack of this services folder, are no such stack.
         It 'keepData services plan keeps a registered platform folder inside it whole, and deletes every other child (a stale registration and an unregistered folder keep nothing)' {
             $folder = New-ServicesPlanFolder
             foreach ($child in 'stacks/placeholder', 'start.ps1', 'registered/.env', 'registered/start.ps1', 'unregistered/.env', 'gone/.env') {
@@ -327,6 +328,8 @@ Describe 'Remove' -Tag 'Unit' {
 
             $plan = Get-RemovalPlan -Folder $folder -KeepData $true
 
+            # The registry, every entry with its State, for remove.ps1's guards.
+            @($plan.Registrations | ForEach-Object { "$($_.project):$($_.State)" }) | Should -Be @('gone:Stale', 'registered:Live')
             $relative = $plan.DeletePaths | ForEach-Object { [System.IO.Path]::GetRelativePath($folder, $_) -replace '\\', '/' } | Sort-Object
             @($relative | Where-Object { $_ -eq 'registered' -or $_ -like 'registered/*' }) | Should -HaveCount 0
             $relative | Should -Contain 'start.ps1'
@@ -334,8 +337,9 @@ Describe 'Remove' -Tag 'Unit' {
             @($relative | Where-Object { $_ -eq 'stacks' -or $_ -like 'stacks/*' -or $_ -eq '.env' }) | Should -HaveCount 0
         }
 
-        # A full services remove takes the folder whole: only -ignoreStacks reaches it with a registered stack, by choice.
-        It 'full services plan deletes the folder as a whole even with a registered platform folder inside it' {
+        # Only -ignoreStacks reaches a full services remove with a registered stack. It takes that stack's servers away, but
+        # a platform stack's files are not the services stack's to delete: its folder inside this one stays whole.
+        It 'full services plan keeps a registered platform folder inside it, and deletes every other child, stacks/ included' {
             $folder = New-ServicesPlanFolder
             $null = New-Item -ItemType File -Path (Join-Path $folder 'registered/.env') -Force
             Write-StackRegistration $folder (New-StackRegistration @{
@@ -345,7 +349,26 @@ Describe 'Remove' -Tag 'Unit' {
 
             $plan = Get-RemovalPlan -Folder $folder -KeepData $false
 
-            $plan.DeletePaths | Should -Be @($folder)
+            $relative = @($plan.DeletePaths | ForEach-Object { [System.IO.Path]::GetRelativePath($folder, $_) -replace '\\', '/' } | Sort-Object)
+            $relative | Should -Be @('.env', 'stacks')
+            @($plan.KeptPaths) | Should -Be @((Join-Path $folder 'registered'))
+        }
+
+        # A missing or unreadable registration names no folder: a child folder's own .env says that it is a platform stack here.
+        It 'services plan keeps, once each, a child folder whose .env is a platform stack of this services folder, registered or not' {
+            $folder = New-ServicesPlanFolder
+            foreach ($name in 'registered', 'unregistered') {
+                $null = New-Item -ItemType Directory -Path (Join-Path $folder $name) -Force
+                Set-Content -LiteralPath (Join-Path $folder "$name/.env") -Value 'STACK_ROLE=platform', 'SERVICES_FOLDER=..'
+            }
+            Write-StackRegistration $folder (New-StackRegistration @{
+                    COMPOSE_PROJECT_NAME = 'registered'; PLATFORM_HOSTNAME = 'registered.dev.internal'; DB_NAME = 'VirtoCommerce_registered'; SEARCH_SCOPE = 'registered'
+                    REDIS_CHANNEL = 'VirtoCommerceChannel-registered'; REDIS_DATABASE = '0'; PLATFORM_PORT = '9000'; FRONTEND_PORT = '9443'; VOLUME_PREFIX = 'registered'
+                } ([string[]]@('docker-compose/shared-redis.yml')) (Join-Path $folder 'registered') 'registered')
+
+            $plan = Get-RemovalPlan -Folder $folder -KeepData $false
+
+            @($plan.KeptPaths) | Should -Be @((Join-Path $folder 'registered'), (Join-Path $folder 'unregistered'))
         }
 
         # Task 3 note: the services folder may sit inside the platform folder (SERVICES_FOLDER=./services). Deleting it would

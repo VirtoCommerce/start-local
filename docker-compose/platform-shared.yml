@@ -1,6 +1,6 @@
 # Link file, maintained by the scripts: the platform joins the shared network under its own name, which every caller
-# uses (S6). The service name vc-platform-web is no alias there (S15): platform-shared-alias.yml, listed on Compose 5.7.0
-# or later, turns it off.
+# uses (S6). On Compose 5.7.0 or later the service name vc-platform-web is no alias there (S15: platform-shared-alias.yml
+# turns it off); older Compose keeps it, and nothing on the shared network looks it up.
 # The browser and the other platforms use the platform's name in asset URLs (S19).
 services:
 
