@@ -2,13 +2,12 @@ Param(
     [parameter(Mandatory = $true)]
     $ApiUrl,
     $SampleDataSrc,
-    $Username = "admin",
-    $Password = "store"
+    # The admin token of the caller (start.ps1), which signs in once per run: Identity locks admin for 15 minutes after
+    # 5 failed sign-ins, so this script does not sign in on its own.
+    [Parameter(Mandatory)][string]$Token
 )
 
 $ErrorActionPreference = "Stop"
-
-. "$PSScriptRoot/auth-helper.ps1"
 
 $sdStateUrl = "$ApiUrl/api/platform/pushnotifications"
 if ([string]::IsNullOrWhiteSpace($SampleDataSrc)) {
@@ -17,19 +16,11 @@ if ([string]::IsNullOrWhiteSpace($SampleDataSrc)) {
 else {
     $sdInstallUrl = "$ApiUrl/api/platform/sampledata/import?url=$SampleDataSrc"
 }
-$appAuthUrl = "$ApiUrl/connect/token"
-
-$authToken = Get-AuthToken $appAuthUrl $Username $Password
-if ([string]::IsNullOrWhiteSpace($authToken)) {
-    Write-Host "Error: auth token is empty after Get-AuthToken." -ForegroundColor Red
-    exit 1
-}
-
-$headers = @{}
-$headers.Add("Authorization", "Bearer $authToken")
+$headers = @{ Authorization = "Bearer $Token" }
 
 try {
-    $installResult = Invoke-RestMethod -Uri $sdInstallUrl -ContentType "application/json" -Method Post -Headers $headers -SkipCertificateCheck -MaximumRetryCount 5 -RetryIntervalSec 5
+    # Sent once: it starts an import, so a retry after a slow reply could start a second one.
+    $installResult = Invoke-RestMethod -Uri $sdInstallUrl -ContentType "application/json" -Method Post -Headers $headers -SkipCertificateCheck
 }
 catch {
     Write-Host "Error: Failed to start sample data installation at $sdInstallUrl" -ForegroundColor Red
@@ -39,6 +30,12 @@ catch {
 Write-Output $installResult
 
 $notificationId = $installResult.id
+if ([string]::IsNullOrEmpty($notificationId)) {
+    # The platform answers with an empty 200 when it has nothing to install: sample data is installed already, or none is
+    # available. There is no import job to wait for.
+    Write-Host 'The platform reports nothing to install (sample data is installed already, or none is available).' -ForegroundColor Green
+    exit 0
+}
 $NotificationStateJson = @"
      {"Ids":["$notificationId"],"start":0, "count": 1}
 "@

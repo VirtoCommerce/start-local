@@ -1,3 +1,15 @@
-/docs/*
 /VirtoLocal/
 .env
+/logs/
+# A services stack's registry of the platform stacks on it (the repository root can be a services folder).
+/stacks/
+/backend/publish/
+/backend/certs/
+/backend/*-packages.json
+# Downloaded by build.ps1 from vc-docker at build time.
+/backend/Dockerfile
+/backend/wait-for-it.sh
+/frontend/artifact/
+/docker-compose/platform-modules.yml
+/docker-compose/platform-peers.yml
+/docker-compose/platform-extra-ca.yml
