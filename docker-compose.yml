@@ -99,7 +99,16 @@ services:
     ports:
       - "${PLATFORM_PORT:-8090}:80"
     environment:
+      # Local developer defaults from appsettings.Development.json (the platform runs as Production otherwise)
+      - ASPNETCORE_ENVIRONMENT=Development
       - ASPNETCORE_URLS=http://+
+      # Same log levels on every platform version: ASP.NET Core template levels, no SQL or HttpClient entries
+      - Serilog:MinimumLevel:Default=Information
+      - Serilog:MinimumLevel:Override:Microsoft.AspNetCore=Warning
+      - Serilog:MinimumLevel:Override:Microsoft.AspNetCore.SignalR=Warning
+      - Serilog:MinimumLevel:Override:Microsoft.AspNetCore.Http.Connections=Warning
+      - Serilog:MinimumLevel:Override:Microsoft.EntityFrameworkCore.Database.Command=Warning
+      - Serilog:MinimumLevel:Override:System.Net.Http.HttpClient=Warning
       - VirtoCommerce:AllowInsecureHttp=true
       - VirtoCommerce:Hangfire:JobStorageType=Memory
       - Assets:FileSystem:PublicUrl=http://localhost:${PLATFORM_PORT:-8090}/assets/
