@@ -1,60 +1,52 @@
-
 function Watch-Url-Up {
-    param 
-    (
-        [string]$ApiUrl = "http://localhost:8090", # Host URL
-        [int]$TimeoutMinutes = 15, # Max period of time for retry attempts in minutes
-        [int]$RetrySeconds = 15, # Period of time between retry attempts in seconds
-        [int]$WaitSeconds = 6, # Period of time before start retry attempts in seconds
-        [string]$ContainerId = "virtolocal-vc-platform-web-1" # $ContainerId to write host container log on each 3 unsuccess attempt
+    # Polls $ApiUrl until it answers 200. Returns $false when it does not within the timeout.
+    # $OnFailureLog (for example { docker compose logs --tail 50 vc-platform-web }) runs on every third failed attempt.
+    # After WaitSeconds it tries floor(TimeoutMinutes * 60 / RetrySeconds) times (at least once), RetrySeconds apart,
+    # so the total time is approximate: the wait and each request's own time come on top.
+    # In a terminal the attempts redraw one progress line; otherwise each failed attempt is a line of its own.
+    param (
+        [Parameter(Mandatory, Position = 0)]
+        [string]$ApiUrl,
+        [ValidateRange(1, [int]::MaxValue)]
+        [int]$TimeoutMinutes = 15,
+        [ValidateRange(1, [int]::MaxValue)]
+        [int]$RetrySeconds = 15,
+        [ValidateRange(0, [int]::MaxValue)]
+        [int]$WaitSeconds = 6,
+        [scriptblock]$OnFailureLog
     )
 
-
     $printLogAttempt = 3
-    $restartContainerAttempt = 9
+    [int]$maxRepeat = [Math]::Max(1, [Math]::Floor($TimeoutMinutes * 60 / $RetrySeconds))
 
-    $responseStatus = 0
-    [int]$maxRepeat = $TimeoutMinutes * 60 / $RetrySeconds
+    $waitText = "Waiting for ${ApiUrl} (up to $maxRepeat checks, $RetrySeconds seconds apart)"
+    Write-OutputProgress $waitText
+    Wait-OutputProgress -Seconds $WaitSeconds -Text $waitText
 
-
-    Write-Host "`e[33mWait before $ApiUrl check status attempts for $WaitSeconds seconds."
-    Start-Sleep -s $WaitSeconds
-
-    $attempt = 1
-    $responseStatus = 0
-    do 
-    {
-        Write-Host "`e[33mTry to open $ApiUrl. Attempt # $attempt of $maxRepeat."
+    $lastReason = 'no answer'
+    for ($attempt = 1; $attempt -le $maxRepeat; $attempt++) {
         try {
-            $response = Invoke-WebRequest $ApiUrl -Method Get
-            $responseStatus = [int] $response.StatusCode
+            $response = Invoke-WebRequest -Uri $ApiUrl -Method Get -SkipCertificateCheck
+            if ([int]$response.StatusCode -eq 200) {
+                Write-OutputStep "$ApiUrl is up"
+                return $true
+            }
+            $lastReason = "status $([int]$response.StatusCode)"
         }
-        catch{
-            if ($attempt % $printLogAttempt -eq 0)
-            {
-                Write-Host "Current $ContainerId container log is:"
-                docker logs $ContainerId
+        catch {
+            $lastReason = $_.Exception.Message
+            if ($OnFailureLog -and $attempt % $printLogAttempt -eq 0) {
+                Clear-OutputProgress
+                & $OnFailureLog | Out-Host
             }
-            if ($attempt % $restartContainerAttempt -eq 0)
-            {
-                Write-Host "`e[31mForce to restart container $ContainerId"
-                docker restart $ContainerId
-            }
-            if ($maxRepeat -gt $attempt) {
-                Start-Sleep -s $RetrySeconds
-            }
-            $attempt ++
         }
-    } until ($responseStatus -eq 200 -or $maxRepeat -lt $attempt)
-
-    if ($responseStatus -eq 200) {
-        Write-Host "`e[32m$ApiUrl is up!"
-        $result = $true
-    }
-    else {
-        Write-Host "`e[31m$ApiUrl may be down, please check!"
-        $result = $false
+        $attemptText = "Attempt $attempt of ${maxRepeat}: $lastReason"
+        Write-OutputProgress $attemptText
+        if ($attempt -lt $maxRepeat) {
+            Wait-OutputProgress -Seconds $RetrySeconds -Text $attemptText
+        }
     }
 
-    return $result
+    Write-OutputStep "$ApiUrl did not answer 200 in time (last: $lastReason). It may be down, please check!" -Style Error
+    return $false
 }

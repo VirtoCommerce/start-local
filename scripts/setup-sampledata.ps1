@@ -2,13 +2,12 @@ Param(
     [parameter(Mandatory = $true)]
     $ApiUrl,
     $SampleDataSrc,
-    $Username = "admin",
-    $Password = "store"
+    # The admin token of the caller (start.ps1), which signs in once per run: Identity locks admin for 15 minutes after
+    # 5 failed sign-ins, so this script does not sign in on its own.
+    [Parameter(Mandatory)][string]$Token
 )
 
 $ErrorActionPreference = "Stop"
-
-. "$PSScriptRoot/auth-helper.ps1"
 
 $sdStateUrl = "$ApiUrl/api/platform/pushnotifications"
 if ([string]::IsNullOrWhiteSpace($SampleDataSrc)) {
@@ -17,33 +16,31 @@ if ([string]::IsNullOrWhiteSpace($SampleDataSrc)) {
 else {
     $sdInstallUrl = "$ApiUrl/api/platform/sampledata/import?url=$SampleDataSrc"
 }
-$appAuthUrl = "$ApiUrl/connect/token"
-
-$authToken = Get-AuthToken $appAuthUrl $Username $Password
-if ([string]::IsNullOrWhiteSpace($authToken)) {
-    Write-Host "Error: auth token is empty after Get-AuthToken." -ForegroundColor Red
-    exit 1
-}
-
-$headers = @{}
-$headers.Add("Authorization", "Bearer $authToken")
+$headers = @{ Authorization = "Bearer $Token" }
 
 try {
-    $installResult = Invoke-RestMethod -Uri $sdInstallUrl -ContentType "application/json" -Method Post -Headers $headers -SkipCertificateCheck -MaximumRetryCount 5 -RetryIntervalSec 5
+    # Sent once: it starts an import, so a retry after a slow reply could start a second one.
+    $installResult = Invoke-RestMethod -Uri $sdInstallUrl -ContentType "application/json" -Method Post -Headers $headers -SkipCertificateCheck
 }
 catch {
-    Write-Host "Error: Failed to start sample data installation at $sdInstallUrl" -ForegroundColor Red
-    Write-Host $_.Exception.Message -ForegroundColor Red
+    Write-OutputStep "Error: Failed to start sample data installation at $sdInstallUrl" -Style Error
+    Write-OutputStep $_.Exception.Message -Style Error
     exit 1
 }
-Write-Output $installResult
 
 $notificationId = $installResult.id
+if ([string]::IsNullOrEmpty($notificationId)) {
+    # The platform answers with an empty 200 when it has nothing to install: sample data is installed already, or none is
+    # available. There is no import job to wait for.
+    Write-OutputStep 'The platform reports nothing to install (sample data is installed already, or none is available).'
+    exit 0
+}
 $NotificationStateJson = @"
      {"Ids":["$notificationId"],"start":0, "count": 1}
 "@
 
 $notify = @{}
+$lastDescription = $null
 $cycleCount = 0
 $maxCycles = 180   # 180 * 3s sleep ≈ 9 minutes
 do {
@@ -52,17 +49,22 @@ do {
         $state = Invoke-RestMethod "$sdStateUrl" -Body $NotificationStateJson -Method Post -ContentType "application/json" -Headers $headers -SkipCertificateCheck
     }
     catch {
-        Write-Host "Error: Failed to query sample data installation state at $sdStateUrl" -ForegroundColor Red
-        Write-Host $_.Exception.Message -ForegroundColor Red
+        Write-OutputStep "Error: Failed to query sample data installation state at $sdStateUrl" -Style Error
+        Write-OutputStep $_.Exception.Message -Style Error
         exit 1
     }
-    Write-Output $state
     if ($state.notifyEvents -ne $null ) {
         $notify = $state.notifyEvents
         if ($notify.errorCount -gt 0) {
-            Write-Output $notify
-            Write-Host "`e[31mSample data installation failed."
+            Write-OutputStep ($notify | Out-String).Trim() -Style Dim
+            Write-OutputStep 'Error: Sample data installation failed.' -Style Error
             exit 1
+        }
+        # The import's own progress text; outside a terminal, a line only when it changes.
+        $description = "$($notify.description)".Trim()
+        if ($description -and $description -cne $lastDescription) {
+            Write-OutputProgress $description
+            $lastDescription = $description
         }
     }
     $cycleCount++
@@ -70,7 +72,7 @@ do {
 while (([string]::IsNullOrEmpty($notify.finished)) -and $cycleCount -lt $maxCycles)
 
 if ([string]::IsNullOrEmpty($notify.finished)) {
-    Write-Host "Error: Sample data installation did not complete within $($maxCycles * 3) seconds." -ForegroundColor Red
+    Write-OutputStep "Error: Sample data installation did not complete within $($maxCycles * 3) seconds." -Style Error
     exit 1
 }
-Write-Host "`e[32mSample data installation complete."
+Write-OutputStep 'Sample data installation complete.'
