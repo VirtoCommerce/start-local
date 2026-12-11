@@ -69,24 +69,25 @@ function Copy-DevCertificateToVolume {
         [Parameter(Mandatory, Position = 2)][string]$ProjectName
     )
 
-    $null = & docker volume create --label "com.docker.compose.project=$ProjectName" --label 'com.docker.compose.volume=certs' $VolumeName
-    Assert-NativeSuccess "docker volume create for the volume '$VolumeName'"
+    # Docker's own output ("Successfully copied 3.15kB", an image pull) is captured, and shown only in a failure's message.
+    $volumeOutput = & docker volume create --label "com.docker.compose.project=$ProjectName" --label 'com.docker.compose.volume=certs' $VolumeName 2>&1
+    Assert-NativeSuccess "docker volume create for the volume '$VolumeName'" $volumeOutput
 
     # Capture first, check the exit code, then take the first line: `| Select-Object -First 1` stops the pipeline
     # before PowerShell updates $LASTEXITCODE, so the check would read the previous native command's code.
-    $createOutput = & docker container create -v "${VolumeName}:/certs" alpine
+    $createOutput = & docker container create -v "${VolumeName}:/certs" alpine 2>&1
     $createExitCode = $LASTEXITCODE
-    $containerId = ($createOutput | Select-Object -First 1)
+    $containerId = (@($createOutput | Select-NativeStdout) | Select-Object -First 1)
     if ($createExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($containerId)) {
-        throw [System.InvalidOperationException]::new("docker container create for the volume '$VolumeName' failed with exit code $createExitCode.")
+        throw [System.InvalidOperationException]::new("docker container create for the volume '$VolumeName' failed with exit code ${createExitCode}: $(ConvertTo-NativeMessage $createOutput 'no output')")
     }
     try {
         $sourcePath = (Resolve-Path -LiteralPath $SourceDir).ProviderPath
-        & docker cp "$sourcePath/." "${containerId}:/certs/dev/"
-        Assert-NativeSuccess "docker cp of '$SourceDir' into the volume '$VolumeName'"
+        $copyOutput = & docker cp "$sourcePath/." "${containerId}:/certs/dev/" 2>&1
+        Assert-NativeSuccess "docker cp of '$SourceDir' into the volume '$VolumeName'" $copyOutput
     }
     finally {
-        $null = & docker rm $containerId
+        $null = & docker rm $containerId 2>&1
     }
 }
 
@@ -177,18 +178,36 @@ function Sync-DevCertificate {
     $changed
 }
 
-function Test-DevCertificateTrusted {
-    # True when `dotnet dev-certs https --check --trust` finds the certificate trusted. Trust added to the system
-    # store by hand is not detected (FC §11), so the instructions offer both routes.
+function Test-CertificateChainTrusted {
+    # True when the certificate's chain builds against the trusted roots: the system store, on Linux also the folders of
+    # SSL_CERT_DIR (where dotnet dev-certs https --trust puts it). Revocation is not checked.
     [CmdletBinding()]
     [OutputType([bool])]
-    param()
+    param([Parameter(Mandatory, Position = 0)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
 
-    if (-not (Get-Command dotnet -CommandType Application -ErrorAction Ignore)) {
+    $chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+    try {
+        $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+        $chain.Build($Certificate)
+    }
+    finally {
+        $chain.Dispose()
+    }
+}
+
+function Test-DevCertificateTrusted {
+    # True when the development certificate the stack serves (backend/certs of the solution folder) is trusted.
+    # `dotnet dev-certs https --check --trust` is not asked: it misses the Linux system store (FC §11) and says untrusted
+    # for a certificate trusted there.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory, Position = 0)][string]$SolutionFolder)
+
+    $certificate = Get-DevCertificateFile (Get-DevCertificateFolder -SolutionFolder $SolutionFolder)
+    if ($null -eq $certificate) {
         return $false
     }
-    $null = & dotnet dev-certs https --check --trust 2>&1
-    $LASTEXITCODE -eq 0
+    Test-CertificateChainTrusted $certificate
 }
 
 function Get-TrustInstructions {

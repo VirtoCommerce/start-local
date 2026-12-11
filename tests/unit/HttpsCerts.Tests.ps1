@@ -267,6 +267,41 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
         }
     }
 
+    # `dotnet dev-certs https --check --trust` misses the Linux system store (exit 7 with the certificate trusted there):
+    # the check builds the chain of the exported certificate against the trust the system and its tools use.
+    Context 'Test-DevCertificateTrusted' {
+        BeforeEach {
+            $solution = Join-Path $TestDrive "solution-$([guid]::NewGuid().ToString('N'))"
+            $certsDirectory = Get-DevCertificateFolder -SolutionFolder $solution
+            $null = New-Item -ItemType Directory -Path $certsDirectory -Force
+            $rsa = [System.Security.Cryptography.RSA]::Create(2048)
+            $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                'CN=localhost', $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $certificate = $request.CreateSelfSigned([datetimeoffset]::Now.AddDays(-1), [datetimeoffset]::Now.AddYears(1))
+            $script:ExportedThumbprint = $certificate.Thumbprint
+            Set-Content -LiteralPath (Join-Path $certsDirectory 'localhost.pem') -Value $certificate.ExportCertificatePem() -NoNewline
+            Set-Content -LiteralPath (Join-Path $certsDirectory 'localhost.key') -Value $rsa.ExportPkcs8PrivateKeyPem() -NoNewline
+        }
+
+        It 'is false for a self-signed certificate that no store trusts' {
+            Test-DevCertificateTrusted -SolutionFolder $solution | Should -BeFalse
+        }
+
+        It 'is true when the chain of the exported certificate builds' {
+            Mock Test-CertificateChainTrusted { $Certificate.Thumbprint -ceq $script:ExportedThumbprint }
+
+            Test-DevCertificateTrusted -SolutionFolder $solution | Should -BeTrue
+        }
+
+        It 'is false when nothing is exported' {
+            Mock Test-CertificateChainTrusted { $true }
+            Remove-Item -LiteralPath (Join-Path $certsDirectory 'localhost.pem')
+
+            Test-DevCertificateTrusted -SolutionFolder $solution | Should -BeFalse
+            Should -Invoke Test-CertificateChainTrusted -Times 0
+        }
+    }
+
     It 'Get-CertsVolumeName is the volume prefix plus _certs' {
         $path = Join-Path 'TestDrive:' "env-$([guid]::NewGuid().ToString('N'))"
         Set-Content -LiteralPath $path -Value @('VOLUME_PREFIX=virto', 'COMPOSE_PROJECT_NAME=other')

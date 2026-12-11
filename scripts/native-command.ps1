@@ -1,13 +1,18 @@
 # Helpers for running native commands (docker, dotnet, vc-build, pwsh).
 
 function Assert-NativeSuccess {
-    # Throws when the last native command exited non-zero.
+    # Throws when the last native command exited non-zero. -Output (its output, captured with 2>&1) goes into the message.
     [CmdletBinding()]
     [OutputType([void])]
-    param([Parameter(Mandatory, Position = 0)][string]$Description)
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Description,
+        [Parameter(Position = 1)][AllowNull()][AllowEmptyCollection()][object[]]$Output
+    )
 
     if ($LASTEXITCODE -ne 0) {
-        throw [System.InvalidOperationException]::new("$Description failed with exit code $LASTEXITCODE.")
+        $detail = ConvertTo-NativeMessage $Output ''
+        $message = if ($detail) { "$Description failed with exit code ${LASTEXITCODE}: $detail" } else { "$Description failed with exit code $LASTEXITCODE." }
+        throw [System.InvalidOperationException]::new($message)
     }
 }
 

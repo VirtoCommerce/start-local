@@ -757,13 +757,13 @@ function Get-ElasticsearchCaFingerprint {
     [OutputType([string])]
     param()
 
-    # Out-Host: whatever Compose prints must not become part of the returned fingerprint.
-    Invoke-DockerCompose up -d --wait es-setup | Out-Host
-    Assert-NativeSuccess 'docker compose up es-setup'
+    # Compose's own output ("[+] copy 1/1") is held back, out of the returned fingerprint, and shown only on a failure.
+    $composeOutput = Invoke-NativeQuietly { Invoke-DockerCompose up -d --wait es-setup }
+    Assert-NativeSuccess 'docker compose up es-setup' $composeOutput
     $copyPath = Join-Path ([System.IO.Path]::GetTempPath()) "sl-ca-fingerprint-$([guid]::NewGuid().ToString('N'))"
     try {
-        Invoke-DockerCompose cp es-setup:/usr/share/elasticsearch/config/certs/ca/ca.fingerprint $copyPath | Out-Host
-        Assert-NativeSuccess 'docker compose cp of ca.fingerprint'
+        $composeOutput = Invoke-NativeQuietly { Invoke-DockerCompose cp es-setup:/usr/share/elasticsearch/config/certs/ca/ca.fingerprint $copyPath }
+        Assert-NativeSuccess 'docker compose cp of ca.fingerprint' $composeOutput
         $fingerprint = "$(Get-Content -LiteralPath $copyPath -Raw)".Trim()
     }
     finally {

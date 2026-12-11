@@ -143,6 +143,17 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike '*sudo update-ca-certificates*'
             $run.Output | Should -BeLike '*docker compose cp es-setup:/usr/share/elasticsearch/config/certs/ca/ca.crt ./ca.crt*'
             $run.Output | Should -BeLike '*Platform       https://localhost:8090*'
+            Should -Invoke Test-DevCertificateTrusted -Times 1 -Exactly -ParameterFilter { $SolutionFolder -ceq $folder }
+        }
+
+        It 'prints neither the trust steps nor the Elasticsearch CA hint for a trusted certificate' {
+            $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/elasticsearch.yml'
+
+            $run = Invoke-StartScript $folder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -Not -BeLike '*dotnet dev-certs https --trust*'
+            $run.Output | Should -Not -BeLike '*es-setup:/usr/share/elasticsearch/config/certs/ca/ca.crt*'
         }
 
         # up -d leaves a running container alone when only a file in its volume changed, so it would keep the old certificate.
@@ -234,16 +245,35 @@ Describe 'start.ps1' -Tag 'Unit' {
     }
 
     Context 'exit contract after the preflight' {
-        It 'exits 1 and checks nothing on the platform when docker compose up fails' {
+        It 'exits 1 and checks nothing on the platform when docker compose up fails, showing what Compose printed' {
             $folder = New-TestSolutionFolder
-            Mock Invoke-DockerCompose { $global:LASTEXITCODE = 17 } -ParameterFilter { $args -contains 'up' }
+            # A stderr line of a native command arrives through 2>&1 as an ErrorRecord in the output.
+            Mock Invoke-DockerCompose {
+                'Container acme-vc-db-1  Creating'
+                [System.Management.Automation.ErrorRecord]::new([System.Exception]::new('port is already allocated'), 'NativeCommandError', 'NotSpecified', $null)
+                $global:LASTEXITCODE = 17
+            } -ParameterFilter { $args -contains 'up' }
 
             $run = Invoke-StartScript $folder
 
             $run.ExitCode | Should -Be 1
-            $run.Output | Should -BeLike '*docker compose up failed with exit code 17*'
+            $run.Output | Should -BeLike '*┌ Starting the Docker services*Container acme-vc-db-1  Creating*port is already allocated*docker compose up failed with exit code 17*└ Failed*· Failed with errors in*'
+            $run.Output | Should -Not -BeLike '*· Done*'
             Should -Invoke Watch-Url-Up -Times 0
             Should -Invoke Get-AuthToken -Times 0
+        }
+
+        It 'holds back what Compose prints when up succeeds, and ends with Done' {
+            $folder = New-TestSolutionFolder
+            Mock Invoke-DockerCompose { '[+] up 1/1'; $global:LASTEXITCODE = 0 } -ParameterFilter { $args -contains 'up' }
+
+            $run = Invoke-StartScript $folder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -Not -BeLike '*`[+`] up 1/1*'
+            $run.Output | Should -BeLike '*┌ Starting the Docker services*└ Completed*┌ Checking installed modules*└ Completed*· Done in*'
+            # One colour per meaning: the steps carry none (the output is not a terminal here).
+            $run.Output.Contains([string][char]27) | Should -BeFalse
         }
 
         # The sample data runs through the modules' importers: with a failed module it would import partway, and the
@@ -283,8 +313,18 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.ExitCode | Should -Be 1
             $run.Output | Should -BeLike '*The non-interactive run failed:*'
             $run.Output | Should -BeLike '*Sample data setup failed; the solution is running anyway.*'
-            $run.Output | Should -BeLike '*... Installed modules checked*'
+            $run.Output | Should -BeLike '*┌ Checking installed modules*Modules installed: 3*└ Completed*'
             Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+        }
+
+        It 'ends an interactive run whose sample data setup failed with "Done with warnings" and exits 0' {
+            $folder = New-TestSolutionFolder
+            Mock Invoke-RestMethod { throw [System.Net.Http.HttpRequestException]::new('500 Internal Server Error') } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+
+            $run = Invoke-StartScript $folder -InstallSampleData -Interactive
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -BeLike '*┌ Installing sample data*500 Internal Server Error*└ Failed*· Done with warnings in*'
         }
 
         It 'stops with the lockout hint when the platform accepts no admin password (<Mode>)' -ForEach @(
@@ -329,7 +369,7 @@ Describe 'start.ps1' -Tag 'Unit' {
 
     Context 'installed modules against the expected ones' {
         It 'passes the modules the build listed: <Label>' -ForEach @(
-            @{ Label = 'all installed'; Listed = @('Module1', 'Module2'); ExitCode = 0; Output = '*Modules installed: 3 (2 expected)*' }
+            @{ Label = 'all installed'; Listed = @('Module1', 'Module2'); ExitCode = 0; Output = '*Modules installed: 3 (2 expected; not expected: Module3)*' }
             @{ Label = 'one missing'; Listed = @('Module1', 'Module9'); ExitCode = 1; Output = '*expected but not installed: Module9*' }
         ) {
             $folder = New-TestSolutionFolder
@@ -391,7 +431,7 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run = Invoke-StartScript $folder
 
             $run.ExitCode | Should -Be 0 -Because $run.Output
-            $run.Output | Should -BeLike '*... Installed modules checked*'
+            $run.Output | Should -BeLike '*┌ Checking installed modules*Modules installed: 1*└ Completed*'
         }
     }
 
@@ -614,7 +654,7 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
 
         $run.ExitCode | Should -Be 0 -Because $run.Output
         @($global:StartScriptCalls) | Should -Be @('export', 'copy registered:True lock:free', 'compose up -d --remove-orphans')
-        $run.Output | Should -BeLike '*Copying the development certificate into the certificates volume...*... Development certificate ready*'
+        $run.Output | Should -BeLike '*┌ Development certificate*Copied into the certificates volume svc_certs*└ Completed*'
     }
 
     It 'exits 1, registers nothing and copies nothing when the certificate cannot be exported' {
@@ -655,9 +695,9 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
         $run = Invoke-StartScript $stacks.PlatformFolder
 
         $run.ExitCode | Should -Be 1
-        $run.Output | Should -BeLike '*Exporting the development certificate...*does not cover PLATFORM_HOSTNAME tenant.dev.internal*dotnet dev-certs https --clean, then dotnet dev-certs https --trust*'
+        $run.Output | Should -BeLike '*┌ Development certificate*does not cover PLATFORM_HOSTNAME tenant.dev.internal*dotnet dev-certs https --clean, then dotnet dev-certs https --trust*└ Failed*· Failed with errors in*'
         # Nothing was copied, so nothing says so.
-        $run.Output | Should -Not -BeLike '*Copying the development certificate*'
+        $run.Output | Should -Not -BeLike '*Copied into the certificates volume*'
         @($global:StartScriptCalls) | Should -Be @('export')
         # A refused stack holds no Redis index and no S9 value, and the lock is free again.
         $registrations = Get-StackRegistrations -ServicesFolder $stacks.ServicesFolder

@@ -24,37 +24,41 @@ try {
     $failedModules = Invoke-RestMethod $errorsUrl -Method Get -SkipCertificateCheck -MaximumRetryCount 5 -RetryIntervalSec 5
 }
 catch {
-    Write-Host "Error: Failed to check modules status at $requestUrl" -ForegroundColor Red
-    Write-Host $_.Exception.Message -ForegroundColor Red
+    Write-OutputStep "Error: Failed to check modules status at $requestUrl" -Style Error
+    Write-OutputStep $_.Exception.Message -Style Error
     exit 1
 }
 
 $installedModules = @($systemInfo.installedModules)
 if ($installedModules.Count -eq 0) {
-    Write-Host "Error: No installed modules reported by $systemInfoUrl" -ForegroundColor Red
+    Write-OutputStep "Error: No installed modules reported by $systemInfoUrl" -Style Error
     exit 1
-}
-foreach ($module in $installedModules) {
-    Write-Host "`e[32m$($module.id) version $($module.version) is installed"
 }
 
 $failedModules = @($failedModules | Where-Object { $_ })
 foreach ($module in $failedModules) {
-    Write-Host "Error: Module $($module.id) has errors:" -ForegroundColor Red
-    Write-Output $module.validationErrors
+    Write-OutputStep "Error: Module $($module.id) has errors:" -Style Error
+    foreach ($validationError in @($module.validationErrors)) {
+        Write-OutputStep "  $validationError" -Style Error
+    }
 }
 if ($failedModules.Count -gt 0) {
     exit 1
 }
+# One line for all the modules: their count, and against the expected ones, the extra ones by id.
 $summary = "Modules installed: $($installedModules.Count)"
 if ($PSBoundParameters.ContainsKey('ExpectedModuleIds')) {
     # A module the platform never found (a missing folder, a mount that failed) is in neither list above.
     $installedIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($installedModules | ForEach-Object { $_.id }), [System.StringComparer]::OrdinalIgnoreCase)
+    $expectedIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($ExpectedModuleIds), [System.StringComparer]::OrdinalIgnoreCase)
     $missingIds = @($ExpectedModuleIds | Where-Object { -not $installedIds.Contains($_) } | Sort-Object -Unique)
     if ($missingIds.Count -gt 0) {
-        Write-Host "Error: Modules expected but not installed: $($missingIds -join ', ')" -ForegroundColor Red
+        Write-OutputStep "Error: Modules expected but not installed: $($missingIds -join ', ')" -Style Error
         exit 1
     }
-    $summary += " ($(@($ExpectedModuleIds | Sort-Object -Unique).Count) expected)"
+    # Installed from the admin UI, or a module of the platform's own: not an error, but the count would not add up.
+    $extraIds = @($installedModules | ForEach-Object { $_.id } | Where-Object { -not $expectedIds.Contains($_) } | Sort-Object -Unique)
+    $extra = if ($extraIds.Count -gt 0) { "; not expected: $($extraIds -join ', ')" } else { '' }
+    $summary += " ($($expectedIds.Count) expected$extra)"
 }
-Write-Output $summary
+Write-OutputStep $summary

@@ -420,7 +420,7 @@ function Open-StackRegistryLock {
             $lastBusy = $_.Exception
             if ($attempt -lt $Attempts) {
                 if ($attempt -eq 1) {
-                    Write-Host "Waiting for another start to finish registering a stack in $ServicesFolder..." -ForegroundColor Yellow
+                    Write-OutputStep "Waiting for another start to finish registering a stack in $ServicesFolder..."
                 }
                 Start-Sleep -Milliseconds $DelayMilliseconds
             }

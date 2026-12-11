@@ -31,6 +31,14 @@ Push-Location -LiteralPath $solutionPath
 # Held from a platform stack's Redis database pick to its registration (shared-services P15); released there, or on any
 # exit.
 $registryLock = $null
+# The run's output (script-output.ps1): Yarn-style groups, closed by one line in finally. $runCompleted is set at the end of
+# the try block only, so every exit before it closes the run as failed; $failures turns a completed run into "Done with
+# warnings".
+Start-OutputReport
+$runCompleted = $false
+# What went wrong after up. The services keep running either way; a non-interactive run exits 1 on any of them, so an
+# unattended caller (CI, a cloud routine, a wrapper) does not go on with a stand that is not what it asked for.
+$failures = [System.Collections.Generic.List[string]]::new()
 try {
     Invoke-StartLocalMigration $solutionPath | Out-Null
 
@@ -133,7 +141,7 @@ try {
 
     # The preflight refuses a registration of another stack that can't be read (Get-PlatformRegistrationErrors): it may
     # hold the index picked above, which is used only once the preflight passed, as nothing is written before that.
-    Write-Host 'Checking the environment...' -ForegroundColor Yellow
+    Open-OutputGroup 'Checking the environment'
     $preflightErrors = Invoke-Preflight -EnvValues $envValues -ComposeFiles $composeFiles -NonInteractive $isNonInteractive -ProjectName $projectName -KeysWithVariables (Get-EnvVariableKeys -Document $document) -SolutionFolder $solutionPath
     if ($preflightErrors.Count -gt 0) {
         foreach ($preflightError in $preflightErrors) {
@@ -145,7 +153,7 @@ try {
     foreach ($stackWarning in $stackWarnings.Messages) {
         Write-Warning $stackWarning
     }
-    Write-Host '... environment is ready' -ForegroundColor Green
+    Close-OutputGroup
 
     Write-ModulesComposeFile -SolutionFolder $solutionPath -MountPlan $mountPlan
     Write-PeersComposeFile -SolutionFolder $solutionPath -Hostnames $peerHostnames
@@ -178,8 +186,12 @@ try {
         # puts it into the services stack's volume (shared-services P6). The volume is named first: when the services
         # stack has written no SERVICES_CERTS_VOLUME, start stops here (Get-CertsVolumeName), before the registration.
         $certificatesVolume = Get-CertsVolumeName -Document $document -SolutionFolder $solutionPath -EnvValues $stackValues
-        Write-Host 'Exporting the development certificate...' -ForegroundColor Yellow
+        # One group from the export to the copy into the volume; the stack's registration, in between, prints nothing.
+        Open-OutputGroup 'Development certificate'
         $certificateChanged = Sync-DevCertificate -SolutionFolder $solutionPath
+        if ($certificateChanged) {
+            Write-OutputStep 'Renewed: the services that serve it restart with the new one.'
+        }
         if ($role -ceq 'platform') {
             # S11: checked on the file just exported into this folder, before any copy; the export stages beside it, so the
             # private key stays out of any shared temp folder.
@@ -205,9 +217,9 @@ try {
         # After the registration, out of the lock: the Docker calls of the copy would hold up the other stacks' starts. The
         # labels of a platform stack's volume name the services project.
         $certificatesProject = if ($servicesInfo) { $servicesInfo.ProjectName } else { $projectName }
-        Write-Host 'Copying the development certificate into the certificates volume...' -ForegroundColor Yellow
         Copy-DevCertificateToVolume -VolumeName $certificatesVolume -SourceDir (Get-DevCertificateFolder -SolutionFolder $solutionPath) -ProjectName $certificatesProject
-        Write-Host '... Development certificate ready' -ForegroundColor Green
+        Write-OutputStep "Copied into the certificates volume $certificatesVolume"
+        Close-OutputGroup
     }
 
     # H3-H6: a platform run from source is prepared here and launched after the Docker services are up.
@@ -220,7 +232,7 @@ try {
     # On Windows stderr has its own file; a startup crash may be only there.
     $sourceLogFiles = @(Join-Path $sourceLogDir $script:SourcePlatformLogFileName) + @(if ($IsWindows) { Join-Path $sourceLogDir $script:SourcePlatformErrorLogFileName })
     if ($hasSourcePath) {
-        Write-Host 'Preparing the platform from source...' -ForegroundColor Yellow
+        Open-OutputGroup 'Preparing the platform from source'
         $platformPath = Resolve-PlatformSourcePath -Value ([string]$envValues['PLATFORM_SOURCE_PATH'])
         $platformKind = Get-PlatformSourceKind -Path $platformPath
         $platformContentRoot = Get-PlatformContentRoot -Path $platformPath -Kind $platformKind
@@ -259,7 +271,7 @@ try {
         $platformSettings = Get-PlatformSettings -EnvValues $stackValues -ComposeFiles $composeFiles -Topology Host -CaFingerprint $caFingerprint -BridgeAddress $bridgeAddress
         $settingsPath = Get-SettingsFilePath -PlatformPath $platformPath -Kind $platformKind
         Write-PlatformSettingsFile -Path $settingsPath -Flat $platformSettings
-        Write-Host "... Settings written to $settingsPath" -ForegroundColor Green
+        Write-OutputStep "Settings written to $settingsPath"
 
         # H5: the machine's user secrets override the settings file.
         $secretsPath = Get-PlatformUserSecretsPath
@@ -275,16 +287,20 @@ try {
                 Write-Warning "The user secrets in $secretsPath override these settings of the platform: $($shadowedKeys -join ', '). Remove them from the secrets (dotnet user-secrets remove), or the platform ignores the values from .env."
             }
         }
+        Close-OutputGroup
     }
 
     # Shared-services P12: a platform stack whose platform runs from source and which lists no storefront has no Compose
     # service, and `up` fails with "no service selected".
     $hasComposeServices = $role -cne 'platform' -or $features.Platform -or $features.Frontend
+    # Compose's own output passes on the progress line in a terminal and is shown in full only when a command fails.
     if ($hasComposeServices) {
-        Write-Host 'Starting VC solution...' -ForegroundColor Yellow
-        Invoke-DockerCompose up -d --remove-orphans
-        if ($LASTEXITCODE -ne 0) {
-            Write-ScriptError "docker compose up failed with exit code $LASTEXITCODE."
+        Open-OutputGroup 'Starting the Docker services'
+        $composeOutput = Invoke-NativeQuietly { Invoke-DockerCompose up -d --remove-orphans }
+        $composeExitCode = $LASTEXITCODE
+        if ($composeExitCode -ne 0) {
+            Write-NativeOutput $composeOutput
+            Write-ScriptError "docker compose up failed with exit code $composeExitCode."
             exit 1
         }
     }
@@ -295,18 +311,20 @@ try {
         if ($certificateChanged -and $features.Frontend) { 'vc-frontend' }
     )
     if ($certificateServices.Count -gt 0) {
-        Write-Host 'Restarting the services that serve the renewed development certificate...' -ForegroundColor Yellow
-        Invoke-DockerCompose restart @certificateServices
-        if ($LASTEXITCODE -ne 0) {
-            Write-ScriptError "docker compose restart failed with exit code $LASTEXITCODE."
+        Write-OutputStep "Restarting $($certificateServices -join ' and '), which serve the renewed development certificate"
+        $composeOutput = Invoke-NativeQuietly { Invoke-DockerCompose restart @certificateServices }
+        $composeExitCode = $LASTEXITCODE
+        if ($composeExitCode -ne 0) {
+            Write-NativeOutput $composeOutput
+            Write-ScriptError "docker compose restart failed with exit code $composeExitCode."
             exit 1
         }
     }
     if ($hasComposeServices) {
-        Write-Host '... VC solution started' -ForegroundColor Green
+        Close-OutputGroup
     }
     else {
-        Write-Host 'No Docker service is listed in this stack: nothing to start in Docker.' -ForegroundColor Yellow
+        Write-OutputStep 'No Docker service is listed in this stack: nothing to start in Docker.'
     }
 
     $sourceCommand = $null
@@ -314,13 +332,14 @@ try {
         $sourceCommand = Get-SourcePlatformCommand -Path $platformPath -Kind $platformKind
     }
     if ($platformMode -eq 'source') {
-        Write-Host 'Starting the platform from source...' -ForegroundColor Yellow
+        Open-OutputGroup 'Starting the platform from source'
         # A platform of an earlier run holds the port and runs with the old settings: restart it.
         if (Stop-SourcePlatform -LogDir $sourceLogDir) {
-            Write-Host 'Stopped the platform of the earlier run.' -ForegroundColor Yellow
+            Write-OutputStep 'Stopped the platform of the earlier run.'
         }
         $platformProcessId = Start-SourcePlatform -Command $sourceCommand -LogDir $sourceLogDir
-        Write-Host "... Platform started (pid $platformProcessId, log: $($sourceLogFiles -join ', '))" -ForegroundColor Green
+        Write-OutputStep "Started: pid $platformProcessId, log $($sourceLogFiles -join ', ')"
+        Close-OutputGroup
     }
 
     $serviceUrls = Get-ServiceUrls -EnvValues $stackValues -ComposeFiles $composeFiles
@@ -328,9 +347,6 @@ try {
     $platformUrl = ($serviceUrls | Where-Object { $_.Name -eq 'Platform' }).Url
     $platformPublicUrl = Get-PlatformPublicUrl -EnvValues $stackValues -ComposeFiles $composeFiles
     $platformReady = $false
-    # What went wrong after up. The services keep running either way; a non-interactive run exits 1 on any of them, so an
-    # unattended caller (CI, a cloud routine, a wrapper) does not go on with a stand that is not what it asked for.
-    $failures = [System.Collections.Generic.List[string]]::new()
     # A services stack has no platform ('none'), and a skipped one is the user's.
     if ($platformMode -in 'docker', 'source') {
         $platformLogTail = if ($platformMode -eq 'source') {
@@ -339,7 +355,9 @@ try {
         else {
             { docker compose logs --tail 50 vc-platform-web }
         }
+        Open-OutputGroup 'Waiting for the platform'
         $platformReady = Watch-Url-Up -ApiUrl $platformUrl -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 15 -OnFailureLog $platformLogTail
+        Close-OutputGroup -Failed:(-not $platformReady)
         if (-not $platformReady) {
             Write-Warning "The platform at $platformUrl did not become ready, so the modules check, the sample data and the admin password are skipped. The services keep running; see the platform log."
             $failures.Add('the platform did not become ready')
@@ -356,7 +374,7 @@ try {
             exit 1
         }
 
-        Write-Host 'Checking installed modules...' -ForegroundColor Yellow
+        Open-OutputGroup 'Checking installed modules'
         $modulesCheckArguments = @{ ApiUrl = $platformUrl; Token = $adminToken }
         # The image's modules are the ones of the package manifest vc-build installed them from.
         $manifestPath = Get-PackageManifestPath -SolutionFolder $solutionPath
@@ -365,7 +383,7 @@ try {
             $modulesCheckArguments['ExpectedModuleIds'] = $expectedModuleIds
         }
         else {
-            Write-Host "No package manifest of the platform image's build ($manifestPath), so the modules are not compared with the installed ones. To have them compared, run ./build.ps1." -ForegroundColor Yellow
+            Write-OutputStep "No package manifest of the platform image's build ($manifestPath), so the modules are not compared with the installed ones. To have them compared, run ./build.ps1." -Style Warning
         }
         $global:LASTEXITCODE = 0
         & (Join-Path $PSScriptRoot 'scripts/check-installed-modules.ps1') @modulesCheckArguments
@@ -377,38 +395,39 @@ try {
             Write-ScriptError "The installed modules check failed, so the sample data and the admin password are skipped. The services keep running; see the errors above.$reason"
             exit 1
         }
-        Write-Host '... Installed modules checked' -ForegroundColor Green
+        Close-OutputGroup
 
         if ($installSampleData) {
-            Write-Host 'Setting up sampledata...' -ForegroundColor Yellow
+            Open-OutputGroup 'Installing sample data'
             $global:LASTEXITCODE = 0
             & (Join-Path $PSScriptRoot 'scripts/setup-sampledata.ps1') -ApiUrl $platformUrl -Token $adminToken
-            if ($LASTEXITCODE -ne 0) {
+            $sampleDataFailed = $LASTEXITCODE -ne 0
+            Close-OutputGroup -Failed:$sampleDataFailed
+            if ($sampleDataFailed) {
                 Write-Warning 'Sample data setup failed; the solution is running anyway.'
                 $failures.Add('the sample data setup failed')
-            }
-            else {
-                Write-Host '... Sampledata set up' -ForegroundColor Green
             }
         }
 
         if ($isNonInteractive) {
             # C1: a non-interactive run owns the admin password. After the sample data: its Users section updates admin
             # with the seeded password hash, and the token of the sign-in above still applies the password.
+            Open-OutputGroup 'Applying the admin password'
             $generated = [string]::IsNullOrEmpty($adminPassword)
             if ($generated) {
                 $adminPassword = New-RandomPassword
                 Set-EnvValue -Document $document -Key 'ADMIN_PASSWORD' -Value $adminPassword
                 Write-EnvFile -Document $document -Path $envPath
-                Write-Host 'Generated ADMIN_PASSWORD and saved it in .env.' -ForegroundColor Yellow
+                Write-OutputStep 'Generated ADMIN_PASSWORD and saved it in .env.'
             }
             $applied = [bool](Set-AdminPassword -ApiUrl $platformUrl -Token $adminToken -NewPassword $adminPassword)
             if ($applied) {
-                Write-Host 'Admin password applied from ADMIN_PASSWORD.' -ForegroundColor Green
+                Write-OutputStep 'Applied ADMIN_PASSWORD from .env.'
             }
             else {
                 $failures.Add('ADMIN_PASSWORD was not applied')
             }
+            Close-OutputGroup -Failed:(-not $applied)
             if ($generated -and -not $applied) {
                 Write-Warning 'The ADMIN_PASSWORD just saved in .env is not the platform''s admin password yet; the next start applies it.'
             }
@@ -425,50 +444,47 @@ try {
         }
     }
 
-    Write-Host ''
-    Write-Host 'Services:' -ForegroundColor Cyan
+    Write-OutputStep 'Services:'
     foreach ($service in $serviceUrls) {
         if ($platformMode -eq 'skipped' -and $service.Name -eq 'Platform') {
             # B6: a skipped platform gets its own note below instead of a URL that nothing answers yet.
             continue
         }
         $url = if ($service.Name -eq 'Platform') { $platformPublicUrl } else { $service.Url }
-        Write-Host ('  {0,-14} {1}' -f $service.Name, $url)
+        Write-OutputStep ('  {0,-14} {1}' -f $service.Name, $url)
     }
     if ($stackWarnings.UnresolvedHostname) {
         # S19: the name is this platform's alias and URL; the hosts file is the user's, so the line is only printed.
-        Write-Host ''
-        Write-Host "Add this line to your hosts file (once), so that $platformPublicUrl works from the browser and from the platforms run from source:" -ForegroundColor Yellow
-        Write-Host "  $(Get-HostsLine -Hostnames @($stackWarnings.UnresolvedHostname))"
+        Write-OutputStep "Add this line to your hosts file (once), so that $platformPublicUrl works from the browser and from the platforms run from source:" -Style Warning
+        Write-OutputStep "  $(Get-HostsLine -Hostnames @($stackWarnings.UnresolvedHostname))"
     }
     if ($platformMode -eq 'skipped') {
-        Write-Host ''
         if ($sourceCommand) {
             $commandText = ConvertTo-CommandLine (@($sourceCommand.FilePath) + $sourceCommand.Arguments)
-            Write-Host "The platform is skipped (SKIP_PLATFORM=true). It will listen on $platformUrl. Launch it yourself, or from your IDE:" -ForegroundColor Yellow
-            Write-Host "  working directory: $($sourceCommand.WorkingDirectory)"
-            Write-Host '  environment:       ASPNETCORE_ENVIRONMENT=Development'
-            Write-Host "  command:           $commandText"
+            Write-OutputStep "The platform is skipped (SKIP_PLATFORM=true). It will listen on $platformUrl. Launch it yourself, or from your IDE:"
+            Write-OutputStep "  working directory: $($sourceCommand.WorkingDirectory)"
+            Write-OutputStep '  environment:       ASPNETCORE_ENVIRONMENT=Development'
+            Write-OutputStep "  command:           $commandText"
         }
         else {
-            Write-Host "The platform is skipped (SKIP_PLATFORM=true). Run it yourself, or from your IDE, so that it listens on $platformUrl." -ForegroundColor Yellow
+            Write-OutputStep "The platform is skipped (SKIP_PLATFORM=true). Run it yourself, or from your IDE, so that it listens on $platformUrl."
         }
     }
-    if ($usesDevCertificate -and -not (Test-DevCertificateTrusted)) {
-        Write-Host ''
-        Write-Host (Get-TrustInstructions) -ForegroundColor Yellow
+    # Only for a certificate no trusted root vouches for; the Elasticsearch CA hint goes with it.
+    if ($usesDevCertificate -and -not (Test-DevCertificateTrusted -SolutionFolder $solutionPath)) {
+        Write-OutputStep (Get-TrustInstructions) -Style Warning
         if ($features.Elasticsearch) {
             # In a platform stack es-setup belongs to the services stack: its folder is where Compose finds it.
             $inServicesFolder = if ($role -ceq 'platform') { " (in the services folder, $($servicesInfo.Folder))" } else { '' }
-            Write-Host "Elasticsearch uses its own setup CA. To trust it the same way, copy it out of the setup container first${inServicesFolder}:" -ForegroundColor Yellow
-            Write-Host '     docker compose cp es-setup:/usr/share/elasticsearch/config/certs/ca/ca.crt ./ca.crt' -ForegroundColor Yellow
+            Write-OutputStep "Elasticsearch uses its own setup CA. To trust it the same way, copy it out of the setup container first${inServicesFolder}:" -Style Warning
+            Write-OutputStep '     docker compose cp es-setup:/usr/share/elasticsearch/config/certs/ca/ca.crt ./ca.crt' -Style Warning
         }
     }
     if ($isNonInteractive -and $failures.Count -gt 0) {
-        Write-Host ''
         Write-ScriptError "The non-interactive run failed: $($failures -join '; '). The services keep running; see the warnings above."
         exit 1
     }
+    $runCompleted = $true
     $global:LASTEXITCODE = 0
 }
 catch {
@@ -479,5 +495,7 @@ finally {
     if ($registryLock) {
         $registryLock.Dispose()
     }
+    $result = if (-not $runCompleted) { 'Failed' } elseif ($failures.Count -gt 0) { 'Warnings' } else { 'Done' }
+    Stop-OutputReport $result
     Pop-Location
 }

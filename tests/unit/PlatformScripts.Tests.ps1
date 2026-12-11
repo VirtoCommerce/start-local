@@ -101,6 +101,15 @@ Describe 'check-installed-modules.ps1' -Tag 'Unit' {
         $output | Should -Match 'Modules installed: 2 \(2 expected\)'
     }
 
+    It 'names the installed modules that are not expected in the one summary line' {
+        $global:CheckModulesSystemInfo = ConvertTo-SystemInfoReply 'VirtoCommerce.Core', 'VirtoCommerce.Catalog', 'Custom.FromUi', 'Another.Extra'
+
+        $output = & $script:CheckModulesScript -ApiUrl 'https://localhost:8090' -Token 'token' -ExpectedModuleIds 'virtocommerce.core', 'VirtoCommerce.Catalog' 6>&1 | Out-String
+
+        $LASTEXITCODE | Should -Be 0
+        $output.Trim() | Should -BeExactly '➤ Modules installed: 4 (2 expected; not expected: Another.Extra, Custom.FromUi)'
+    }
+
     It 'passes with a single installed module: there is no minimum count' {
         $global:CheckModulesSystemInfo = ConvertTo-SystemInfoReply 'VirtoCommerce.Core'
 
@@ -110,12 +119,11 @@ Describe 'check-installed-modules.ps1' -Tag 'Unit' {
         $output | Should -Match 'Modules installed: 1'
     }
 
-    It 'lists the installed modules, reads systeminfo with the bearer token and errors anonymously, and never the modules catalog' {
+    It 'prints one summary line, not a line per module; reads systeminfo with the bearer token and errors anonymously, and never the modules catalog' {
         $output = & $script:CheckModulesScript -ApiUrl 'https://localhost:8090' -Token 'token' 6>&1 | Out-String
 
         $LASTEXITCODE | Should -Be 0
-        $output | Should -Match 'VirtoCommerce.Catalog version 3.800.0 is installed'
-        $output | Should -Match 'Modules installed: 2'
+        $output.Trim() | Should -BeExactly '➤ Modules installed: 2'
         Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
             $SkipCertificateCheck -and "$Uri" -ceq 'https://localhost:8090/api/platform/diagnostics/systeminfo' -and $Headers.Authorization -ceq 'Bearer token'
         }

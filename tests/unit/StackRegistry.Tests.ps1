@@ -718,7 +718,7 @@ Describe 'Open-StackRegistryLock' -Tag 'Unit' {
 
     # A holder runs the preflight and the certificate export (P15): the default budget covers them, and says it waits.
     It 'retries for about 30 seconds by default, saying once that it waits for another start' {
-        Mock Write-Host { }
+        Mock Write-OutputStep { }
         $held = Open-StackRegistryLock -ServicesFolder $script:ServicesFolder
         try {
             { Open-StackRegistryLock -ServicesFolder $script:ServicesFolder } | Should -Throw -ExpectedMessage "another start is registering a stack in $($script:ServicesFolder); try again"
@@ -728,16 +728,16 @@ Describe 'Open-StackRegistryLock' -Tag 'Unit' {
         }
 
         Should -Invoke Start-Sleep -Times 119 -Exactly -ParameterFilter { $Milliseconds -eq 250 }
-        Should -Invoke Write-Host -Times 1 -Exactly
-        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { "$Object" -ceq "Waiting for another start to finish registering a stack in $($script:ServicesFolder)..." }
+        Should -Invoke Write-OutputStep -Times 1 -Exactly
+        Should -Invoke Write-OutputStep -Times 1 -Exactly -ParameterFilter { $Text -ceq "Waiting for another start to finish registering a stack in $($script:ServicesFolder)..." }
     }
 
     It 'says nothing when the lock is free' {
-        Mock Write-Host { }
+        Mock Write-OutputStep { }
 
         (Open-StackRegistryLock -ServicesFolder $script:ServicesFolder).Dispose()
 
-        Should -Invoke Write-Host -Times 0
+        Should -Invoke Write-OutputStep -Times 0
     }
 
     It 'keeps the cause of the last attempt when another start still holds the lock' {
