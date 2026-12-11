@@ -85,6 +85,7 @@ Legend: **FIX** = proposed fix · **DEFER** = no change, reason given · **NONE*
 [silent#1 — severity overstated: medium]
 - Evidence: vc-platform DiagnosticsController.GetModulesErrors replaces details unless Development; platform.yml sets no ASPNETCORE_ENVIRONMENT → Production. The failure and module id are still reported; only the reason is hidden. New (endpoint switch 363ef2e).
 - Fix: when failures exist and `environmentName -ne 'Development'`, print a pointer to `docker compose logs vc-platform-web` (or the log tail start already has).
+- **Resolved 2026-12-11 by merging upstream dev (VCST-7103):** docker-compose/platform.yml now sets `ASPNETCORE_ENVIRONMENT=Development`, so the details are no longer redacted and the pointer is not needed.
 
 ### F7 — What counts as a variable in a password · FIX
 [commen#2, type-d#4, pr-tes#8, type-d#5, pr-tes#1]

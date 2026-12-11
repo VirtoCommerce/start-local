@@ -40,6 +40,12 @@ Describe 'SettingsFile' -Tag 'Unit' {
                 'ConnectionStrings:VirtoCommerce'         = 'User ID=postgres;Password=pg1;Host=vc-db;Port=5432;Database=VirtoCommerce3'
                 'VirtoCommerce:AllowInsecureHttp'         = 'true'
                 'VirtoCommerce:Hangfire:JobStorageType'   = 'Memory'
+                'Serilog:MinimumLevel:Default'            = 'Information'
+                'Serilog:MinimumLevel:Override:Microsoft.AspNetCore' = 'Warning'
+                'Serilog:MinimumLevel:Override:Microsoft.AspNetCore.SignalR' = 'Warning'
+                'Serilog:MinimumLevel:Override:Microsoft.AspNetCore.Http.Connections' = 'Warning'
+                'Serilog:MinimumLevel:Override:Microsoft.EntityFrameworkCore.Database.Command' = 'Warning'
+                'Serilog:MinimumLevel:Override:System.Net.Http.HttpClient' = 'Warning'
                 'Assets:FileSystem:PublicUrl'             = 'http://localhost:8090/assets/'
                 'Content:FileSystem:PublicUrl'            = 'http://localhost:8090/cms-content/'
                 'Search:Provider'                         = 'ElasticSearch8'
@@ -287,6 +293,8 @@ Describe 'SettingsFile' -Tag 'Unit' {
             $parsed.ConnectionStrings.VirtoCommerce | Should -Be $flat['ConnectionStrings:VirtoCommerce']
             $parsed.ConnectionStrings.RedisConnectionString | Should -Be $flat['ConnectionStrings:RedisConnectionString']
             $parsed.VirtoCommerce.Hangfire.JobStorageType | Should -Be 'Memory'
+            # A dotted category stays one key: only the colon nests.
+            $parsed.Serilog.MinimumLevel.Override.'Microsoft.AspNetCore' | Should -Be 'Warning'
             $parsed.Search.ElasticSearch8.CertificateFingerprint | Should -Be 'abc123'
             $parsed.Kestrel.Endpoints.Main.Url | Should -Be 'https://127.0.0.1:8090'
             $parsed.DatabaseProvider | Should -Be 'PostgreSql'
@@ -330,7 +338,7 @@ Describe 'SettingsFile' -Tag 'Unit' {
 
     Context 'key ownership lists' {
         It 'lists the container-only keys' {
-            Get-ContainerOnlyKeys | Should -Be @('ASPNETCORE_URLS', 'Kestrel:Certificates:Default:Path', 'Kestrel:Certificates:Default:KeyPath', 'SSL_CERT_DIR')
+            Get-ContainerOnlyKeys | Should -Be @('ASPNETCORE_ENVIRONMENT', 'ASPNETCORE_URLS', 'Kestrel:Certificates:Default:Path', 'Kestrel:Certificates:Default:KeyPath', 'SSL_CERT_DIR')
         }
     }
 }

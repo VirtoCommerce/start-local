@@ -112,6 +112,13 @@ function Get-PlatformSettings {
     $settings = Get-DbSettings -Provider $features.Provider -EnvValues $EnvValues -Topology $Topology
     $settings['VirtoCommerce:AllowInsecureHttp'] = if ($features.Https) { 'false' } else { 'true' }
     $settings['VirtoCommerce:Hangfire:JobStorageType'] = 'Memory'
+    # Same log levels on every platform version, as docker-compose/platform.yml: ASP.NET Core template levels, no SQL or
+    # HttpClient entries. Platforms before VCST-7103 log Verbose in Development, SignalR and Http.Connections included.
+    $settings['Serilog:MinimumLevel:Default'] = 'Information'
+    foreach ($category in 'Microsoft.AspNetCore', 'Microsoft.AspNetCore.SignalR', 'Microsoft.AspNetCore.Http.Connections',
+        'Microsoft.EntityFrameworkCore.Database.Command', 'System.Net.Http.HttpClient') {
+        $settings["Serilog:MinimumLevel:Override:$category"] = 'Warning'
+    }
     $settings['Assets:FileSystem:PublicUrl'] = "${scheme}://${publicHost}:$platformPort/assets/"
     $settings['Content:FileSystem:PublicUrl'] = "${scheme}://${publicHost}:$platformPort/cms-content/"
 
@@ -274,9 +281,10 @@ function Get-ShadowedKeys {
 
 function Get-ContainerOnlyKeys {
     # Compose keys of the Docker platform that the source platform's settings never carry.
+    # ASPNETCORE_ENVIRONMENT picks the appsettings file, so it can't come from one: Start-SourcePlatform sets it on the process.
     [CmdletBinding()]
     [OutputType([string[]])]
     param()
 
-    [string[]]@('ASPNETCORE_URLS', 'Kestrel:Certificates:Default:Path', 'Kestrel:Certificates:Default:KeyPath', 'SSL_CERT_DIR')
+    [string[]]@('ASPNETCORE_ENVIRONMENT', 'ASPNETCORE_URLS', 'Kestrel:Certificates:Default:Path', 'Kestrel:Certificates:Default:KeyPath', 'SSL_CERT_DIR')
 }

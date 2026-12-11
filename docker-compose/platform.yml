@@ -6,7 +6,17 @@ services:
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PLATFORM_PORT}:${PLATFORM_PORT}"
     environment:
+      # Local developer defaults from appsettings.Development.json (the platform runs as Production otherwise)
+      - ASPNETCORE_ENVIRONMENT=Development
       - ASPNETCORE_URLS=http://+:${PLATFORM_PORT}
+      # Same log levels on every platform version: ASP.NET Core template levels, no SQL or HttpClient entries.
+      # Platforms before VCST-7103 log Verbose in Development. A platform run from source gets the same (Get-PlatformSettings).
+      - Serilog__MinimumLevel__Default=Information
+      - Serilog__MinimumLevel__Override__Microsoft.AspNetCore=Warning
+      - Serilog__MinimumLevel__Override__Microsoft.AspNetCore.SignalR=Warning
+      - Serilog__MinimumLevel__Override__Microsoft.AspNetCore.Http.Connections=Warning
+      - Serilog__MinimumLevel__Override__Microsoft.EntityFrameworkCore.Database.Command=Warning
+      - Serilog__MinimumLevel__Override__System.Net.Http.HttpClient=Warning
       - VirtoCommerce__AllowInsecureHttp=true
       - VirtoCommerce__Hangfire__JobStorageType=Memory
       - Assets__FileSystem__PublicUrl=http://localhost:${PLATFORM_PORT}/assets/

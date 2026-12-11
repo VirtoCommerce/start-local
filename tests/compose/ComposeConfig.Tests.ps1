@@ -211,6 +211,14 @@ Describe 'Compose config' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             }
         }
 
+        It 'the platform runs as Development, as a platform run from source does' {
+            if (-not $Platform) {
+                return
+            }
+            # Its log levels are checked against the source platform's in SettingsDrift.Tests.ps1.
+            $script:config.services.'vc-platform-web'.environment.ASPNETCORE_ENVIRONMENT | Should -Be 'Development'
+        }
+
         It 'the platform serves HTTP in HTTP mode and TLS with the dev certificate in HTTPS mode' {
             if (-not $Platform) {
                 return
