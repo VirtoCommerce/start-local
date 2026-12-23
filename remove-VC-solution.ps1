@@ -43,7 +43,8 @@ $projectVolumes = @(
     "virto_cms-content-data",
     "virto_modules-data",
     "virto_esdata01",
-    "virto_redisdata"
+    "virto_redisdata",
+    "virto_mailpitdata"
 )
 foreach ($fullVolName in $projectVolumes) {
     docker volume inspect $fullVolName *> $null

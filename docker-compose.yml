@@ -85,6 +85,31 @@ services:
       timeout: 10s
       retries: 120
 
+  # Test mailbox: catches every e-mail the platform sends and never delivers it.
+  # Web UI and REST API on MAILPIT_PORT (http://localhost:8025), SMTP on MAILPIT_SMTP_PORT for a platform run outside Docker.
+  # No authentication: both ports are published on 127.0.0.1 only.
+  mailpit:
+    image: axllent/mailpit:${MAILPIT_VERSION:-v1.35.1}
+    ports:
+      - "127.0.0.1:${MAILPIT_PORT:-8025}:8025"
+      - "127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025"
+    environment:
+      - MP_DATABASE=/data/mailpit.db
+      - MP_MAX_MESSAGES=5000
+      # The platform always authenticates over plain SMTP: accept any login without TLS.
+      - MP_SMTP_AUTH_ACCEPT_ANY=true
+      - MP_SMTP_AUTH_ALLOW_INSECURE=true
+    volumes:
+      - mailpitdata:/data
+    networks:
+      - virto
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
   vc-frontend:
     depends_on:
       - vc-platform-web
@@ -118,9 +143,19 @@ services:
       - Search:ElasticSearch8:User=elastic
       - Search:ElasticSearch8:Key=${ELASTIC_PASSWORD:-v!rto_Labs!}
       - Search:ElasticSearch8:EnableCompatibilityMode=true
+      # All notifications go to the Mailpit test mailbox
+      - Notifications:Gateway=Smtp
+      - Notifications:DefaultSender=noreply@virtolocal.test
+      - Notifications:Smtp:SmtpServer=mailpit
+      - Notifications:Smtp:Port=1025
+      - Notifications:Smtp:Login=virtolocal
+      - Notifications:Smtp:Password=virtolocal
+      - Notifications:Smtp:ForceSslTls=false
+      - Notifications:Smtp:AllowInsecureConnection=true
     depends_on:
       - es
       - redis
+      - mailpit
     volumes:
       - cms-content-volume:/opt/virtocommerce/platform/wwwroot/cms-content
       - modules-volume:/opt/virtocommerce/platform/modules
@@ -138,6 +173,9 @@ volumes:
     driver: local
   redisdata:
     name: virto_redisdata
+    driver: local
+  mailpitdata:
+    name: virto_mailpitdata
     driver: local
 
 networks:

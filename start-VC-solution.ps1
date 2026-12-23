@@ -85,7 +85,7 @@ foreach ($envLine in $envContent) {
 }
 
 # Collect shared ports (non-DB) + the active DB port
-$sharedPortVars = @("PLATFORM_PORT", "ES_PORT", "KIBANA_PORT", "REDIS_PORT", "FRONTEND_PORT")
+$sharedPortVars = @("PLATFORM_PORT", "ES_PORT", "KIBANA_PORT", "REDIS_PORT", "FRONTEND_PORT", "MAILPIT_PORT", "MAILPIT_SMTP_PORT")
 $allPortVars = $sharedPortVars + @($dbPortVar)
 
 $requiredPorts = @()
@@ -133,3 +133,19 @@ else {
     Invoke-Expression "./$scriptsDir/setup-sampledata.ps1 -ApiUrl $platformApiUrl -Verbose -Debug"
     Write-Host "... Sampledata set up" -ForegroundColor Green
 }
+
+function Get-EnvPort {
+    param([string]$Name, [string]$Default)
+    if ($envValues.ContainsKey($Name)) { return $envValues[$Name] }
+    return $Default
+}
+
+$frontendPort = Get-EnvPort -Name "FRONTEND_PORT" -Default "80"
+$frontendUrl = if ($frontendPort -eq "80") { "http://localhost" } else { "http://localhost:$frontendPort" }
+
+Write-Host ""
+Write-Host "Virto Commerce is running:" -ForegroundColor Green
+Write-Host "  Frontend:          $frontendUrl"
+Write-Host "  Platform:          $platformApiUrl"
+Write-Host "  Kibana:            http://localhost:$(Get-EnvPort -Name 'KIBANA_PORT' -Default '5601')"
+Write-Host "  Mailpit (e-mails): http://localhost:$(Get-EnvPort -Name 'MAILPIT_PORT' -Default '8025')"
