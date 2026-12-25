@@ -5,6 +5,10 @@ param (
     [string]$elasticsearchVersion = "8.18.0",
     [string]$branch = "dev"
 )
+
+# Stop at the first failed step (for example, a file that was not downloaded) instead of continuing without it.
+$ErrorActionPreference = "Stop"
+
 function New-Folder($folder) {
     try {
         $folder = Resolve-Path $folder -ErrorAction Stop
@@ -76,6 +80,9 @@ ELASTIC_PASSWORD=$(New-RandomPassword)
 KIBANA_PASSWORD=$(New-RandomPassword)
 REDIS_PORT=6379
 FRONTEND_PORT=80
+MAILPIT_VERSION=v1.35.1
+MAILPIT_PORT=8025
+MAILPIT_SMTP_PORT=1025
 ES_CLUSTER_NAME=elasticsearch
 ES_LICENSE=basic
 ES_MEM_LIMIT=1g
@@ -194,6 +201,9 @@ if ($proceed -eq "" -or $proceed -eq "y" -or $proceed -eq "Y") {
         $buildArgs.customFrontendUrl  = $customFrontendUrl
     }
     & "./$targetFolder/build-VC-solution.ps1" @buildArgs
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
 }
 else {
     Write-Host "Build process skipped. You can run it manually later using: ./$targetFolder/build-VC-solution.ps1" -ForegroundColor Yellow

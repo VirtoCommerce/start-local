@@ -7,6 +7,7 @@ Set up a complete Virto Commerce environment on your local machine with a single
 - Redis
 - Elasticsearch
 - Kibana
+- Mailpit (test mailbox for e-mails the platform sends)
 
 > [!IMPORTANT]
 > This setup is for local development and testing only. Not for production use!
@@ -59,7 +60,7 @@ After the build completes and the solution starts, you'll be prompted to install
 
 You can also control sample data installation via parameter when running scripts directly:
 - `.\build-VC-solution.ps1 -skipSampleData $true` — build and start without installing sample data (default: `$false`, sample data is installed)
-- `.\start-VC-solution.ps1 -skipSampleData $false` — re-run the start step **and** install sample data. Direct `start-VC-solution.ps1` invocations default to **skipping** sample data, since `start` is most commonly used to restart an existing install that already has data.
+- `.\start-VC-solution.ps1 -skipSampleData $false` — re-run the start step **and** install sample data. If the solution is running, run `stop-VC-solution.ps1` first. Direct `start-VC-solution.ps1` invocations default to **skipping** sample data, since `start` is most commonly used to restart an existing install that already has data.
 
 ### Created Files and Folders
 
@@ -81,6 +82,9 @@ You have three options for installing Virto Commerce: the latest stable release,
 After running the script:
 * **Virto Commerce Frontend** will be running at http://localhost:80
 * **Virto Commerce Backed** will be running at http://localhost:8090
+* **Mailpit** (all e-mails the platform sends) will be running at http://localhost:8025
+
+`start-VC-solution.ps1` prints these addresses, plus Kibana, when it finishes.
 
 ### Initial Configuration
 1. Open the **Virto Commerce Backend** and sign in using the default credentials:
@@ -122,6 +126,7 @@ Custom-mode examples:
 - Redis
 - Elasticsearch
 - Kibana
+- Mailpit
 
 `start-VC-solution.ps1` accepts a `skipSampleData` parameter. When invoked directly (not via `build-VC-solution.ps1`), it defaults to `$true` — sample data is **not** installed on a bare `start` run. Pass `-skipSampleData $false` if you want to install sample data on a direct start.
 
@@ -156,6 +161,9 @@ ELASTIC_PASSWORD=$(New-RandomPassword)
 KIBANA_PASSWORD=$(New-RandomPassword)
 REDIS_PORT=6379
 FRONTEND_PORT=80
+MAILPIT_VERSION=v1.35.1
+MAILPIT_PORT=8025
+MAILPIT_SMTP_PORT=1025
 ES_CLUSTER_NAME=elasticsearch
 ES_LICENSE=basic
 ES_MEM_LIMIT=1g
@@ -163,6 +171,37 @@ ES_MEM_LIMIT=1g
 
 > [!IMPORTANT]
 > After changing the `.env` file, restart the services using `stop-VC-solution.ps1` and `start-VC-solution.ps1`
+
+`.env` files created before Mailpit was added work as they are: compose uses the default Mailpit version and ports.
+
+### 📧 Test E-mails (Mailpit)
+The platform sends every notification (registration and e-mail verification, password reset, invitations, order notifications, MFA codes) to [Mailpit](https://github.com/axllent/mailpit). Mailpit is a test mailbox: it accepts all messages and never delivers them to real recipients.
+
+- **Web UI:** http://localhost:8025 (`MAILPIT_PORT`)
+- **SMTP:** `mailpit:1025` inside Docker. From the host, use `localhost:1025` (`MAILPIT_SMTP_PORT`), for example to point a platform you run from an IDE at the same mailbox.
+- **Platform settings:** the `Notifications:*` variables of `vc-platform-web` in `docker-compose.yml`. The login and password are placeholders, because Mailpit accepts any credentials.
+- Messages are kept in the `virto_mailpitdata` volume (latest 5000) and survive `stop`/`start`. `remove-VC-solution.ps1` deletes them.
+
+The REST API lets tests, scripts and AI agents read the messages:
+
+```powershell
+# Find messages by recipient and subject
+Invoke-RestMethod 'http://127.0.0.1:8025/api/v1/search?query=to:"user@example.com" subject:"password"'
+
+# Read one message: HTML, Text, headers, attachments
+Invoke-RestMethod 'http://127.0.0.1:8025/api/v1/message/<ID>'
+
+# Delete all messages
+Invoke-RestMethod -Method Delete 'http://127.0.0.1:8025/api/v1/messages'
+```
+
+See the [Mailpit API documentation](https://mailpit.axllent.org/docs/api-v1/) for the full list of endpoints.
+
+> [!NOTE]
+> Mailpit has no authentication. Its ports are published on `127.0.0.1` only, so they are not reachable from other machines.
+
+> [!NOTE]
+> Storefront password reset e-mails are not sent while the store has no URL: the request still reports success. The `B2B-store` store from the sample data has no URL. To receive these e-mails, open the store in the Virto Commerce Backend and set both its URL and secure URL to the frontend address, for example `http://localhost`.
 
 
 ## ⬆️ Upgrading from an earlier install
@@ -227,7 +266,7 @@ To fully uninstall and erase all data:
 > This permanently destroys all data.
 
 > [!WARNING]  
-> Database (PostgreSQL, MySQL, or SQL Server), Redis, Elasticsearch, and Kibana base images remain installed.
+> Database (PostgreSQL, MySQL, or SQL Server), Redis, Elasticsearch, Kibana, and Mailpit base images remain installed.
 
 ## 🧪 Advanced / Testing
 

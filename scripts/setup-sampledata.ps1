@@ -10,6 +10,18 @@ $ErrorActionPreference = "Stop"
 
 . "$PSScriptRoot/auth-helper.ps1"
 
+# Sample data is imported only once. This request needs no login, so it works after a password change.
+try {
+    $sampleDataState = Invoke-RestMethod "$ApiUrl/api/platform/sampledata/state" -SkipCertificateCheck
+}
+catch {
+    $sampleDataState = $null
+}
+if ("$sampleDataState" -in "Processing", "Completed", "1", "2") {
+    Write-Host "Sample data has already been imported (or its import has started), nothing to install." -ForegroundColor Yellow
+    exit 0
+}
+
 $sdStateUrl = "$ApiUrl/api/platform/pushnotifications"
 if ([string]::IsNullOrWhiteSpace($SampleDataSrc)) {
     $sdInstallUrl = "$ApiUrl/api/platform/sampledata/autoinstall"
@@ -21,7 +33,7 @@ $appAuthUrl = "$ApiUrl/connect/token"
 
 $authToken = Get-AuthToken $appAuthUrl $Username $Password
 if ([string]::IsNullOrWhiteSpace($authToken)) {
-    Write-Host "Error: auth token is empty after Get-AuthToken." -ForegroundColor Red
+    Write-Host "Error: Sample data cannot be installed without a login. Install it in the Virto Commerce Backend instead." -ForegroundColor Red
     exit 1
 }
 
@@ -39,6 +51,10 @@ catch {
 Write-Output $installResult
 
 $notificationId = $installResult.id
+if ([string]::IsNullOrWhiteSpace($notificationId)) {
+    Write-Host "The platform has no sample data to install." -ForegroundColor Yellow
+    exit 0
+}
 $NotificationStateJson = @"
      {"Ids":["$notificationId"],"start":0, "count": 1}
 "@
@@ -74,3 +90,6 @@ if ([string]::IsNullOrEmpty($notify.finished)) {
     exit 1
 }
 Write-Host "`e[32mSample data installation complete."
+
+# start-VC-solution.ps1 checks the exit code
+exit 0

@@ -7,6 +7,9 @@ param (
     [bool]$skipSampleData = $false
 )
 
+# Stop at the first failed step (for example, a file that was not downloaded) instead of continuing without it.
+$ErrorActionPreference = "Stop"
+
 function New-Folder($folder) {
     try {
         $folder = Resolve-Path $folder -ErrorAction Stop
@@ -155,6 +158,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "... Backend Docker image built successfully" -ForegroundColor Green
 
+# start-VC-solution.ps1 reads it to check the modules of a custom build less strictly
+Set-Content -Path (Join-Path $backendDir "solution-version.txt") -Value $vcSolutionVersion
+
 #remove publish folder
 Write-Host "Removing publish folder..." -ForegroundColor Yellow
 if (Test-Path -Path $backendDir/publish) {
@@ -167,6 +173,10 @@ Write-Host "Downloading and extracting frontend files..." -ForegroundColor Yello
 $frontendDir = Join-Path $targetFolder "frontend"
 New-Folder $frontendDir
 Invoke-WebRequest -Uri $frontendZipUrl -OutFile $frontendDir/frontend.zip
+# Left over if a previous build failed
+if (Test-Path -Path $frontendDir/artifact) {
+    Remove-Item -Recurse -Force $frontendDir/artifact
+}
 Expand-Archive -Path $frontendDir/frontend.zip -DestinationPath $frontendDir/artifact
 Remove-Item -Path $frontendDir/frontend.zip -Force
 Write-Host "... Frontend files downloaded and extracted" -ForegroundColor Green
@@ -186,7 +196,10 @@ Remove-Item -Recurse -Force $frontendDir/artifact
 $proceed = Read-Host "Do you want to proceed with running the VirtoCommerce solution? (Y/n)"
 if ($proceed -eq "" -or $proceed -eq "y" -or $proceed -eq "Y") {
     Write-Host "Starting run process..." -ForegroundColor Yellow
-    Invoke-Expression "./$targetFolder/start-VC-solution.ps1 -skipSampleData `$$skipSampleData"
+    & "./$targetFolder/start-VC-solution.ps1" -skipSampleData $skipSampleData
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
 }
 else {
     Write-Host "Run process skipped. You can run it manually later using: ./$targetFolder/start-VC-solution.ps1" -ForegroundColor Yellow
