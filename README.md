@@ -60,7 +60,7 @@ After the build completes and the solution starts, you'll be prompted to install
 
 You can also control sample data installation via parameter when running scripts directly:
 - `.\build-VC-solution.ps1 -skipSampleData $true` — build and start without installing sample data (default: `$false`, sample data is installed)
-- `.\start-VC-solution.ps1 -skipSampleData $false` — re-run the start step **and** install sample data. Direct `start-VC-solution.ps1` invocations default to **skipping** sample data, since `start` is most commonly used to restart an existing install that already has data.
+- `.\start-VC-solution.ps1 -skipSampleData $false` — re-run the start step **and** install sample data. If the solution is running, run `stop-VC-solution.ps1` first. Direct `start-VC-solution.ps1` invocations default to **skipping** sample data, since `start` is most commonly used to restart an existing install that already has data.
 
 ### Created Files and Folders
 

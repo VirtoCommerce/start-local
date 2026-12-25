@@ -53,10 +53,15 @@ function Get-PortBindError {
     }
 }
 
+$startCommand = "./$solutionFolder/start-VC-solution.ps1"
+if (-not $skipSampleData) {
+    $startCommand += ' -skipSampleData $false'
+}
+
 # A direct start skips sample data by default, so remind how to install it on the next attempt.
 function Write-RestartHint {
     if (-not $skipSampleData) {
-        Write-Host "Sample data was not installed. After changing the port, run: ./$solutionFolder/start-VC-solution.ps1 -skipSampleData `$false" -ForegroundColor Yellow
+        Write-Host "Sample data was not installed. After changing the port, run: $startCommand" -ForegroundColor Yellow
     }
 }
 
@@ -68,7 +73,7 @@ function Exit-WithFailedStep {
     Write-Host "The containers are still running. Review the platform log: docker logs $platformContainer" -ForegroundColor Yellow
     Write-Host "To try again, run:" -ForegroundColor Yellow
     Write-Host "  ./$solutionFolder/stop-VC-solution.ps1" -ForegroundColor Yellow
-    Write-Host "  ./$solutionFolder/start-VC-solution.ps1$(if (-not $skipSampleData) { ' -skipSampleData $false' })" -ForegroundColor Yellow
+    Write-Host "  $startCommand" -ForegroundColor Yellow
     exit 1
 }
 
@@ -81,18 +86,33 @@ if (-not (Test-Path -Path $dockerComposePath)) {
 
 . "$scriptsDir/docker-compose-helper.ps1"
 
-# Read DB_PROVIDER from .env
 $envFile = Join-Path $solutionFolder ".env"
 if (-not (Test-Path -Path $envFile)) {
     Write-Host "Error: .env file not found: $envFile" -ForegroundColor Red
     exit 1
 }
-$dbProviderLine = Get-Content $envFile | Select-String -Pattern "^DB_PROVIDER=" | Select-Object -First 1
-if (-not $dbProviderLine) {
+
+# Parse .env into a hashtable the way compose reads it: without surrounding quotes and inline comments.
+$envValues = @{}
+foreach ($envLine in Get-Content $envFile) {
+    if ($envLine -match '^\s*([^#=\s][^=]*)=(.*)$') {
+        $envName = $matches[1].Trim()
+        $envValue = $matches[2].Trim()
+        if ($envValue -match '^(["''])(.*?)\1') {
+            $envValue = $matches[2]
+        }
+        else {
+            $envValue = $envValue -replace '(^|\s+)#.*$'
+        }
+        $envValues[$envName] = $envValue
+    }
+}
+
+if (-not $envValues["DB_PROVIDER"]) {
     Write-Host "Error: DB_PROVIDER is not set in $envFile" -ForegroundColor Red
     exit 1
 }
-$dbProvider = $dbProviderLine.Line.Split('=', 2)[1].Trim().ToLower()
+$dbProvider = $envValues["DB_PROVIDER"].ToLower()
 $validProviders = @("postgres", "mysql", "sqlserver")
 if ($dbProvider -notin $validProviders) {
     Write-Host "Error: Invalid DB_PROVIDER '$dbProvider' in .env file. Must be one of: $($validProviders -join ', ')" -ForegroundColor Red
@@ -116,16 +136,6 @@ $dbPorts = @{
 $dbPort = $dbPorts[$dbProvider]
 
 Write-Host "Checking required ports..." -ForegroundColor Yellow
-$envContent = Get-Content $envFile
-
-# Parse .env into a hashtable once — reused for port checks and URL building.
-$envValues = @{}
-foreach ($envLine in $envContent) {
-    if ($envLine -match '^\s*([^#=\s][^=]*)=(.*)$') {
-        $envValues[$matches[1].Trim()] = $matches[2].Trim()
-    }
-}
-
 # Published ports with the same defaults as in the compose files; values from .env take precedence.
 $ports = [ordered]@{
     PLATFORM_PORT     = "8090"
@@ -177,8 +187,11 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "... VC solution started" -ForegroundColor Green
 
 Write-Host "Checking installed modules..." -ForegroundColor Yellow
+# Written by build-VC-solution.ps1
+$solutionVersionPath = "$solutionFolder/backend/solution-version.txt"
+$customBuild = (Test-Path -Path $solutionVersionPath) -and (Get-Content $solutionVersionPath -TotalCount 1) -eq "custom"
 $platformContainer = "$($solutionFolder.ToLower())-vc-platform-web-1"
-Invoke-Expression "./$scriptsDir/check-installed-modules.ps1 -ApiUrl $platformApiUrl -ContainerId '$platformContainer' -watchUrlScriptPath $scriptsDir/watch-url-up.ps1"
+& "./$scriptsDir/check-installed-modules.ps1" -ApiUrl $platformApiUrl -ContainerId $platformContainer -watchUrlScriptPath "$scriptsDir/watch-url-up.ps1" -CustomBuild:$customBuild
 if ($LASTEXITCODE -ne 0) {
     Exit-WithFailedStep "The platform is not available or its modules are not installed correctly"
 }
@@ -189,7 +202,7 @@ if ($skipSampleData) {
 }
 else {
     Write-Host "Setting up sampledata..." -ForegroundColor Yellow
-    Invoke-Expression "./$scriptsDir/setup-sampledata.ps1 -ApiUrl $platformApiUrl -Verbose -Debug"
+    & "./$scriptsDir/setup-sampledata.ps1" -ApiUrl $platformApiUrl -Verbose -Debug
     if ($LASTEXITCODE -ne 0) {
         Exit-WithFailedStep "Sample data was not installed"
     }

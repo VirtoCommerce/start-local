@@ -158,6 +158,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "... Backend Docker image built successfully" -ForegroundColor Green
 
+# start-VC-solution.ps1 reads it to check the modules of a custom build less strictly
+Set-Content -Path (Join-Path $backendDir "solution-version.txt") -Value $vcSolutionVersion
+
 #remove publish folder
 Write-Host "Removing publish folder..." -ForegroundColor Yellow
 if (Test-Path -Path $backendDir/publish) {
@@ -193,7 +196,7 @@ Remove-Item -Recurse -Force $frontendDir/artifact
 $proceed = Read-Host "Do you want to proceed with running the VirtoCommerce solution? (Y/n)"
 if ($proceed -eq "" -or $proceed -eq "y" -or $proceed -eq "Y") {
     Write-Host "Starting run process..." -ForegroundColor Yellow
-    Invoke-Expression "./$targetFolder/start-VC-solution.ps1 -skipSampleData `$$skipSampleData"
+    & "./$targetFolder/start-VC-solution.ps1" -skipSampleData $skipSampleData
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
