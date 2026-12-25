@@ -86,8 +86,7 @@ services:
       retries: 120
 
   # Test mailbox: catches every e-mail the platform sends and never delivers it.
-  # Web UI and REST API on MAILPIT_PORT (http://localhost:8025), SMTP on MAILPIT_SMTP_PORT for a platform run outside Docker.
-  # No authentication: both ports are published on 127.0.0.1 only.
+  # No authentication, so both ports are published on 127.0.0.1 only.
   mailpit:
     image: axllent/mailpit:${MAILPIT_VERSION:-v1.35.1}
     ports:
@@ -104,11 +103,6 @@ services:
     networks:
       - virto
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "/mailpit", "readyz"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
 
   vc-frontend:
     depends_on:

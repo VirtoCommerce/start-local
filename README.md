@@ -179,26 +179,29 @@ The platform sends every notification (registration and e-mail verification, pas
 
 - **Web UI:** http://localhost:8025 (`MAILPIT_PORT`)
 - **SMTP:** `mailpit:1025` inside Docker. From the host, use `localhost:1025` (`MAILPIT_SMTP_PORT`), for example to point a platform you run from an IDE at the same mailbox.
-- **Platform settings** (set in `docker-compose.yml`): `Notifications:Gateway=Smtp`, `Notifications:Smtp:SmtpServer=mailpit`, `Notifications:Smtp:Port=1025`, `Notifications:Smtp:AllowInsecureConnection=true`. The login and password are placeholders, because Mailpit accepts any credentials.
+- **Platform settings:** the `Notifications:*` variables of `vc-platform-web` in `docker-compose.yml`. The login and password are placeholders, because Mailpit accepts any credentials.
 - Messages are kept in the `virto_mailpitdata` volume (latest 5000) and survive `stop`/`start`. `remove-VC-solution.ps1` deletes them.
 
 The REST API lets tests, scripts and AI agents read the messages:
 
 ```powershell
 # Find messages by recipient and subject
-Invoke-RestMethod 'http://localhost:8025/api/v1/search?query=to:"user@example.com" subject:"password"'
+Invoke-RestMethod 'http://127.0.0.1:8025/api/v1/search?query=to:"user@example.com" subject:"password"'
 
 # Read one message: HTML, Text, headers, attachments
-Invoke-RestMethod 'http://localhost:8025/api/v1/message/<ID>'
+Invoke-RestMethod 'http://127.0.0.1:8025/api/v1/message/<ID>'
 
 # Delete all messages
-Invoke-RestMethod -Method Delete 'http://localhost:8025/api/v1/messages'
+Invoke-RestMethod -Method Delete 'http://127.0.0.1:8025/api/v1/messages'
 ```
 
 See the [Mailpit API documentation](https://mailpit.axllent.org/docs/api-v1/) for the full list of endpoints.
 
 > [!NOTE]
 > Mailpit has no authentication. Its ports are published on `127.0.0.1` only, so they are not reachable from other machines.
+
+> [!NOTE]
+> Storefront password reset e-mails are not sent while the store has no URL: the request still reports success. The `B2B-store` store from the sample data has no URL. To receive these e-mails, open the store in the Virto Commerce Backend and set both its URL and secure URL to the frontend address, for example `http://localhost`.
 
 
 ## ⬆️ Upgrading from an earlier install

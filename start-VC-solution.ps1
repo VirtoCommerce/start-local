@@ -30,6 +30,26 @@ function Test-PortInUse {
     }
 }
 
+# Windows only: tries to bind the port and returns the socket error, or nothing if the port can be used.
+# Finds what netstat does not show: ports held by Docker Desktop (AddressAlreadyInUse)
+# and port ranges reserved by Hyper-V/WinNAT (AccessDenied).
+function Get-PortBindError {
+    param([int]$Port)
+
+    if (-not $IsWindows) { return }
+
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+    try {
+        $listener.Start()
+    }
+    catch {
+        return $_.Exception.InnerException.SocketErrorCode
+    }
+    finally {
+        $listener.Stop()
+    }
+}
+
 $scriptsDir = Join-Path $solutionFolder "scripts"
 $dockerComposePath = "$solutionFolder/docker-compose.yml"
 if (-not (Test-Path -Path $dockerComposePath)) {
@@ -65,13 +85,13 @@ if (-not (Test-Path -Path $dbOverridePath)) {
 
 Write-Host "Using database provider: $dbProvider" -ForegroundColor Cyan
 
-# Determine which DB port to check based on provider
-$dbPortVarMap = @{
-    "postgres"  = "PGSQL_PORT"
-    "mysql"     = "MYSQL_PORT"
-    "sqlserver" = "MSSQL_PORT"
+# DB port variable and its default for the active provider
+$dbPorts = @{
+    "postgres"  = @{ Name = "PGSQL_PORT"; Default = "5432" }
+    "mysql"     = @{ Name = "MYSQL_PORT"; Default = "3306" }
+    "sqlserver" = @{ Name = "MSSQL_PORT"; Default = "1433" }
 }
-$dbPortVar = $dbPortVarMap[$dbProvider]
+$dbPort = $dbPorts[$dbProvider]
 
 Write-Host "Checking required ports..." -ForegroundColor Yellow
 $envContent = Get-Content $envFile
@@ -84,22 +104,34 @@ foreach ($envLine in $envContent) {
     }
 }
 
-# Collect shared ports (non-DB) + the active DB port
-$sharedPortVars = @("PLATFORM_PORT", "ES_PORT", "KIBANA_PORT", "REDIS_PORT", "FRONTEND_PORT", "MAILPIT_PORT", "MAILPIT_SMTP_PORT")
-$allPortVars = $sharedPortVars + @($dbPortVar)
-
-$requiredPorts = @()
-foreach ($varName in $allPortVars) {
-    if ($envValues.ContainsKey($varName)) {
-        $requiredPorts += $envValues[$varName]
+# Published ports with the same defaults as in the compose files; values from .env take precedence.
+$ports = [ordered]@{
+    PLATFORM_PORT     = "8090"
+    ES_PORT           = "9200"
+    KIBANA_PORT       = "5601"
+    REDIS_PORT        = "6379"
+    FRONTEND_PORT     = "80"
+    MAILPIT_PORT      = "8025"
+    MAILPIT_SMTP_PORT = "1025"
+}
+$ports[$dbPort.Name] = $dbPort.Default
+foreach ($varName in @($ports.Keys)) {
+    if ($envValues[$varName]) {
+        $ports[$varName] = $envValues[$varName]
     }
 }
 
-foreach ($port in $requiredPorts) {
+foreach ($port in $ports.Values) {
     Write-Host "Checking port '$port'..."
     $portInUse = Test-PortInUse -Port $port
-    if ($portInUse) {
+    $bindError = Get-PortBindError -Port $port
+    if ($portInUse -or $bindError -eq "AddressAlreadyInUse") {
         Write-Host "Local TCP port $port is busy, please review ports configuration in '.env' file" -ForegroundColor Red
+        exit 1
+    }
+    elseif ($bindError -eq "AccessDenied") {
+        Write-Host "Local TCP port $port is reserved by Windows, please choose another port in '.env' file" -ForegroundColor Red
+        Write-Host "Reserved ranges: netsh int ipv4 show excludedportrange protocol=tcp" -ForegroundColor Red
         exit 1
     }
     else {
@@ -108,8 +140,8 @@ foreach ($port in $requiredPorts) {
 }
 Write-Host "Ports check completed" -ForegroundColor Green
 
-$platformPort = if ($envValues.ContainsKey("PLATFORM_PORT")) { $envValues["PLATFORM_PORT"] } else { "8090" }
-$platformApiUrl = "http://localhost:$platformPort"
+# 127.0.0.1, not localhost: PowerShell tries IPv6 (::1) first and can hang on it until the connection times out.
+$platformApiUrl = "http://127.0.0.1:$($ports.PLATFORM_PORT)"
 
 Write-Host "Starting VC solution..." -ForegroundColor Yellow
 Invoke-DockerCompose -f $dockerComposePath -f $dbOverridePath up -d
@@ -134,18 +166,9 @@ else {
     Write-Host "... Sampledata set up" -ForegroundColor Green
 }
 
-function Get-EnvPort {
-    param([string]$Name, [string]$Default)
-    if ($envValues.ContainsKey($Name)) { return $envValues[$Name] }
-    return $Default
-}
-
-$frontendPort = Get-EnvPort -Name "FRONTEND_PORT" -Default "80"
-$frontendUrl = if ($frontendPort -eq "80") { "http://localhost" } else { "http://localhost:$frontendPort" }
-
 Write-Host ""
 Write-Host "Virto Commerce is running:" -ForegroundColor Green
-Write-Host "  Frontend:          $frontendUrl"
-Write-Host "  Platform:          $platformApiUrl"
-Write-Host "  Kibana:            http://localhost:$(Get-EnvPort -Name 'KIBANA_PORT' -Default '5601')"
-Write-Host "  Mailpit (e-mails): http://localhost:$(Get-EnvPort -Name 'MAILPIT_PORT' -Default '8025')"
+Write-Host "  Frontend:          http://localhost:$($ports.FRONTEND_PORT)"
+Write-Host "  Platform:          http://localhost:$($ports.PLATFORM_PORT)"
+Write-Host "  Kibana:            http://localhost:$($ports.KIBANA_PORT)"
+Write-Host "  Mailpit (e-mails): http://localhost:$($ports.MAILPIT_PORT)"
