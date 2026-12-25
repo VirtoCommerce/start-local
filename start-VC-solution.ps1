@@ -2,6 +2,9 @@ param (
     [string]$solutionFolder = "VirtoLocal",
     [bool]$skipSampleData = $true
 )
+
+$ErrorActionPreference = "Stop"
+
 function Test-PortInUse {
     param([int]$Port)
 
@@ -48,6 +51,25 @@ function Get-PortBindError {
     finally {
         $listener.Stop()
     }
+}
+
+# A direct start skips sample data by default, so remind how to install it on the next attempt.
+function Write-RestartHint {
+    if (-not $skipSampleData) {
+        Write-Host "Sample data was not installed. After changing the port, run: ./$solutionFolder/start-VC-solution.ps1 -skipSampleData `$false" -ForegroundColor Yellow
+    }
+}
+
+# The containers keep running after a failed check, so that their logs can be reviewed.
+function Exit-WithFailedStep {
+    param([string]$Message)
+
+    Write-Host "Error: $Message" -ForegroundColor Red
+    Write-Host "The containers are still running. Review the platform log: docker logs $platformContainer" -ForegroundColor Yellow
+    Write-Host "To try again, run:" -ForegroundColor Yellow
+    Write-Host "  ./$solutionFolder/stop-VC-solution.ps1" -ForegroundColor Yellow
+    Write-Host "  ./$solutionFolder/start-VC-solution.ps1$(if (-not $skipSampleData) { ' -skipSampleData $false' })" -ForegroundColor Yellow
+    exit 1
 }
 
 $scriptsDir = Join-Path $solutionFolder "scripts"
@@ -127,11 +149,13 @@ foreach ($port in $ports.Values) {
     $bindError = Get-PortBindError -Port $port
     if ($portInUse -or $bindError -eq "AddressAlreadyInUse") {
         Write-Host "Local TCP port $port is busy, please review ports configuration in '.env' file" -ForegroundColor Red
+        Write-RestartHint
         exit 1
     }
     elseif ($bindError -eq "AccessDenied") {
         Write-Host "Local TCP port $port is reserved by Windows, please choose another port in '.env' file" -ForegroundColor Red
         Write-Host "Reserved ranges: netsh int ipv4 show excludedportrange protocol=tcp" -ForegroundColor Red
+        Write-RestartHint
         exit 1
     }
     else {
@@ -153,8 +177,11 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "... VC solution started" -ForegroundColor Green
 
 Write-Host "Checking installed modules..." -ForegroundColor Yellow
-$solutionFolderLower = $solutionFolder.ToLower()
-Invoke-Expression "./$scriptsDir/check-installed-modules.ps1 -ApiUrl $platformApiUrl -ContainerId '$solutionFolderLower-vc-platform-web-1' -watchUrlScriptPath $scriptsDir/watch-url-up.ps1"
+$platformContainer = "$($solutionFolder.ToLower())-vc-platform-web-1"
+Invoke-Expression "./$scriptsDir/check-installed-modules.ps1 -ApiUrl $platformApiUrl -ContainerId '$platformContainer' -watchUrlScriptPath $scriptsDir/watch-url-up.ps1"
+if ($LASTEXITCODE -ne 0) {
+    Exit-WithFailedStep "The platform is not available or its modules are not installed correctly"
+}
 Write-Host "... Installed modules checked" -ForegroundColor Green
 
 if ($skipSampleData) {
@@ -163,6 +190,9 @@ if ($skipSampleData) {
 else {
     Write-Host "Setting up sampledata..." -ForegroundColor Yellow
     Invoke-Expression "./$scriptsDir/setup-sampledata.ps1 -ApiUrl $platformApiUrl -Verbose -Debug"
+    if ($LASTEXITCODE -ne 0) {
+        Exit-WithFailedStep "Sample data was not installed"
+    }
     Write-Host "... Sampledata set up" -ForegroundColor Green
 }
 
@@ -172,3 +202,6 @@ Write-Host "  Frontend:          http://localhost:$($ports.FRONTEND_PORT)"
 Write-Host "  Platform:          http://localhost:$($ports.PLATFORM_PORT)"
 Write-Host "  Kibana:            http://localhost:$($ports.KIBANA_PORT)"
 Write-Host "  Mailpit (e-mails): http://localhost:$($ports.MAILPIT_PORT)"
+
+# Callers check the exit code: do not leak the one of the last docker command.
+exit 0

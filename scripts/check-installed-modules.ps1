@@ -87,23 +87,21 @@ function Watch-Url-Up {
             $responseStatus = [int] $response.StatusCode
         }
         catch {
+            # Out-Host: anything written to the output would become a part of the function result
+            $logs = @(docker logs $ContainerId 2>&1 | ForEach-Object { "$_" })
+            $crash = $logs -cmatch 'Unhandled exception\.' | Select-Object -First 1
+            if ($crash) {
+                $logs | Out-Host
+                Write-Host "Error: The platform has crashed: $crash" -ForegroundColor Red
+                exit 1
+            }
             if ($attempt % $printLogAttempt -eq 0) {
                 Write-Host "Current $ContainerId container log is:"
-                $logs = ''
-                
-                $logs = docker logs $ContainerId 2>&1
-                if ($logs -match 'Unhandled exception.*') {
-                    Write-Error "An unhandled exception found: $($matches[0])"
-                    $logs
-                    exit 1
-                }
-                else {
-                    $logs
-                }
+                $logs | Out-Host
             }
             if ($attempt % $restartContainerAttempt -eq 0) {
                 Write-Host "`e[31mForce to restart container $ContainerId"
-                docker restart $ContainerId
+                docker restart $ContainerId | Out-Host
             }
             if ($maxRepeat -gt $attempt) {
                 Start-Sleep -s $RetrySeconds
@@ -168,4 +166,7 @@ if ($installedModules -lt $MinInstalledModules) {
     Write-Host "Error: Expected at least $MinInstalledModules installed modules, found $installedModules." -ForegroundColor Red
     exit 1
 }
+
+# start-VC-solution.ps1 checks the exit code: do not leak the one of the last docker command.
+exit 0
 

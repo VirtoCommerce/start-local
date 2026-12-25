@@ -74,3 +74,6 @@ if ([string]::IsNullOrEmpty($notify.finished)) {
     exit 1
 }
 Write-Host "`e[32mSample data installation complete."
+
+# start-VC-solution.ps1 checks the exit code
+exit 0
