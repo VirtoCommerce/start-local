@@ -9,13 +9,25 @@ function Get-AuthToken {
     $content_type = "application/x-www-form-urlencoded"
 
     $body = @{username = $username; password = $password; grant_type = $grant_type }
-    try {
-        $response = Invoke-WebRequest -Uri $appAuthUrl -Method Post -ContentType $content_type -Body $body -SkipCertificateCheck -MaximumRetryCount 5 -RetryIntervalSec 5
-    }
-    catch {
-        Write-Host "Error: Failed to obtain auth token from $appAuthUrl" -ForegroundColor Red
-        Write-Host $_.Exception.Message -ForegroundColor Red
-        exit 1
+    $maxAttempts = 6
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            $response = Invoke-WebRequest -Uri $appAuthUrl -Method Post -ContentType $content_type -Body $body -SkipCertificateCheck
+            break
+        }
+        catch {
+            # Do not retry a rejected login: the platform locks the account after several failed attempts.
+            if ([int]$_.Exception.Response.StatusCode -in 400, 401) {
+                Write-Host "The platform rejected the login of '$username'." -ForegroundColor Yellow
+                return $null
+            }
+            if ($attempt -eq $maxAttempts) {
+                Write-Host "Error: Failed to obtain auth token from $appAuthUrl" -ForegroundColor Red
+                Write-Host $_.Exception.Message -ForegroundColor Red
+                exit 1
+            }
+            Start-Sleep -s 5
+        }
     }
 
     try {
