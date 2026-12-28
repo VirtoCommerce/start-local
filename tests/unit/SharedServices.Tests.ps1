@@ -159,6 +159,38 @@ Describe 'Get-ComposeProjectArguments' -Tag 'Unit' {
     }
 }
 
+Describe 'Wait-StartingServers' -Tag 'Unit' {
+    BeforeEach {
+        Mock Start-Sleep { }
+        Mock Write-Host { }
+    }
+
+    It 'waits while Docker still checks a needed server, and ends with Docker''s verdict: <Verdict>' -ForEach @(@{ Verdict = 'healthy' }, @{ Verdict = 'unhealthy' }) {
+        $script:healthReplies = [System.Collections.Generic.Queue[string]]::new([string[]]@('starting', 'starting', $Verdict))
+        function docker { "{`"Service`":`"es`",`"State`":`"running`",`"Health`":`"$($script:healthReplies.Dequeue())`"}"; $global:LASTEXITCODE = 0 }
+
+        Wait-StartingServers -ServicesFolder (New-ServicesFolder) -Needs 'vc-db', 'es'
+
+        $script:healthReplies.Count | Should -Be 0
+        Should -Invoke Start-Sleep -Times 2 -Exactly
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { "$Object" -like '*es*start*' }
+    }
+
+    It 'does not wait for a server this stack does not use' {
+        function docker { '{"Service":"es","State":"running","Health":"starting"}'; $global:LASTEXITCODE = 0 }
+
+        Wait-StartingServers -ServicesFolder (New-ServicesFolder) -Needs 'vc-db'
+
+        Should -Invoke Start-Sleep -Times 0
+    }
+
+    It 'leaves it to the preflight to report a Docker that does not answer' {
+        function docker { $global:LASTEXITCODE = 1 }
+
+        { Wait-StartingServers -ServicesFolder (New-ServicesFolder) -Needs 'vc-db' } | Should -Not -Throw
+    }
+}
+
 Describe 'Get-ServicesHealthProblems' -Tag 'Unit' {
     BeforeEach {
         $script:healthyLines = @(

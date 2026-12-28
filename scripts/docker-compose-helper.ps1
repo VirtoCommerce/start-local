@@ -48,10 +48,11 @@ function Invoke-DockerCompose {
     & docker compose @args
 }
 
-function Get-ServiceRestartCount {
-    # How often Docker has restarted the service's container because it ended (its restart policy), counted from the
-    # container's last start by hand, as [pscustomobject]@{ RestartCount; Problem }. When Docker cannot tell, RestartCount is
-    # $null and Problem is the reason. Run it in the solution folder.
+function Get-ServiceState {
+    # The state of the service's container, as [pscustomobject]@{ Id; RestartCount; Status; StartedAt; Problem }.
+    # RestartCount is how often Docker restarted it because it ended (its restart policy), counted from its last start by
+    # hand; Status is Docker's word (running, restarting, exited, ...); StartedAt is the text Docker gives. When Docker cannot
+    # tell, Problem is the reason and the others are $null. Run it in the solution folder.
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -64,16 +65,87 @@ function Get-ServiceRestartCount {
         $problem = "$Service has no container"
     }
     if ($problem) {
-        return [pscustomobject]@{ RestartCount = $null; Problem = $problem }
+        return [pscustomobject]@{ Id = $null; RestartCount = $null; Status = $null; StartedAt = $null; Problem = $problem }
     }
+    Get-ContainerState $listed.Output[0]
+}
 
-    $inspected = Invoke-NativeWithin docker 'inspect', '--format', '{{.RestartCount}}', $listed.Output[0]
+function Get-ContainerState {
+    # Get-ServiceState for a container that is known already.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Id
+    )
+
+    $inspected = Invoke-NativeWithin docker 'inspect', '--format', '{{.RestartCount}} {{.State.Status}} {{.State.StartedAt}}', $Id
     $problem = Get-NativeProblem 'docker inspect' $inspected
-    $count = 0
-    if (-not $problem -and -not [int]::TryParse("$($inspected.Output)", [ref]$count)) {
+    $match = [regex]::Match("$($inspected.Output)", '^(?<count>\d+) (?<status>\S+) (?<started>\S+)$')
+    if (-not $problem -and -not $match.Success) {
         $problem = "'docker inspect' gave no restart count"
     }
-    [pscustomobject]@{ RestartCount = $(if (-not $problem) { $count }); Problem = $problem }
+    if ($problem) {
+        return [pscustomobject]@{ Id = $null; RestartCount = $null; Status = $null; StartedAt = $null; Problem = $problem }
+    }
+    [pscustomobject]@{ Id = $Id; RestartCount = [int]$match.Groups['count'].Value; Status = $match.Groups['status'].Value; StartedAt = $match.Groups['started'].Value; Problem = $null }
+}
+
+function Get-ContainerEndReason {
+    # Why a container is no longer the one that -Container (Get-ServiceState, taken earlier) describes: it restarted, stopped
+    # or was removed. $null while it runs on, and when Docker does not say: Docker can stop answering while a container
+    # restarts (VCST-7414).
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][pscustomobject]$Container
+    )
+
+    $state = Get-ContainerState $Container.Id
+    if ($state.Problem) {
+        return $(if ($state.Problem -like '*no such object*') { 'its container was removed' })
+    }
+    if ($state.Status -cne 'running') {
+        return "its container is $($state.Status)"
+    }
+    if ($state.StartedAt -cne $Container.StartedAt) {
+        return 'its container restarted'
+    }
+    $null
+}
+
+function Get-ComposeServiceNames {
+    # The services of the solution folder's Compose project. Throws InvalidOperationException with Compose's message.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param()
+
+    $output = Invoke-DockerCompose config --services 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw [System.InvalidOperationException]::new("'docker compose config --services' failed: $(ConvertTo-NativeMessage $output "exit code $LASTEXITCODE")")
+    }
+    , [string[]]@($output | Select-NativeStdout | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+}
+
+function Get-DockerEngineWarning {
+    # A warning for a Docker Engine before 28 on Linux: other machines on the same network can reach the ports it publishes
+    # to 127.0.0.1 (https://docs.docker.com/engine/network/port-publishing). Docker Desktop's engine runs in a virtual machine
+    # and is not affected. $null otherwise, and when Docker does not answer (the preflight reports that).
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    if (-not $IsLinux) {
+        return $null
+    }
+    $info = Invoke-NativeWithin docker 'info', '--format', '{{.ServerVersion}}|{{.OperatingSystem}}'
+    if (Get-NativeProblem 'docker info' $info) {
+        return $null
+    }
+    $version, $system = "$($info.Output)" -split '\|', 2
+    if ($system -like 'Docker Desktop*' -or $version -notmatch '^(\d+)\.' -or [int]$Matches[1] -ge 28) {
+        return $null
+    }
+    "Docker Engine $version lets other machines on your local network reach ports published to 127.0.0.1, the test mailbox included. Update to Docker Engine 28 or later, or start the stack only on a network you trust."
 }
 
 function Get-ServiceLogTail {
@@ -85,10 +157,11 @@ function Get-ServiceLogTail {
     )
 
     $log = Invoke-NativeWithin docker 'compose', 'logs', '--tail', '50', $Service
-    if ($log.Problem) {
-        return "'docker compose logs $Service' $($log.Problem)"
+    $lines = @($log.Output) + @($log.ErrorOutput)
+    if ($lines.Count -eq 0) {
+        return Get-NativeProblem "docker compose logs $Service" $log
     }
-    @($log.Output) + @($log.ErrorOutput)
+    $lines
 }
 
 function Test-DockerComposeAvailable {

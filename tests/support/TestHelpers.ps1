@@ -293,3 +293,49 @@ function New-ModuleFolder {
     }
     $path
 }
+
+function Start-FakePlatform {
+    # A real HTTP server on 127.0.0.1 that plays the platform. -Routes: path -> @{ Status; Body; DelaySeconds; Silent } (200
+    # with an empty body by default; Silent never answers; an unknown path gets a 404). Returns [pscustomobject]@{ Url;
+    # Requests; ... }: Requests lists what arrived, in order. Pass the result to Stop-FakePlatform.
+    param([Parameter(Mandatory, Position = 0)][hashtable]$Routes)
+
+    $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $probe.Start()
+    $url = "http://127.0.0.1:$($probe.LocalEndpoint.Port)"
+    $probe.Stop()
+    $listener = [System.Net.HttpListener]::new()
+    $listener.Prefixes.Add("$url/")
+    $listener.Start()
+    $requests = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+    $job = Start-ThreadJob -ScriptBlock {
+        param($listener, $routes, $requests)
+
+        $waiting = [System.Collections.Generic.List[object]]::new()
+        $next = $listener.GetContextAsync()
+        while ($listener.IsListening) {
+            if ([System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]@($next), 50) -eq 0) {
+                $context = $next.Result
+                $next = $listener.GetContextAsync()
+                $body = [System.IO.StreamReader]::new($context.Request.InputStream).ReadToEnd()
+                $path = $context.Request.Url.AbsolutePath
+                $null = $requests.Add([pscustomobject]@{ Method = $context.Request.HttpMethod; Path = $path; Header = $context.Request.Headers['X-Test']; ContentType = $context.Request.ContentType; Body = $body })
+                $route = if ($routes.ContainsKey($path)) { $routes[$path] } else { @{ Status = 404 } }
+                $waiting.Add([pscustomobject]@{ Context = $context; Route = $route; Due = [datetime]::UtcNow.AddSeconds([int]$route.DelaySeconds) })
+            }
+            foreach ($entry in @($waiting | Where-Object { -not $_.Route.Silent -and $_.Due -le [datetime]::UtcNow })) {
+                $null = $waiting.Remove($entry)
+                $entry.Context.Response.StatusCode = if ($entry.Route.Status) { $entry.Route.Status } else { 200 }
+                $entry.Context.Response.Close([System.Text.Encoding]::UTF8.GetBytes([string]$entry.Route.Body), $false)
+            }
+        }
+    } -ArgumentList $listener, $Routes, $requests
+    [pscustomobject]@{ Url = $url; Requests = $requests; Listener = $listener; Job = $job }
+}
+
+function Stop-FakePlatform {
+    param([Parameter(Mandatory, Position = 0)][pscustomobject]$Platform)
+
+    $Platform.Listener.Close()
+    $Platform.Job | Remove-Job -Force
+}

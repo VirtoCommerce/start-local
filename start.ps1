@@ -78,6 +78,9 @@ try {
     }
     $registrations = [pscustomobject[]]@()
     if ($servicesInfo) {
+        # A services stack started just before this one is not a mistake: wait until Docker has checked its servers. Before the
+        # lock, which would keep other stacks out meanwhile.
+        Wait-StartingServers -ServicesFolder $servicesInfo.Folder -Needs @(Get-PlatformServerNeeds (Get-ComposeFeatures -ComposeFiles (Get-EnvComposeFiles $document)))
         # Shared-services P15: the stacks that start at once pick their Redis database from the registry and register
         # it, so one lock holds from the pick to the registration, the preflight and the certificate export and check in
         # between included.
@@ -151,7 +154,7 @@ try {
         exit 1
     }
     $stackWarnings = Get-StackPreflightWarnings -EnvValues $envValues
-    foreach ($stackWarning in $stackWarnings.Messages) {
+    foreach ($stackWarning in @($stackWarnings.Messages) + @(Get-DockerEngineWarning) | Where-Object { $_ }) {
         Write-Warning $stackWarning
     }
     Close-OutputGroup
@@ -294,32 +297,35 @@ try {
     # Shared-services P12: a platform stack whose platform runs from source and which lists no storefront has no Compose
     # service, and `up` fails with "no service selected".
     $hasComposeServices = $role -cne 'platform' -or $features.Platform -or $features.Frontend
+    # Compose starts a storefront only once the platform is healthy, so `up` would wait for the platform itself, without the
+    # checks below. The storefront of a Docker platform is started after them instead.
+    $hasLaterStorefront = $platformMode -eq 'docker' -and $features.Frontend
     # Compose's own output passes on the progress line in a terminal and is shown in full only when a command fails.
-    if ($hasComposeServices) {
-        Open-OutputGroup 'Starting the Docker services'
-        $composeOutput = Invoke-NativeQuietly { Invoke-DockerCompose up -d --remove-orphans }
+    $invokeCompose = {
+        param([string[]]$Arguments)
+
+        $composeOutput = Invoke-NativeQuietly { Invoke-DockerCompose @Arguments }
         $composeExitCode = $LASTEXITCODE
         if ($composeExitCode -ne 0) {
             Write-NativeOutput $composeOutput
-            Write-ScriptError "docker compose up failed with exit code $composeExitCode."
+            Write-ScriptError "docker compose $($Arguments[0]) failed with exit code $composeExitCode."
             exit 1
         }
+    }
+    if ($hasComposeServices) {
+        Open-OutputGroup 'Starting the Docker services'
+        $firstServices = @(if ($hasLaterStorefront) { Get-ComposeServiceNames | Where-Object { $_ -cne 'vc-frontend' } })
+        & $invokeCompose (@('up', '-d', '--remove-orphans') + $firstServices)
     }
     # up -d leaves a running container alone when only a file in its volume changed: restart the ones that serve the
     # development certificate, so they load the new one.
     $certificateServices = @(
-        if ($certificateChanged -and $features.Platform) { 'vc-platform-web' }
-        if ($certificateChanged -and $features.Frontend) { 'vc-frontend' }
+        if ($certificateChanged -and $features.Platform) { $script:PlatformServiceName }
+        if ($certificateChanged -and $features.Frontend -and -not $hasLaterStorefront) { 'vc-frontend' }
     )
     if ($certificateServices.Count -gt 0) {
         Write-OutputStep "Restarting $($certificateServices -join ' and '), which serve the renewed development certificate"
-        $composeOutput = Invoke-NativeQuietly { Invoke-DockerCompose restart @certificateServices }
-        $composeExitCode = $LASTEXITCODE
-        if ($composeExitCode -ne 0) {
-            Write-NativeOutput $composeOutput
-            Write-ScriptError "docker compose restart failed with exit code $composeExitCode."
-            exit 1
-        }
+        & $invokeCompose (@('restart') + $certificateServices)
     }
     if ($hasComposeServices) {
         Close-OutputGroup
@@ -350,40 +356,78 @@ try {
     $platformReady = $false
     # A services stack has no platform ('none'), and a skipped one is the user's.
     if ($platformMode -in 'docker', 'source') {
+        # The script blocks below also run while a script that start calls waits for the platform. Such a script has a script
+        # scope of its own, where the libraries' $script: values are unset: use none of them here.
         if ($platformMode -eq 'source') {
             $platformLog = $sourceLogFiles -join ', '
             $platformLogTail = { foreach ($logFile in $sourceLogFiles) { Get-Content -LiteralPath $logFile -Tail 50 -ErrorAction Ignore } }
-            # No container to count restarts of.
+            # No container to count restarts of, and nobody restarts the process.
             $restartCounter = $null
+            $platformProcess = Get-RunningSourcePlatform -LogDir $sourceLogDir
+            $getEndReason = { if (-not $platformProcess -or $platformProcess.HasExited -or (Test-ProcessZombie $platformProcess.Id)) { 'its process ended' } }
         }
         else {
-            $platformLog = 'docker compose logs vc-platform-web'
-            $platformLogTail = { Get-ServiceLogTail vc-platform-web }
-            $restartCounter = { Get-ServiceRestartCount vc-platform-web }
+            $platformService = $script:PlatformServiceName
+            $platformLog = "docker compose logs $platformService"
+            $platformLogTail = { Get-ServiceLogTail $platformService }
+            # Docker restarts a container that ends, and a crash or two can heal: the wait counts them.
+            $restartCounter = { Get-ServiceState $platformService }
+            $getEndReason = $null
         }
         # Every call to the platform uses this address, which is on this machine whatever the role (S19).
         $probeUrl = Get-ProbeUrl -Url $platformUrl -EnvValues $stackValues
         Open-OutputGroup 'Waiting for the platform'
-        $platformReady = Watch-Url-Up -ApiUrl $probeUrl -DisplayUrl $platformUrl -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 15 -OnFailureLog $platformLogTail -GetRestartCount $restartCounter
+        $platformReady = Watch-Url-Up -ApiUrl $probeUrl -DisplayUrl $platformUrl -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 15 -OnFailureLog $platformLogTail -GetRestartCount $restartCounter -GetEndReason $getEndReason
         Close-OutputGroup -Failed:(-not $platformReady)
         if (-not $platformReady) {
-            Write-Warning "The platform at $platformUrl did not become ready, so the modules check, the sample data and the admin password are skipped. The services keep running; see the platform log: $platformLog"
+            Write-Warning "The platform at $platformUrl did not become ready, so $(if ($hasLaterStorefront) { 'the storefront is not started, and ' })the modules check, the sample data and the admin password are skipped. The services keep running; see the platform log: $platformLog"
             $failures.Add('the platform did not become ready')
         }
     }
     if ($platformReady) {
+        if ($platformMode -eq 'docker') {
+            # From here on a restart is no longer part of the start: a call that waits for its answer would wait in vain.
+            $platformContainer = Get-ServiceState $platformService
+            if (-not $platformContainer.Problem) {
+                $getEndReason = { Get-ContainerEndReason $platformContainer }
+            }
+        }
+        $monitor = New-PlatformMonitor -ApiUrl $probeUrl -GetEndReason $getEndReason -ShowLog $platformLogTail
+
+        if ($hasLaterStorefront) {
+            Open-OutputGroup 'Starting the storefront'
+            # --no-deps: the platform has just answered. Waiting for its health check could take minutes when a module failed
+            # to load, which the modules check below reports at once.
+            & $invokeCompose @('up', '-d', '--no-deps', 'vc-frontend')
+            # nginx resolves the platform once, when it starts, and reads the certificate then: a storefront that has run since
+            # before the platform's last start must start again. When Docker does not say, it is restarted to be sure.
+            $storefrontContainer = Get-ServiceState vc-frontend
+            if ($platformContainer.Problem -or $storefrontContainer.Problem -or [datetimeoffset]::Parse($storefrontContainer.StartedAt) -lt [datetimeoffset]::Parse($platformContainer.StartedAt)) {
+                & $invokeCompose @('restart', 'vc-frontend')
+            }
+            Close-OutputGroup
+        }
+
         $adminPassword = [string](Get-EnvValue -Document $document -Key 'ADMIN_PASSWORD')
 
         # One sign-in per run, and its token serves every step below: Identity locks admin for 15 minutes after 5 failed
         # sign-ins, and each refused candidate counts. Nothing below works without it, so a refused sign-in stops the run.
-        $adminToken = Get-AdminToken -ApiUrl $probeUrl -AdminPassword $adminPassword
+        try {
+            $adminToken = Get-AdminToken -ApiUrl $probeUrl -AdminPassword $adminPassword -Monitor $monitor
+        }
+        catch [System.InvalidOperationException] {
+            Write-ScriptError "Could not sign in to the platform at $platformUrl, so the modules check, the sample data and the admin password are skipped. $($_.Exception.Message) The services keep running; see the platform log: $platformLog"
+            exit 1
+        }
+        # Only for a token that has expired, after a long import.
+        $getToken = { Get-AdminToken -ApiUrl $probeUrl -AdminPassword $adminPassword -Monitor $monitor }
         if ([string]::IsNullOrWhiteSpace($adminToken)) {
             Write-ScriptError "The platform at $platformUrl accepts none of the admin passwords (ADMIN_PASSWORD from .env, then the seeded one), so the modules check, the sample data and the admin password are skipped. The services keep running. After 5 failed sign-ins in a row the platform keeps admin locked for 15 minutes, the right password included: wait, then run start again. If ADMIN_PASSWORD was changed in .env after the first start, change it in the platform first."
             exit 1
         }
 
         Open-OutputGroup 'Checking installed modules'
-        $modulesCheckArguments = @{ ApiUrl = $probeUrl; Token = $adminToken }
+        $modulesCheckArguments = @{ ApiUrl = $probeUrl; Token = $adminToken; Monitor = $monitor }
         # The image's modules are the ones of the package manifest vc-build installed them from.
         $manifestPath = Get-PackageManifestPath -SolutionFolder $solutionPath
         $expectedModuleIds = Get-ExpectedModuleIds -PackageManifestPath $manifestPath -PlatformMode $platformMode -Classification $moduleClassification -ContentRoot $platformContentRoot
@@ -399,25 +443,33 @@ try {
             # The sample data runs through the modules' importers: with a failed module it would import partway, and the
             # platform marks it imported anyway, so no later run would retry it.
             # diagnostics/errors gives the reason (both platforms run as Development); the Docker platform's log has the full trace.
-            $reason = if ($platformMode -eq 'docker') { ' For why a module failed to load, see the platform log: docker compose logs vc-platform-web.' }
+            $reason = if ($platformMode -eq 'docker') { " For why a module failed to load, see the platform log: $platformLog." }
             Write-ScriptError "The installed modules check failed, so the sample data and the admin password are skipped. The services keep running; see the errors above.$reason"
             exit 1
         }
         Close-OutputGroup
 
-        if ($installSampleData) {
+        # An import of an earlier run counts too when this run sets the admin password: the import would overwrite it.
+        $sampleDataExitCode = 0
+        if ($installSampleData -or ($isNonInteractive -and (Get-SampleDataState -ApiUrl $probeUrl -Monitor $monitor) -eq 'Processing')) {
             Open-OutputGroup 'Installing sample data'
             $global:LASTEXITCODE = 0
-            & (Join-Path $PSScriptRoot 'scripts/setup-sampledata.ps1') -ApiUrl $probeUrl -Token $adminToken
-            $sampleDataFailed = $LASTEXITCODE -ne 0
-            Close-OutputGroup -Failed:$sampleDataFailed
-            if ($sampleDataFailed) {
+            & (Join-Path $PSScriptRoot 'scripts/setup-sampledata.ps1') -ApiUrl $probeUrl -Token $adminToken -GetToken $getToken -Monitor $monitor
+            $sampleDataExitCode = $LASTEXITCODE
+            Close-OutputGroup -Failed:($sampleDataExitCode -ne 0)
+            if ($sampleDataExitCode -eq 1) {
                 Write-Warning 'Sample data setup failed; the solution is running anyway.'
                 $failures.Add('the sample data setup failed')
             }
         }
 
-        if ($isNonInteractive) {
+        if ($sampleDataExitCode -eq 2) {
+            # The script no longer follows the import (setup-sampledata.ps1).
+            $passwordText = if ($isNonInteractive) { ' ADMIN_PASSWORD is not applied, because the import would overwrite it.' }
+            Write-Warning "The sample data import may still be running.$passwordText Once it has ended, run start again."
+            $failures.Add('the sample data import may still be running')
+        }
+        elseif ($isNonInteractive) {
             # C1: a non-interactive run owns the admin password. After the sample data: its Users section updates admin
             # with the seeded password hash, and the token of the sign-in above still applies the password.
             Open-OutputGroup 'Applying the admin password'
@@ -428,7 +480,7 @@ try {
                 Write-EnvFile -Document $document -Path $envPath
                 Write-OutputStep 'Generated ADMIN_PASSWORD and saved it in .env.'
             }
-            $applied = [bool](Set-AdminPassword -ApiUrl $probeUrl -Token $adminToken -NewPassword $adminPassword)
+            $applied = [bool](Set-AdminPassword -ApiUrl $probeUrl -Token $adminToken -NewPassword $adminPassword -GetToken $getToken -Monitor $monitor)
             if ($applied) {
                 Write-OutputStep 'Applied ADMIN_PASSWORD from .env.'
             }
@@ -437,7 +489,7 @@ try {
             }
             Close-OutputGroup -Failed:(-not $applied)
             if ($generated -and -not $applied) {
-                Write-Warning 'The ADMIN_PASSWORD just saved in .env is not the platform''s admin password yet; the next start applies it.'
+                Write-Warning 'The ADMIN_PASSWORD just saved in .env may not be the platform''s admin password yet; the next start applies it.'
             }
         }
     }

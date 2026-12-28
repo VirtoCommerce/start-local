@@ -1,5 +1,4 @@
-# Preflight checks and the service listing of a stack (SPEC §8.1, §11), and how the scripts call the platform
-# (Get-ProbeUrl, Get-PlatformCallOptions).
+# Preflight checks and the service listing of a stack (SPEC §8.1, §11).
 #
 # Each check returns a message that names its fix; Invoke-Preflight collects them and the caller prints them.
 
@@ -311,43 +310,6 @@ function Get-ServiceUrls {
         }
     }
     , [pscustomobject[]]@($urls)
-}
-
-function Get-ProbeUrl {
-    # The address the scripts call for a localhost URL: 127.0.0.1. For localhost, PowerShell tries ::1 first, and on Windows
-    # it can wait there until the connection times out (VCST-7414). An IPv6 BIND_ADDRESS keeps localhost: 127.0.0.1 may
-    # not reach it.
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [Parameter(Mandatory)][string]$Url,
-        [Parameter(Mandatory)][System.Collections.IDictionary]$EnvValues
-    )
-
-    if (([string]$EnvValues['BIND_ADDRESS']).Contains(':')) {
-        return $Url
-    }
-    $Url -replace '^(https?://)localhost(?=[:/]|$)', '${1}127.0.0.1'
-}
-
-function Get-PlatformCallOptions {
-    # The options of every call the scripts make to the platform on this machine, to splat into Invoke-WebRequest or Invoke-RestMethod.
-    # - Its certificate is the development one.
-    # - No proxy: PowerShell uses the system's, which may exempt localhost but not 127.0.0.1 (Get-ProbeUrl).
-    # - A time limit, for the answer to start and for each pause while it is read: without one, a call waits forever when
-    #   the container stops while it is being served (VCST-7414).
-    [CmdletBinding()]
-    [OutputType([hashtable])]
-    param(
-        [ValidateRange(1, [int]::MaxValue)][int]$TimeoutSeconds = 30
-    )
-
-    @{
-        SkipCertificateCheck     = $true
-        NoProxy                  = $true
-        ConnectionTimeoutSeconds = $TimeoutSeconds
-        OperationTimeoutSeconds  = $TimeoutSeconds
-    }
 }
 
 function Get-MissingSolutionImages {

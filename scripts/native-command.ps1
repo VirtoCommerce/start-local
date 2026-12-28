@@ -80,15 +80,19 @@ function Invoke-NativeWithin {
         return & $noAnswer "could not be started: $($_.Exception.Message)"
     }
     try {
-        $watch = [System.Diagnostics.Stopwatch]::StartNew()
         # Read while it runs: a full pipe would block the command.
         $output = $process.StandardOutput.ReadToEndAsync()
         $errorOutput = $process.StandardError.ReadToEndAsync()
-        $ended = $process.WaitForExit($TimeoutSeconds * 1000)
-        # The output ends only when every process that inherited it has ended, which can be later (Docker runs its plugins
-        # as processes of their own): the same time limit covers both.
-        $remaining = [int][Math]::Max(0, $TimeoutSeconds * 1000 - $watch.ElapsedMilliseconds)
-        if (-not $ended -or -not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($output, $errorOutput), $remaining)) {
+        # One time limit for all three: the output ends only when every process that inherited it has ended, which can be
+        # later than the command (Docker runs its plugins as processes of their own).
+        $parts = [System.Threading.Tasks.Task[]]@($process.WaitForExitAsync(), $output, $errorOutput)
+        try {
+            $isComplete = [System.Threading.Tasks.Task]::WaitAll($parts, $TimeoutSeconds * 1000)
+        }
+        catch [System.AggregateException] {
+            return & $noAnswer "gave no readable output: $($_.Exception.GetBaseException().Message)"
+        }
+        if (-not $isComplete) {
             try {
                 $process.Kill($true)
             }
@@ -100,8 +104,8 @@ function Invoke-NativeWithin {
         $toLines = { param($text) , [string[]]@($text -split '\r?\n' | Where-Object { $_ }) }
         [pscustomobject]@{
             ExitCode    = $process.ExitCode
-            Output      = & $toLines $output.GetAwaiter().GetResult()
-            ErrorOutput = & $toLines $errorOutput.GetAwaiter().GetResult()
+            Output      = & $toLines $output.Result
+            ErrorOutput = & $toLines $errorOutput.Result
             Problem     = $null
         }
     }

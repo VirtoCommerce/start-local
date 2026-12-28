@@ -18,8 +18,13 @@ BeforeAll {
         $global:StartScriptCalls = [System.Collections.Generic.List[string]]::new()
         Mock Invoke-Preflight { }
         Mock Invoke-DockerCompose { $global:StartScriptCalls.Add("compose $($args -join ' ')"); $global:LASTEXITCODE = 0 }
-        Mock Watch-Url-Up { $true }
+        Mock Get-ComposeServiceNames { 'vc-db', 'vc-platform-web', 'vc-frontend' }
+        Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = '2026-12-28T12:00:00Z'; Problem = $null } }
+        Mock Get-DockerEngineWarning { }
+        Mock Wait-StartingServers { }
+        Mock Watch-Url-Up { $global:StartScriptCalls.Add('platform ready'); $true }
         Mock Start-Sleep { }
+        Mock Get-SampleDataState { 'Undefined' }
         Mock Get-AuthToken { if ($Password -ceq 'store') { 'tok' } else { $null } }
         Mock Start-SourcePlatform { 4242 }
         Mock Stop-SourcePlatform { $false }
@@ -32,11 +37,11 @@ BeforeAll {
         Mock Test-HostnameLoopback { $true }
         Mock Test-DevCertificateCoversHostname { $true }
         Mock Get-ElasticsearchCaFingerprint { $global:StartScriptCalls.Add("fingerprint $((Get-Location).ProviderPath)"); 'ab' * 32 }
-        Mock Invoke-RestMethod { [pscustomobject]@{ installedModules = @(1..3 | ForEach-Object { [pscustomobject]@{ id = "Module$_"; version = '3.0.0' } }) } } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/systeminfo' }
-        Mock Invoke-RestMethod { } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/errors' }
-        Mock Invoke-RestMethod { [pscustomobject]@{ succeeded = $true } } -ParameterFilter { "$Uri" -like '*/users/admin/resetpassword' }
-        Mock Invoke-RestMethod { [pscustomobject]@{ id = 'notification-1' } } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
-        Mock Invoke-RestMethod { [pscustomobject]@{ notifyEvents = [pscustomobject]@{ errorCount = 0; finished = '2026-11-10T00:00:00Z' } } } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
+        Mock Invoke-PlatformApi { [pscustomobject]@{ installedModules = @(1..3 | ForEach-Object { [pscustomobject]@{ id = "Module$_"; version = '3.0.0' } }) } } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/systeminfo' }
+        Mock Invoke-PlatformApi { } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/errors' }
+        Mock Invoke-PlatformApi { [pscustomobject]@{ succeeded = $true } } -ParameterFilter { "$Uri" -like '*/users/admin/resetpassword' }
+        Mock Invoke-PlatformApi { [pscustomobject]@{ id = 'notification-1' } } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+        Mock Invoke-PlatformApi { [pscustomobject]@{ notifyEvents = [pscustomobject]@{ errorCount = 0; finished = '2026-11-10T00:00:00Z' } } } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
     }
 
     $script:ServicesFiles = @(
@@ -117,7 +122,7 @@ BeforeAll {
 }
 
 AfterAll {
-    Remove-Variable -Name StartScriptCalls, StartScriptServicesFolder -Scope Global -ErrorAction Ignore
+    Remove-Variable -Name StartScriptCalls, StartScriptServicesFolder, StartScriptStates -Scope Global -ErrorAction Ignore
     foreach ($root in $script:StackRoots) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Ignore
     }
@@ -138,7 +143,7 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run = Invoke-StartScript $folder
 
             $run.ExitCode | Should -Be 0
-            @($global:StartScriptCalls) | Should -Be @('export', "copy acme_certs $projectName", 'compose up -d --remove-orphans')
+            @($global:StartScriptCalls) | Should -Be @('export', "copy acme_certs $projectName", 'compose up -d --remove-orphans', 'platform ready')
             $run.Output | Should -BeLike '*dotnet dev-certs https --trust*'
             $run.Output | Should -BeLike '*sudo update-ca-certificates*'
             $run.Output | Should -BeLike '*docker compose cp es-setup:/usr/share/elasticsearch/config/certs/ca/ca.crt ./ca.crt*'
@@ -158,8 +163,8 @@ Describe 'start.ps1' -Tag 'Unit' {
 
         # up -d leaves a running container alone when only a file in its volume changed, so it would keep the old certificate.
         It 'restarts the containers that serve the certificate after up when it changed: <Label>' -ForEach @(
-            @{ Label = 'platform and storefront'; Extra = @('docker-compose/platform.yml', 'docker-compose/frontend.yml'); Restart = 'compose restart vc-platform-web vc-frontend' }
-            @{ Label = 'platform only'; Extra = @('docker-compose/platform.yml'); Restart = 'compose restart vc-platform-web' }
+            @{ Label = 'platform and storefront'; Extra = @('docker-compose/platform.yml', 'docker-compose/frontend.yml'); Expected = @('sync', 'compose up -d --remove-orphans vc-db vc-platform-web', 'compose restart vc-platform-web', 'compose up -d --no-deps vc-frontend') }
+            @{ Label = 'platform only'; Extra = @('docker-compose/platform.yml'); Expected = @('sync', 'compose up -d --remove-orphans', 'compose restart vc-platform-web') }
         ) {
             $folder = New-TestSolutionFolder -ComposeFiles (@('docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml') + $Extra)
             Mock Sync-DevCertificate { $global:StartScriptCalls.Add('sync'); $true }
@@ -168,7 +173,36 @@ Describe 'start.ps1' -Tag 'Unit' {
 
             $run.ExitCode | Should -Be 0
             @($global:StartScriptCalls | Where-Object { $_ -like 'sync*' -or $_ -like 'compose up*' -or $_ -like 'compose restart*' }) |
-                Should -Be @('sync', 'compose up -d --remove-orphans', $Restart)
+                Should -Be $Expected
+        }
+
+        # The storefront's nginx resolves the platform once, when it starts.
+        It 'restarts a storefront that has run since before the platform''s last start' {
+            $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/frontend.yml'
+            Mock Get-ServiceState { [pscustomobject]@{ Id = 'front'; RestartCount = 0; Status = 'running'; StartedAt = '2026-12-28T11:00:00Z'; Problem = $null } } -ParameterFilter { $Service -ceq 'vc-frontend' }
+
+            (Invoke-StartScript $folder).ExitCode | Should -Be 0
+
+            @($global:StartScriptCalls)[-1] | Should -BeExactly 'compose restart vc-frontend'
+        }
+
+        It 'starts the storefront only when the platform is ready, so that Compose does not wait for it' {
+            $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/frontend.yml'
+
+            (Invoke-StartScript $folder).ExitCode | Should -Be 0
+
+            @($global:StartScriptCalls) | Should -Be @('compose up -d --remove-orphans vc-db vc-platform-web', 'platform ready', 'compose up -d --no-deps vc-frontend')
+        }
+
+        It 'does not start the storefront when the platform does not become ready, and says so' {
+            $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/frontend.yml'
+            Mock Watch-Url-Up { $false }
+
+            $run = Invoke-StartScript $folder
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*did not become ready*storefront is not started*'
+            Should -Invoke Invoke-DockerCompose -Times 0 -ParameterFilter { $args -contains '--no-deps' }
         }
 
         It 'restarts nothing when the certificate did not change' {
@@ -280,7 +314,7 @@ Describe 'start.ps1' -Tag 'Unit' {
         # platform marks it imported anyway. So the run stops there, and the admin password stays as it was.
         It 'stops before the sample data and the admin password when the installed modules check fails' {
             $folder = New-TestSolutionFolder
-            Mock Invoke-RestMethod { [pscustomobject]@{ id = 'Module1'; version = '3.0.0'; validationErrors = @('Module dependency Module2 3.0.0 is not installed') } } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/errors' }
+            Mock Invoke-PlatformApi { [pscustomobject]@{ id = 'Module1'; version = '3.0.0'; validationErrors = @('Module dependency Module2 3.0.0 is not installed') } } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/errors' }
 
             $run = Invoke-StartScript $folder -InstallSampleData
 
@@ -288,33 +322,79 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike '*The installed modules check failed, so the sample data and the admin password are skipped*'
             # Outside Development the platform gives no reason in diagnostics/errors; its log has it.
             $run.Output | Should -BeLike '*docker compose logs vc-platform-web*'
-            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { "$Uri" -like '*/sampledata/*' -or "$Uri" -like '*/users/admin/resetpassword' }
+            Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/sampledata/*' -or "$Uri" -like '*/users/admin/resetpassword' }
         }
 
         It 'calls the platform on 127.0.0.1 only, and asks Docker about the platform''s own service during the wait' {
-            Mock Get-ServiceRestartCount { [pscustomobject]@{ RestartCount = 0; Problem = $null } }
             Mock Get-ServiceLogTail { 'log line' }
             Mock Watch-Url-Up { $null = & $GetRestartCount; $null = & $OnFailureLog; $true }
 
             $run = Invoke-StartScript (New-TestSolutionFolder) -InstallSampleData
 
             $run.ExitCode | Should -Be 0 -Because $run.Output
-            Should -Invoke Get-ServiceRestartCount -Times 1 -Exactly -ParameterFilter { $Service -ceq 'vc-platform-web' }
+            Should -Invoke Get-ServiceState -ParameterFilter { $Service -ceq 'vc-platform-web' }
             Should -Invoke Get-ServiceLogTail -Times 1 -Exactly -ParameterFilter { $Service -ceq 'vc-platform-web' }
             Should -Invoke Get-AuthToken -Times 0 -ParameterFilter { $AppAuthUrl -notlike 'http*://127.0.0.1:*' }
-            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { "$Uri" -notlike 'http*://127.0.0.1:*' }
+            Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -notlike 'http*://127.0.0.1:*' }
             foreach ($path in 'diagnostics/systeminfo', 'sampledata/autoinstall', 'users/admin/resetpassword') {
-                Should -Invoke Invoke-RestMethod -Times 1 -ParameterFilter { "$Uri" -like "http*://127.0.0.1:*/$path" }
+                Should -Invoke Invoke-PlatformApi -Times 1 -ParameterFilter { "$Uri" -like "http*://127.0.0.1:*/$path" }
             }
         }
 
-        It 'calls the platform without a proxy, and with a time limit: 30 seconds, 5 minutes for the call that starts the sample data' {
+        It 'watches the platform''s container during every call, and shows its log when it ends' {
+            Mock Get-ContainerEndReason { 'its container restarted' }
+            Mock Get-ServiceLogTail { 'the end of the log' }
+            # Asked during the run, as the calls do: the monitor reads start's own variables.
+            Mock Invoke-PlatformApi {
+                $global:StartScriptCalls.Add("$(& $Monitor.GetEndReason); $(& $Monitor.ShowLog)")
+                [pscustomobject]@{ id = 'notification-1' }
+            } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+
             $run = Invoke-StartScript (New-TestSolutionFolder) -InstallSampleData
 
             $run.ExitCode | Should -Be 0 -Because $run.Output
-            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { -not $NoProxy }
-            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' -and $ConnectionTimeoutSeconds -eq 300 -and $OperationTimeoutSeconds -eq 300 }
-            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { "$Uri" -notlike '*/sampledata/autoinstall' -and ($ConnectionTimeoutSeconds -ne 30 -or $OperationTimeoutSeconds -ne 30) }
+            Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { -not $Monitor }
+            Should -Invoke Get-AuthToken -Times 0 -ParameterFilter { -not $Monitor }
+            $global:StartScriptCalls | Should -Contain 'its container restarted; the end of the log'
+        }
+
+        It 'does not blame the password when the platform gives no answer to the sign-in' {
+            Mock Get-AuthToken { throw [System.InvalidOperationException]::new('The platform gave no answer to POST /connect/token: its container restarted') }
+
+            $run = Invoke-StartScript (New-TestSolutionFolder) -InstallSampleData
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*Could not sign in*its container restarted*'
+            $run.Output | Should -Not -BeLike '*accepts none of the admin passwords*'
+        }
+
+        It 'does not set the admin password while an import may still be running: the import would overwrite it' {
+            Mock Invoke-PlatformApi { throw [System.InvalidOperationException]::new('The platform gave no answer to POST /x: nothing came') } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
+
+            $run = Invoke-StartScript (New-TestSolutionFolder) -InstallSampleData
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*import may still be running*ADMIN_PASSWORD is not applied*'
+            Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/resetpassword' }
+        }
+
+        It 'waits for an import of an earlier run before it sets the admin password' {
+            # start asks, the import script asks, then once after each poll: it ends after the second one.
+            $global:StartScriptStates = [System.Collections.Generic.Queue[string]]::new([string[]]@('Processing', 'Processing', 'Processing', 'Completed'))
+            Mock Get-SampleDataState { $global:StartScriptStates.Dequeue() }
+            Mock Invoke-PlatformApi { } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
+
+            $run = Invoke-StartScript (New-TestSolutionFolder)
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -BeLike '*already running*Applied ADMIN_PASSWORD*'
+            Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/autoinstall' }
+        }
+
+        It 'prints the warning about an old Docker Engine' {
+            Mock Get-DockerEngineWarning { 'Docker Engine 27 is old' }
+
+            (Invoke-StartScript (New-TestSolutionFolder)).Output | Should -BeLike '*Docker Engine 27 is old*'
         }
 
         It 'warns, skips the platform checks and exits 1 when the platform does not become ready' {
@@ -327,12 +407,12 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike '*The non-interactive run failed:*'
             $run.Output | Should -BeLike '*did not become ready*see the platform log: docker compose logs vc-platform-web*'
             Should -Invoke Get-AuthToken -Times 0
-            Should -Invoke Invoke-RestMethod -Times 0
+            Should -Invoke Invoke-PlatformApi -Times 0
         }
 
         It 'warns, carries on, and exits 1 when the sample data setup fails' {
             $folder = New-TestSolutionFolder
-            Mock Invoke-RestMethod { throw [System.Net.Http.HttpRequestException]::new('500 Internal Server Error') } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+            Mock Invoke-PlatformApi { throw [System.Net.Http.HttpRequestException]::new('500 Internal Server Error') } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
 
             $run = Invoke-StartScript $folder -InstallSampleData
 
@@ -340,12 +420,12 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike '*The non-interactive run failed:*'
             $run.Output | Should -BeLike '*Sample data setup failed; the solution is running anyway.*'
             $run.Output | Should -BeLike '*┌ Checking installed modules*Modules installed: 3*└ Completed*'
-            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+            Should -Invoke Invoke-PlatformApi -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
         }
 
         It 'ends an interactive run whose sample data setup failed with "Done with warnings" and exits 0' {
             $folder = New-TestSolutionFolder
-            Mock Invoke-RestMethod { throw [System.Net.Http.HttpRequestException]::new('500 Internal Server Error') } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+            Mock Invoke-PlatformApi { throw [System.Net.Http.HttpRequestException]::new('500 Internal Server Error') } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
 
             $run = Invoke-StartScript $folder -InstallSampleData -Interactive
 
@@ -363,12 +443,12 @@ Describe 'start.ps1' -Tag 'Unit' {
 
             $run.ExitCode | Should -Be 1
             $run.Output | Should -BeLike '*accepts none of the admin passwords*locked for 15 minutes*'
-            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { "$Uri" -like '*/diagnostics/*' -or "$Uri" -like '*/sampledata/*' -or "$Uri" -like '*/users/admin/resetpassword' }
+            Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/diagnostics/*' -or "$Uri" -like '*/sampledata/*' -or "$Uri" -like '*/users/admin/resetpassword' }
         }
 
         It 'warns and exits 1 when the platform rejects the new admin password' {
             $folder = New-TestSolutionFolder
-            Mock Invoke-RestMethod { [pscustomobject]@{ succeeded = $false; errors = @('PasswordTooShort') } } -ParameterFilter { "$Uri" -like '*/users/admin/resetpassword' }
+            Mock Invoke-PlatformApi { [pscustomobject]@{ succeeded = $false; errors = @('PasswordTooShort') } } -ParameterFilter { "$Uri" -like '*/users/admin/resetpassword' }
 
             $run = Invoke-StartScript $folder
 
@@ -452,12 +532,55 @@ Describe 'start.ps1' -Tag 'Unit' {
         It 'passes the modules check with a single module' {
             $platform = New-PrebuiltPlatformFolder
             $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml' -Values @{ PLATFORM_SOURCE_PATH = $platform }
-            Mock Invoke-RestMethod { [pscustomobject]@{ installedModules = @([pscustomobject]@{ id = 'Module1'; version = '3.0.0' }) } } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/systeminfo' }
+            Mock Invoke-PlatformApi { [pscustomobject]@{ installedModules = @([pscustomobject]@{ id = 'Module1'; version = '3.0.0' }) } } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/systeminfo' }
 
             $run = Invoke-StartScript $folder
 
             $run.ExitCode | Should -Be 0 -Because $run.Output
             $run.Output | Should -BeLike '*┌ Checking installed modules*Modules installed: 1*└ Completed*'
+        }
+
+        It 'sees that the process of the platform ended, during the wait and during the calls after it' {
+            $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml' -Values @{ PLATFORM_SOURCE_PATH = (New-PrebuiltPlatformFolder) }
+            Mock Get-RunningSourcePlatform { }
+            Mock Watch-Url-Up { $global:StartScriptCalls.Add("wait: $(& $GetEndReason)"); $true }
+            Mock Get-AuthToken { $global:StartScriptCalls.Add("sign-in: $(& $Monitor.GetEndReason)"); 'tok' }
+
+            $run = Invoke-StartScript $folder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $global:StartScriptCalls | Should -Contain 'wait: its process ended'
+            $global:StartScriptCalls | Should -Contain 'sign-in: its process ended'
+        }
+
+        # The import script has a script scope of its own, where the libraries' $script: values are unset.
+        It 'sees from the import script too whether the process of the platform runs: <Case>' -ForEach @(
+            @{ Case = 'it runs'; Ends = $false; Expected = 'import: ' }
+            @{ Case = 'it ended'; Ends = $true; Expected = 'import: its process ended' }
+        ) {
+            $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml' -Values @{ PLATFORM_SOURCE_PATH = (New-PrebuiltPlatformFolder) }
+            $global:StartScriptProcess = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 120' -PassThru
+            try {
+                Mock Start-SourcePlatform {
+                    $null = New-Item -ItemType Directory -Path $LogDir -Force
+                    Set-Content -LiteralPath (Join-Path $LogDir 'platform.pid') -Value "$($global:StartScriptProcess.Id);$($global:StartScriptProcess.StartTime.ToUniversalTime().Ticks)"
+                    $global:StartScriptProcess.Id
+                }
+                $global:StartScriptEndsProcess = $Ends
+                Mock Invoke-PlatformApi {
+                    if ($global:StartScriptEndsProcess) { $global:StartScriptProcess.Kill(); $global:StartScriptProcess.WaitForExit() }
+                    $global:StartScriptCalls.Add("import: $(& $Monitor.GetEndReason)")
+                    [pscustomobject]@{ id = 'notification-1' }
+                } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+
+                $null = Invoke-StartScript $folder -InstallSampleData
+
+                $global:StartScriptCalls | Should -Contain $Expected
+            }
+            finally {
+                if (-not $global:StartScriptProcess.HasExited) { $global:StartScriptProcess.Kill() }
+                Remove-Variable -Name StartScriptProcess, StartScriptEndsProcess -Scope Global
+            }
         }
 
         It 'counts no container restarts, and shows and names its log files when it does not become ready' {
@@ -473,7 +596,7 @@ Describe 'start.ps1' -Tag 'Unit' {
 
             $global:StartScriptCalls | Should -Contain 'the reason in the log'
             $run.Output | Should -BeLike '*did not become ready*see the platform log: *platform.log*'
-            Should -Invoke Watch-Url-Up -Times 1 -Exactly -ParameterFilter { -not $GetRestartCount }
+            Should -Invoke Watch-Url-Up -Times 1 -Exactly -ParameterFilter { -not $GetRestartCount -and $GetEndReason }
         }
     }
 
@@ -570,7 +693,7 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
         $run = Invoke-StartScript $stacks.PlatformFolder
 
         $run.ExitCode | Should -Be 0 -Because $run.Output
-        @($global:StartScriptCalls) | Should -Be @('export', 'copy svc_certs svc', 'compose up -d --remove-orphans')
+        @($global:StartScriptCalls) | Should -Be @('export', 'copy svc_certs svc', 'compose up -d --remove-orphans vc-db vc-platform-web', 'platform ready', 'compose up -d --no-deps vc-frontend')
         $document = Read-EnvFile (Join-Path $stacks.PlatformFolder '.env')
         Get-EnvValue -Document $document -Key 'COMPOSE_PROJECT_NAME' | Should -BeExactly 'tenant'
         Get-EnvValue -Document $document -Key 'DB_NAME' | Should -BeExactly 'VirtoCommerce_tenant'
@@ -695,7 +818,7 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
         $run = Invoke-StartScript $stacks.PlatformFolder
 
         $run.ExitCode | Should -Be 0 -Because $run.Output
-        @($global:StartScriptCalls) | Should -Be @('export', 'copy registered:True lock:free', 'compose up -d --remove-orphans')
+        @($global:StartScriptCalls) | Should -Be @('export', 'copy registered:True lock:free', 'compose up -d --remove-orphans vc-db vc-platform-web', 'platform ready', 'compose up -d --no-deps vc-frontend')
         $run.Output | Should -BeLike '*┌ Development certificate*Copied into the certificates volume svc_certs*└ Completed*'
     }
 

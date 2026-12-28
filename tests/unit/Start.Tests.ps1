@@ -26,21 +26,25 @@ BeforeAll {
         $global:StartTestPlatform = @{ Password = 'store' }
         Mock Invoke-Preflight { }
         Mock Invoke-DockerCompose { $global:LASTEXITCODE = 0 }
+        Mock Get-ComposeServiceNames { 'vc-db', 'vc-platform-web' }
+        Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = '2026-12-28T12:00:00Z'; Problem = $null } }
+        Mock Get-DockerEngineWarning { }
         Mock Watch-Url-Up { $true }
         Mock Start-Sleep { }
+        Mock Get-SampleDataState { 'Undefined' }
         Mock Get-AuthToken { if ($Password -ceq $global:StartTestPlatform.Password) { 'tok' } else { $null } }
-        Mock Invoke-RestMethod { [pscustomobject]@{ installedModules = @(1..3 | ForEach-Object { [pscustomobject]@{ id = "Module$_"; version = '3.0.0' } }) } } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/systeminfo' }
-        Mock Invoke-RestMethod { } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/errors' }
-        Mock Invoke-RestMethod {
+        Mock Invoke-PlatformApi { [pscustomobject]@{ installedModules = @(1..3 | ForEach-Object { [pscustomobject]@{ id = "Module$_"; version = '3.0.0' } }) } } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/systeminfo' }
+        Mock Invoke-PlatformApi { } -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/errors' }
+        Mock Invoke-PlatformApi {
             $global:StartTestPlatform.Password = ($Body | ConvertFrom-Json).newPassword
             [pscustomobject]@{ succeeded = $true }
         } -ParameterFilter { "$Uri" -like '*/users/admin/resetpassword' }
         # The sample data's Users section updates the admin with its own password hash, the seeded one.
-        Mock Invoke-RestMethod {
+        Mock Invoke-PlatformApi {
             $global:StartTestPlatform.Password = 'store'
             [pscustomobject]@{ id = 'notification-1' }
         } -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
-        Mock Invoke-RestMethod { [pscustomobject]@{ notifyEvents = [pscustomobject]@{ errorCount = 0; finished = '2026-11-10T00:00:00Z' } } } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
+        Mock Invoke-PlatformApi { [pscustomobject]@{ notifyEvents = [pscustomobject]@{ errorCount = 0; finished = '2026-11-10T00:00:00Z' } } } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
     }
 
     function script:Invoke-Start {
@@ -80,7 +84,7 @@ Describe 'Start' -Tag 'Unit' {
             $adminPassword = Get-EnvValue -Document (Read-EnvFile (Join-Path $folder '.env')) -Key 'ADMIN_PASSWORD'
             $adminPassword | Should -Not -BeNullOrEmpty
             $global:StartTestPlatform.Password | Should -BeExactly $adminPassword
-            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+            Should -Invoke Invoke-PlatformApi -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
         }
 
         # Identity locks admin for 15 minutes after 5 failed sign-ins: a refused sign-in stops the run before anything
@@ -97,7 +101,7 @@ Describe 'Start' -Tag 'Unit' {
             $printed | Should -Match 'locked for 15 minutes'
             Get-EnvValue -Document (Read-EnvFile (Join-Path $folder '.env')) -Key 'ADMIN_PASSWORD' | Should -BeNullOrEmpty
             Should -Invoke Get-AuthToken -Times 1 -Exactly
-            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { "$Uri" -like '*/diagnostics/*' -or "$Uri" -like '*/sampledata/*' -or "$Uri" -like '*/resetpassword' }
+            Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/diagnostics/*' -or "$Uri" -like '*/sampledata/*' -or "$Uri" -like '*/resetpassword' }
         }
 
         It 'skips the modules check, the sample data and the admin password when the platform never gets ready' {
@@ -111,7 +115,7 @@ Describe 'Start' -Tag 'Unit' {
             $printed | Should -Match 'did not become ready'
             $printed | Should -Match 'The non-interactive run failed: the platform did not become ready'
             Should -Invoke Get-AuthToken -Times 0 -Exactly
-            Should -Invoke Invoke-RestMethod -Times 0 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+            Should -Invoke Invoke-PlatformApi -Times 0 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
         }
 
         It 'keeps ADMIN_PASSWORD on a later start that skips the sample data' {
@@ -123,7 +127,7 @@ Describe 'Start' -Tag 'Unit' {
 
             $adminPassword = Get-EnvValue -Document (Read-EnvFile (Join-Path $folder '.env')) -Key 'ADMIN_PASSWORD'
             $global:StartTestPlatform.Password | Should -BeExactly $adminPassword
-            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
+            Should -Invoke Invoke-PlatformApi -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' }
         }
 
         It 'restores a preset ADMIN_PASSWORD after the sample data import, signing in once per run' {
@@ -274,7 +278,7 @@ Describe 'Start' -Tag 'Unit' {
             $launch.Command.WorkingDirectory | Should -Be $platform
             $launch.LogDir | Should -Be (Join-Path $folder 'logs')
             Should -Invoke Watch-Url-Up -Times 1 -Exactly
-            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/systeminfo' }
+            Should -Invoke Invoke-PlatformApi -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/api/platform/diagnostics/systeminfo' }
         }
 
         It 'drops the Docker platform that .env still lists, so only the platform from source runs on PLATFORM_PORT' {

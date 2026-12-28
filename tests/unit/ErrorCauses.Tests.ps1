@@ -50,32 +50,6 @@ Describe 'Errors that keep their cause' -Tag 'Unit' {
         }
     }
 
-    Context 'Get-AuthToken' {
-        It 'returns $null quietly when the platform refuses the password (HTTP 400, invalid_grant)' {
-            Mock Invoke-WebRequest {
-                $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::BadRequest)
-                $exception = [Microsoft.PowerShell.Commands.HttpResponseException]::new('Response status code does not indicate success: 400 (Bad Request).', $response)
-                $record = [System.Management.Automation.ErrorRecord]::new($exception, 'WebCmdletWebResponseException', 'InvalidOperation', $null)
-                $record.ErrorDetails = [System.Management.Automation.ErrorDetails]::new('{"error":"invalid_grant","code":"login_failed","error_description":"Login attempt failed. Please check your credentials."}')
-                throw $record
-            }
-
-            $token = Get-AuthToken 'https://localhost:8090/connect/token' 'admin' 'wrong' -WarningVariable warnings -WarningAction SilentlyContinue
-
-            $token | Should -BeNullOrEmpty
-            $warnings | Should -BeNullOrEmpty
-        }
-
-        It 'returns $null and warns with the reason when the platform cannot answer' {
-            Mock Invoke-WebRequest { throw [System.Net.Http.HttpRequestException]::new('Connection refused (localhost:8090)') }
-
-            $token = Get-AuthToken 'https://localhost:8090/connect/token' 'admin' 'store' -WarningVariable warnings -WarningAction SilentlyContinue
-
-            $token | Should -BeNullOrEmpty
-            ($warnings -join "`n") | Should -Match 'Connection refused'
-        }
-    }
-
     Context 'Watch-Url-Up' {
         It 'ends with the last reason when the URL never answers 200' {
             Mock Start-Sleep { }

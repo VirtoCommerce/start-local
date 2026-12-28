@@ -61,7 +61,9 @@ Run it unattended with the parameters below and `-nonInteractive`:
 ./install.ps1 -nonInteractive -dbProvider postgres -releaseChannel stable
 ```
 
-After `docker compose up`, the services keep running whatever fails. Two failures stop the run with exit `1` in any mode, because the steps after them would fail too or leave a half-done import: the platform refusing every admin password (after 5 failed sign-ins in a row it keeps admin locked for 15 minutes, the right password included), and the installed modules check. The other failures only warn: the platform not becoming ready (after 15 minutes, or sooner when its container keeps crashing), the sample data, applying `ADMIN_PASSWORD`, or es-setup giving up on Kibana's password. A non-interactive run then exits `1`, and an interactive one `0`.
+After `docker compose up`, the services keep running whatever fails. Two failures stop the run with exit `1` in any mode, because the steps after them would fail too or leave a half-done import: the sign-in (the platform refuses every admin password, or gives no answer; after 5 failed sign-ins in a row it keeps admin locked for 15 minutes, the right password included), and the installed modules check. The other failures only warn: the platform not becoming ready (after 15 minutes, or sooner when its container keeps crashing; the storefront is not started then), the sample data, applying `ADMIN_PASSWORD`, or es-setup giving up on Kibana's password. A non-interactive run then exits `1`, and an interactive one `0`.
+
+Once the platform is ready, `start.ps1` waits for a slow answer as long as the platform is alive. It gives up only when the platform crashed, when it is stuck (`/health` has been silent for 5 minutes), or after 30 minutes without an answer or any progress of the sample data import.
 
 The old one-liner (`VirtoLocal_create_local_files.ps1` from `dev`) still works: it forwards to the latest release.
 
@@ -129,7 +131,7 @@ To start from the recommended modules, start from a clean folder: a full `./remo
 
 ### Sample Data Installation
 
-Sample data (catalogs, products, and so on) is imported only when you ask for it: pass `-installSampleData` to `install.ps1`, `build.ps1` or `start.ps1`, usually once, on the first install. The platform imports it into any database that never had it, an existing one with your data included, so no run imports it unasked. In a non-interactive run, `ADMIN_PASSWORD` is applied again after the import, whose users reset admin to the seeded password.
+Sample data (catalogs, products, and so on) is imported only when you ask for it: pass `-installSampleData` to `install.ps1`, `build.ps1` or `start.ps1`, usually once, on the first install. The platform imports it into any database that never had it, an existing one with your data included, so no run imports it unasked. In a non-interactive run, `ADMIN_PASSWORD` is applied again after the import, whose users reset admin to the seeded password. `start.ps1` waits until the import ends, also for one that an earlier run started. When it has to stop waiting, it leaves `ADMIN_PASSWORD` unapplied: run it again once the import has ended.
 
 ### Created Files and Folders
 

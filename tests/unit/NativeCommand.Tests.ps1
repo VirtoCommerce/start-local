@@ -135,6 +135,12 @@ Describe 'Invoke-NativeWithin' -Tag 'Unit' {
         $result.Problem | Should -BeExactly 'did not answer within 1 s'
     }
 
+    It 'closes the wait on both streams: a command that closes its output and goes on is stopped too' -Skip:$IsWindows {
+        $result = Invoke-NativeWithin sh '-c', 'exec >&- 2>&-; sleep 15' -TimeoutSeconds 1
+
+        $result.Problem | Should -BeExactly 'did not answer within 1 s'
+    }
+
     It 'gives the reason a command cannot be started' {
         $result = Invoke-NativeWithin 'no-such-command-start-local' '--version'
 

@@ -1,5 +1,6 @@
-# The parsing of platform and GitHub API replies, offline: Invoke-RestMethod and Invoke-WebRequest are mocked with
-# recorded replies (JSON text through ConvertFrom-Json, as the real cmdlets hand them back).
+# The parsing of platform and GitHub API replies, offline: the calls are mocked with recorded replies (JSON text through
+# ConvertFrom-Json, as Invoke-PlatformApi and Invoke-RestMethod hand them back). The calls to the platform themselves are
+# tested in PlatformCalls.Tests.ps1.
 BeforeAll {
     . "$PSScriptRoot/../../scripts/_init.ps1"
 
@@ -8,60 +9,38 @@ BeforeAll {
     # A refused password: 400 with SecurityErrorDescriber.LoginFailed().
     $script:RefusedTokenReply = '{"error":"invalid_grant","code":"login_failed","error_description":"Login attempt failed. Please check your credentials."}'
     # POST /api/platform/security/users/admin/resetpassword (an ASP.NET Identity result).
-    function script:New-BadRequestError {
-        # What Invoke-WebRequest throws for a 400 reply (without -SkipHttpErrorCheck): the HttpResponseException, with the
-        # reply body in ErrorDetails. -Body: the reply, a refused password by default.
+    function script:New-BadRequestReply {
+        # A 400 reply of the token endpoint: a refused password by default.
         param([string]$Body = $script:RefusedTokenReply)
-        $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::BadRequest)
-        $exception = [Microsoft.PowerShell.Commands.HttpResponseException]::new('Response status code does not indicate success: 400 (Bad Request).', $response)
-        $record = [System.Management.Automation.ErrorRecord]::new($exception, 'WebCmdletWebResponseException', 'InvalidOperation', $null)
-        $record.ErrorDetails = [System.Management.Automation.ErrorDetails]::new($Body)
-        $record
+        [pscustomobject]@{ StatusCode = 400; Content = $Body }
     }
-    $script:ResetAcceptedReply ='{"succeeded":true,"errors":[]}'
+    $script:ResetAcceptedReply = '{"succeeded":true,"errors":[]}'
     $script:ResetRefusedReply = '{"succeeded":false,"errors":["Passwords must have at least one non alphanumeric character."]}'
 }
 
 Describe 'API replies' -Tag 'Unit' {
     Context 'Get-AuthToken' {
         It 'returns the access token of a recorded token reply, sending the password grant' {
-            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:TokenReply } }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:TokenReply } }
 
             Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'p4ss' |
                 Should -BeExactly 'eyJhbGciOiJSUzI1NiJ9.recorded'
 
-            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+            Should -Invoke Invoke-PlatformRequest -Times 1 -Exactly -ParameterFilter {
                 $Uri -ceq 'https://localhost:8090/connect/token' -and $Method -eq 'Post' -and
                 $ContentType -ceq 'application/x-www-form-urlencoded' -and
                 $Body.grant_type -ceq 'password' -and $Body.username -ceq 'admin' -and $Body.password -ceq 'p4ss'
             }
         }
 
-        It 'passes -SkipCertificateCheck: the platform serves the development certificate' {
-            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:TokenReply } }
-
-            $null = Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'p4ss'
-
-            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $SkipCertificateCheck }
-            Should -Invoke Invoke-WebRequest -Times 0 -ParameterFilter { -not $SkipCertificateCheck }
-        }
-
-        It 'signs in without a proxy, and waits 30 seconds at most' {
-            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:TokenReply } }
-
-            $null = Get-AuthToken 'http://127.0.0.1:8090/connect/token' 'admin' 'store'
-
-            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $NoProxy -and $ConnectionTimeoutSeconds -eq 30 -and $OperationTimeoutSeconds -eq 30 }
-        }
-
-        It 'returns null for a refused password (Invoke-WebRequest throws on the 400 invalid_grant reply)' {
-            Mock Invoke-WebRequest { throw (New-BadRequestError) }
+        It 'returns null for a refused password (a 400 invalid_grant reply)' {
+            Mock Invoke-PlatformRequest { New-BadRequestReply }
 
             Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' | Should -BeNullOrEmpty
         }
 
         It 'treats a refused password quietly: no warning, the caller tries the next candidate' {
-            Mock Invoke-WebRequest { throw (New-BadRequestError) }
+            Mock Invoke-PlatformRequest { New-BadRequestReply }
 
             $null = Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue
 
@@ -69,7 +48,7 @@ Describe 'API replies' -Tag 'Unit' {
         }
 
         It 'treats invalid_grant without the platform''s code quietly too (another OpenIddict server)' {
-            Mock Invoke-WebRequest { throw (New-BadRequestError -Body '{"error":"invalid_grant"}') }
+            Mock Invoke-PlatformRequest { New-BadRequestReply -Body '{"error":"invalid_grant"}' }
 
             $null = Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue
 
@@ -77,7 +56,7 @@ Describe 'API replies' -Tag 'Unit' {
         }
 
         It 'writes the platform''s reason for a refused password to the verbose stream' {
-            Mock Invoke-WebRequest { throw (New-BadRequestError) }
+            Mock Invoke-PlatformRequest { New-BadRequestReply }
 
             $verbose = Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -Verbose 4>&1
 
@@ -90,7 +69,7 @@ Describe 'API replies' -Tag 'Unit' {
             @{ Code = 'password_expired'; Description = 'Your password has been expired and must be changed.' }
         ) {
             $refusedReply = "{`"error`":`"invalid_grant`",`"code`":`"$Code`",`"error_description`":`"$Description`"}"
-            Mock Invoke-WebRequest { throw (New-BadRequestError -Body $refusedReply) }
+            Mock Invoke-PlatformRequest { New-BadRequestReply -Body $refusedReply }
 
             Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue |
                 Should -BeNullOrEmpty
@@ -104,7 +83,7 @@ Describe 'API replies' -Tag 'Unit' {
             @{ OAuthError = 'invalid_client'; Description = 'The client application was not found in the database.' }
         ) {
             $tokenErrorReply = "{`"error`":`"$OAuthError`",`"error_description`":`"$Description`"}"
-            Mock Invoke-WebRequest { throw (New-BadRequestError -Body $tokenErrorReply) }
+            Mock Invoke-PlatformRequest { New-BadRequestReply -Body $tokenErrorReply }
 
             Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue |
                 Should -BeNullOrEmpty
@@ -120,8 +99,8 @@ Describe 'API replies' -Tag 'Unit' {
             # ConvertFrom-Json refuses keys that differ only in case; that must not end start.
             @{ Label = 'keys that differ only in case'; ReplyBody = '{"error":"invalid_grant","Error":"x"}'; Expected = '*status 400*JSON that is not a token reply' }
         ) {
-            # Not $Body: inside the mock that is Invoke-WebRequest's own parameter.
-            Mock Invoke-WebRequest { throw (New-BadRequestError -Body $ReplyBody) }
+            # Not $Body: inside the mock that is Invoke-PlatformRequest's own parameter.
+            Mock Invoke-PlatformRequest { New-BadRequestReply -Body $ReplyBody }
 
             Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue |
                 Should -BeNullOrEmpty
@@ -136,10 +115,10 @@ Describe 'API replies' -Tag 'Unit' {
             @{ Label = 'a 200 that is a JSON array'; Status = 200; Reply = '["CfDJ8-secret-refresh","eyJ-secret-id"]'; Expected = '*JSON that is not a token reply' }
         ) {
             if ($Status -eq 200) {
-                Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = $Reply } }
+                Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = $Reply } }
             }
             else {
-                Mock Invoke-WebRequest { throw (New-BadRequestError -Body $Reply) }
+                Mock Invoke-PlatformRequest { New-BadRequestReply -Body $Reply }
             }
 
             $null = Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue
@@ -151,7 +130,7 @@ Describe 'API replies' -Tag 'Unit' {
 
         It 'shortens a long reply that is not an OAuth reply in its warning' {
             $longBody = '<html>' + ('x' * 5000) + '</html>'
-            Mock Invoke-WebRequest { throw (New-BadRequestError -Body $longBody) }
+            Mock Invoke-PlatformRequest { New-BadRequestReply -Body $longBody }
 
             $null = Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue
 
@@ -160,7 +139,7 @@ Describe 'API replies' -Tag 'Unit' {
         }
 
         It 'warns for a 200 reply without a token whose error is not a refused password' {
-            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = '{"error":"server_error"}' } }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = '{"error":"server_error"}' } }
 
             Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue |
                 Should -BeNullOrEmpty
@@ -169,7 +148,7 @@ Describe 'API replies' -Tag 'Unit' {
         }
 
         It 'returns null, quietly, for a 200 reply that carries the invalid_grant body instead of a token' {
-            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:RefusedTokenReply } }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:RefusedTokenReply } }
 
             Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue |
                 Should -BeNullOrEmpty
@@ -184,7 +163,7 @@ Describe 'API replies' -Tag 'Unit' {
             @{ Label = 'an empty object'; Content = '{}'; Expected = '*status 200*a JSON object with no keys' }
             @{ Label = 'no body'; Content = ''; Expected = '*status 200*no body*' }
         ) {
-            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = $Content } }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = $Content } }
 
             Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' -WarningVariable warnings -WarningAction SilentlyContinue |
                 Should -BeNullOrEmpty
@@ -193,8 +172,15 @@ Describe 'API replies' -Tag 'Unit' {
             "$($warnings[0])" | Should -BeLike $Expected
         }
 
+        It 'throws for a reply that is no answer to a sign-in (<Status>), so that no other password is tried' -ForEach @(@{ Status = 500 }, @{ Status = 503 }) {
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = $Status; Content = '' } }
+
+            { Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' } |
+                Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage "*status $Status*"
+        }
+
         It 'returns the token as a string' {
-            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:TokenReply } }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:TokenReply } }
 
             Get-AuthToken -AppAuthUrl 'https://localhost:8090/connect/token' -Username 'admin' -Password 'x' | Should -BeOfType [string]
         }
@@ -202,27 +188,25 @@ Describe 'API replies' -Tag 'Unit' {
 
     Context 'Get-AdminToken' {
         It 'returns the token of the seeded password after the configured one is refused' {
-            Mock Invoke-WebRequest { throw (New-BadRequestError) } -ParameterFilter { $Body.password -ceq 'configured' }
-            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:TokenReply } } -ParameterFilter { $Body.password -ceq 'store' }
+            Mock Invoke-PlatformRequest { New-BadRequestReply } -ParameterFilter { $Body.password -ceq 'configured' }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:TokenReply } } -ParameterFilter { $Body.password -ceq 'store' }
 
             Get-AdminToken -ApiUrl 'https://localhost:8090' -AdminPassword 'configured' | Should -BeExactly 'eyJhbGciOiJSUzI1NiJ9.recorded'
 
-            Should -Invoke Invoke-WebRequest -Times 2 -Exactly -ParameterFilter { $SkipCertificateCheck -and $Uri -ceq 'https://localhost:8090/connect/token' }
+            Should -Invoke Invoke-PlatformRequest -Times 2 -Exactly -ParameterFilter { $Uri -ceq 'https://localhost:8090/connect/token' }
         }
     }
 
     Context 'Set-AdminPassword' {
-        It 'returns true for a recorded accepted reply and passes -SkipCertificateCheck' {
-            Mock Invoke-RestMethod { $script:ResetAcceptedReply | ConvertFrom-Json }
+        It 'returns true for a recorded accepted reply' {
+            Mock Invoke-PlatformApi { $script:ResetAcceptedReply | ConvertFrom-Json }
 
             Set-AdminPassword -ApiUrl 'https://localhost:8090' -Token 'tok' -NewPassword 'n3w' | Should -BeTrue
 
-            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { $SkipCertificateCheck }
-            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { -not $SkipCertificateCheck }
         }
 
         It 'returns false for a recorded refused reply and warns with the platform errors' {
-            Mock Invoke-RestMethod { $script:ResetRefusedReply | ConvertFrom-Json }
+            Mock Invoke-PlatformApi { $script:ResetRefusedReply | ConvertFrom-Json }
             Mock Write-Warning { }
 
             Set-AdminPassword -ApiUrl 'https://localhost:8090' -Token 'tok' -NewPassword 'weak' | Should -BeFalse
@@ -231,7 +215,7 @@ Describe 'API replies' -Tag 'Unit' {
         }
 
         It 'returns false for a reply without succeeded (an empty 200)' {
-            Mock Invoke-RestMethod { $null }
+            Mock Invoke-PlatformApi { $null }
             Mock Write-Warning { }
 
             Set-AdminPassword -ApiUrl 'https://localhost:8090' -Token 'tok' -NewPassword 'n3w' | Should -BeFalse

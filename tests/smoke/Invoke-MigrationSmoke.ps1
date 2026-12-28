@@ -134,7 +134,7 @@ try {
 
     $adminPassword = [string](Get-EnvValue -Document $document -Key 'ADMIN_PASSWORD')
     Assert-Smoke (-not [string]::IsNullOrEmpty($adminPassword)) 'ADMIN_PASSWORD is set in .env'
-    # Only a refused password (400 invalid_grant) proves C1 changed it: Get-AuthToken returns $null for any failure, a 5xx too.
+    # Only a refused password (400 invalid_grant) proves C1 changed it: Get-AuthToken returns $null for any refusal.
     $callOptions = Get-PlatformCallOptions
     $seededReply = Invoke-WebRequest -Uri "$platformUrl/connect/token" -Method Post -ContentType 'application/x-www-form-urlencoded' `
         -Body @{ username = 'admin'; password = 'store'; grant_type = 'password' } @callOptions -SkipHttpErrorCheck

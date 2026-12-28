@@ -1,7 +1,7 @@
 BeforeAll {
     . "$PSScriptRoot/../../scripts/_init.ps1"
 
-    # What Get-ServiceRestartCount returns: a count, or the reason there is none.
+    # What Get-ServiceState returns, as far as the wait reads it: a count, or the reason there is none.
     function script:New-RestartCount {
         param([AllowNull()][object]$RestartCount, $Problem)
         [pscustomobject]@{ RestartCount = $RestartCount; Problem = $Problem }
@@ -65,32 +65,42 @@ Describe 'AdminPassword' -Tag 'Unit' {
         }
 
         It 'sends one sign-in request per candidate and never retries a refusal' {
-            Mock Invoke-WebRequest { throw 'invalid_grant' } -ParameterFilter { $Body.password -ceq 's3cret' }
-            Mock Invoke-WebRequest { [pscustomobject]@{ Content = '{"access_token":"tok"}' } } -ParameterFilter { $Body.password -ceq 'store' }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 400; Content = '{"error":"invalid_grant"}' } } -ParameterFilter { $Body.password -ceq 's3cret' }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = '{"access_token":"tok"}' } } -ParameterFilter { $Body.password -ceq 'store' }
 
             Get-AdminToken -ApiUrl 'http://localhost:8090' -AdminPassword 's3cret' | Should -BeExactly 'tok'
 
-            Should -Invoke Invoke-WebRequest -Times 2 -Exactly
-            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Body.password -ceq 's3cret' }
-            Should -Invoke Invoke-WebRequest -Times 0 -ParameterFilter { $MaximumRetryCount -gt 0 }
+            Should -Invoke Invoke-PlatformRequest -Times 2 -Exactly
+            Should -Invoke Invoke-PlatformRequest -Times 1 -Exactly -ParameterFilter { $Body.password -ceq 's3cret' }
+        }
+
+        It 'tries no other password when the platform gives no answer: none was refused' {
+            Mock Invoke-PlatformRequest { throw [System.InvalidOperationException]::new('The platform gave no answer to POST /connect/token: its container restarted') }
+
+            { Get-AdminToken -ApiUrl 'http://localhost:8090' -AdminPassword 's3cret' } | Should -Throw -ExpectedMessage '*its container restarted*'
+
+            Should -Invoke Invoke-PlatformRequest -Times 1 -Exactly
+        }
+
+        It 'watches the platform while it waits for the sign-in' {
+            $monitor = New-PlatformMonitor -ApiUrl 'http://localhost:8090'
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = '{"access_token":"tok"}' } }
+
+            $null = Get-AdminToken -ApiUrl 'http://localhost:8090' -Monitor $monitor
+
+            Should -Invoke Invoke-PlatformRequest -Times 1 -Exactly -ParameterFilter { $Monitor -eq $monitor }
         }
     }
 
     Context 'Get-AuthToken' {
-        It 'returns null when the request fails' {
-            Mock Invoke-WebRequest { throw 'connection refused' }
-
-            Get-AuthToken -AppAuthUrl 'http://localhost:8090/connect/token' -Username 'admin' -Password 'x' | Should -BeNullOrEmpty
-        }
-
         It 'returns null when the response has no access token' {
-            Mock Invoke-WebRequest { [pscustomobject]@{ Content = '{"error":"invalid_grant"}' } }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = '{"error":"invalid_grant"}' } }
 
             Get-AuthToken -AppAuthUrl 'http://localhost:8090/connect/token' -Username 'admin' -Password 'x' | Should -BeNullOrEmpty
         }
 
         It 'returns the access token' {
-            Mock Invoke-WebRequest { [pscustomobject]@{ Content = '{"access_token":"abc"}' } }
+            Mock Invoke-PlatformRequest { [pscustomobject]@{ StatusCode = 200; Content = '{"access_token":"abc"}' } }
 
             Get-AuthToken -AppAuthUrl 'http://localhost:8090/connect/token' -Username 'admin' -Password 'x' | Should -BeExactly 'abc'
         }
@@ -98,11 +108,11 @@ Describe 'AdminPassword' -Tag 'Unit' {
 
     Context 'Set-AdminPassword' {
         It 'posts the reset' {
-            Mock Invoke-RestMethod { [pscustomobject]@{ succeeded = $true } }
+            Mock Invoke-PlatformApi { [pscustomobject]@{ succeeded = $true } }
 
             Set-AdminPassword -ApiUrl 'http://localhost:8090' -Token 'tok' -NewPassword 'n3w' | Should -BeTrue
 
-            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
+            Should -Invoke Invoke-PlatformApi -Times 1 -Exactly -ParameterFilter {
                 $Uri -ceq 'http://localhost:8090/api/platform/security/users/admin/resetpassword' -and
                 $Method -eq 'Post' -and
                 $Headers.Authorization -ceq 'Bearer tok' -and
@@ -112,17 +122,45 @@ Describe 'AdminPassword' -Tag 'Unit' {
         }
 
         It 'returns false when the platform rejects the password' {
-            Mock Invoke-RestMethod { [pscustomobject]@{ succeeded = $false; errors = @('too weak') } }
+            Mock Invoke-PlatformApi { [pscustomobject]@{ succeeded = $false; errors = @('too weak') } }
             Mock Write-Warning {}
 
             Set-AdminPassword -ApiUrl 'http://localhost:8090' -Token 'tok' -NewPassword 'n3w' | Should -BeFalse
         }
 
         It 'returns false when the request fails' {
-            Mock Invoke-RestMethod { throw 'unauthorized' }
+            Mock Invoke-PlatformApi { throw 'unauthorized' }
             Mock Write-Warning {}
 
             Set-AdminPassword -ApiUrl 'http://localhost:8090' -Token 'tok' -NewPassword 'n3w' | Should -BeFalse
+        }
+    }
+
+    Context 'Set-AdminPassword, when the token no longer counts or the answer is lost' {
+        It 'signs in again when the token has expired (a long import), and applies the password' {
+            Mock Invoke-PlatformApi { throw [System.Net.Http.HttpRequestException]::new('401', $null, [System.Net.HttpStatusCode]::Unauthorized) } -ParameterFilter { $Headers.Authorization -ceq 'Bearer old' }
+            Mock Invoke-PlatformApi { [pscustomobject]@{ succeeded = $true } } -ParameterFilter { $Headers.Authorization -ceq 'Bearer new' }
+
+            Set-AdminPassword -ApiUrl 'http://localhost:8090' -Token 'old' -NewPassword 'n3w' -GetToken { 'new' } | Should -BeTrue
+
+            Should -Invoke Invoke-PlatformApi -Times 2 -Exactly
+        }
+
+        It 'signs in again only once' {
+            Mock Invoke-PlatformApi { throw [System.Net.Http.HttpRequestException]::new('401', $null, [System.Net.HttpStatusCode]::Unauthorized) }
+
+            Set-AdminPassword -ApiUrl 'http://localhost:8090' -Token 'old' -NewPassword 'n3w' -GetToken { 'new' } -WarningVariable warnings -WarningAction SilentlyContinue | Should -BeFalse
+
+            Should -Invoke Invoke-PlatformApi -Times 2 -Exactly
+            "$warnings" | Should -BeLike '*Failed to reset the admin password*401*'
+        }
+
+        It 'does not call the password unapplied when no answer came: the platform may have set it' {
+            Mock Invoke-PlatformApi { throw [System.InvalidOperationException]::new('The platform gave no answer to POST /x: its container restarted') }
+
+            Set-AdminPassword -ApiUrl 'http://localhost:8090' -Token 'tok' -NewPassword 'n3w' -WarningVariable warnings -WarningAction SilentlyContinue | Should -BeFalse
+
+            "$warnings" | Should -BeLike '*did not confirm the admin password*its container restarted*may be set already*'
         }
     }
 
@@ -214,7 +252,7 @@ Describe 'AdminPassword' -Tag 'Unit' {
             $null = Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 1 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { New-RestartCount $null "'docker compose ps' failed: permission denied" }
 
             @($script:printed | Where-Object { $_ -like '*permission denied*' }) | Should -HaveCount 1
-            $script:printed -join "`n" | Should -BeLike '*cannot see whether*keeps crashing*permission denied*'
+            $script:printed -join "`n" | Should -BeLike '*could not check whether*keeps crashing*permission denied*'
         }
 
         It 'ends at the time limit when requests hang, and gives the last one only the time that is left' {
@@ -253,6 +291,32 @@ Describe 'AdminPassword' -Tag 'Unit' {
             Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200 } }
 
             Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 1 -RetrySeconds 15 -WaitSeconds 90 | Should -BeTrue
+        }
+
+        It 'stops at once when the platform is gone for good, with the reason and its log' {
+            Mock Invoke-WebRequest { throw 'connection refused' }
+            $script:printed = [System.Collections.Generic.List[string]]::new()
+            Mock Write-Host { $script:printed.Add("$Object") }
+            $script:logCalls = 0
+
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -WaitSeconds 0 -OnFailureLog { $script:logCalls++ } -GetEndReason { 'its process ended' } | Should -BeFalse
+
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly
+            $script:logCalls | Should -Be 1
+            $script:printed -join "`n" | Should -BeLike '*http://localhost:8090*its process ended*'
+        }
+
+        It 'names its limit in minutes, and a request that timed out in seconds' {
+            Mock Invoke-WebRequest { throw [System.Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout of 30 seconds elapsing.') }
+            $script:printed = [System.Collections.Generic.List[string]]::new()
+            Mock Write-Host { $script:printed.Add("$Object") }
+
+            $null = Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 1 -RetrySeconds 30 -WaitSeconds 0
+
+            $text = $script:printed -join "`n"
+            $text | Should -BeLike '*up to 1 minute, a check every 30 seconds*Attempt 1: no answer within 30 s*did not answer 200 within 1 minute (last: no answer within 30 s)*'
+            $text | Should -Not -BeLike '*HttpClient*'
+            $text | Should -Not -BeLike '*Attempt 1 of*'
         }
 
         It 'never asks a proxy' {

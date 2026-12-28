@@ -183,18 +183,21 @@ Describe 'The container of a service' -Tag 'Unit' {
         }
     }
 
-    Context 'Get-ServiceRestartCount' {
-        It 'asks Compose for the container, in any state, and Docker for its restart count' {
+    Context 'Get-ServiceState' {
+        It 'asks Compose for the container, in any state, and Docker for its restart count, status and last start' {
             Mock Invoke-NativeWithin { New-NativeResult -Output 'abc123' -ErrorOutput 'a warning' } -ParameterFilter { $Arguments[0] -ceq 'compose' }
-            Mock Invoke-NativeWithin { New-NativeResult -Output '4' } -ParameterFilter { $Arguments[0] -ceq 'inspect' }
+            Mock Invoke-NativeWithin { New-NativeResult -Output '4 running 2026-12-28T12:00:00.5Z' } -ParameterFilter { $Arguments[0] -ceq 'inspect' }
 
-            $restarts = Get-ServiceRestartCount 'vc-platform-web'
+            $restarts = Get-ServiceState 'vc-platform-web'
 
+            $restarts.Id | Should -BeExactly 'abc123'
             $restarts.RestartCount | Should -Be 4
+            $restarts.Status | Should -BeExactly 'running'
+            $restarts.StartedAt | Should -BeExactly '2026-12-28T12:00:00.5Z'
             $restarts.Problem | Should -BeNullOrEmpty
 
             Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'compose ps --all --quiet vc-platform-web' }
-            Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'inspect --format {{.RestartCount}} abc123' }
+            Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'inspect --format {{.RestartCount}} {{.State.Status}} {{.State.StartedAt}} abc123' }
         }
 
         It 'has no count, and the reason, when <Case>' -ForEach @(
@@ -205,14 +208,14 @@ Describe 'The container of a service' -Tag 'Unit' {
         ) {
             Mock Invoke-NativeWithin $Reply
 
-            $restarts = Get-ServiceRestartCount 'vc-platform-web'
+            $restarts = Get-ServiceState 'vc-platform-web'
 
             $restarts.RestartCount | Should -BeNullOrEmpty
             $restarts.Problem | Should -BeExactly $Expected
         }
     }
 
-    Context 'Get-ServiceRestartCount, when docker inspect gives no count' {
+    Context 'Get-ServiceState, when docker inspect gives no count' {
         It 'has no count, not 0, and the reason, when <Case>' -ForEach @(
             @{ Case = 'inspect does not answer in time'; Reply = { New-NativeResult -Problem 'did not answer within 20 s' }; Expected = "'docker inspect' did not answer within 20 s" }
             @{ Case = 'inspect fails'; Reply = { New-NativeResult -ExitCode 1 -ErrorOutput 'no such object' }; Expected = "'docker inspect' failed: no such object" }
@@ -222,7 +225,7 @@ Describe 'The container of a service' -Tag 'Unit' {
             Mock Invoke-NativeWithin { New-NativeResult -Output 'abc123' } -ParameterFilter { $Arguments[0] -ceq 'compose' }
             Mock Invoke-NativeWithin $Reply -ParameterFilter { $Arguments[0] -ceq 'inspect' }
 
-            $restarts = Get-ServiceRestartCount 'vc-platform-web'
+            $restarts = Get-ServiceState 'vc-platform-web'
 
             $null -eq $restarts.RestartCount | Should -BeTrue
             $restarts.Problem | Should -BeExactly $Expected
@@ -230,7 +233,55 @@ Describe 'The container of a service' -Tag 'Unit' {
         }
     }
 
+    Context 'Get-ContainerEndReason' {
+        BeforeAll {
+            $script:container = [pscustomobject]@{ Id = 'abc123'; StartedAt = '2026-12-28T12:00:00Z' }
+        }
+
+        It 'is <Expected> when <Case>' -ForEach @(
+            @{ Case = 'it still runs'; Reply = { New-NativeResult -Output '0 running 2026-12-28T12:00:00Z' }; Expected = $null }
+            @{ Case = 'it was started again'; Reply = { New-NativeResult -Output '1 running 2026-12-28T12:05:00Z' }; Expected = 'its container restarted' }
+            @{ Case = 'Docker is restarting it'; Reply = { New-NativeResult -Output '1 restarting 2026-12-28T12:00:00Z' }; Expected = 'its container is restarting' }
+            @{ Case = 'it ended'; Reply = { New-NativeResult -Output '0 exited 2026-12-28T12:00:00Z' }; Expected = 'its container is exited' }
+            @{ Case = 'it was removed'; Reply = { New-NativeResult -ExitCode 1 -ErrorOutput 'Error response from daemon: No such object: abc123' }; Expected = 'its container was removed' }
+            # Docker can stop answering while a container restarts: that says nothing yet.
+            @{ Case = 'Docker does not say'; Reply = { New-NativeResult -Problem 'did not answer within 20 s' }; Expected = $null }
+        ) {
+            Mock Invoke-NativeWithin $Reply
+
+            Get-ContainerEndReason $script:container | Should -BeExactly $Expected
+        }
+    }
+
+    Context 'Get-DockerEngineWarning' {
+        It '<Case>' -Skip:(-not $IsLinux) -ForEach @(
+            @{ Case = 'warns about an engine before 28'; Output = '27.5.1|Ubuntu 24.04.1 LTS'; Warns = $true }
+            @{ Case = 'accepts engine 28'; Output = '28.0.0|Ubuntu 24.04.1 LTS'; Warns = $false }
+            @{ Case = 'accepts an old Docker Desktop, whose engine runs in a virtual machine'; Output = '27.5.1|Docker Desktop'; Warns = $false }
+            @{ Case = 'says nothing about a version it cannot read'; Output = 'dev|Ubuntu 24.04.1 LTS'; Warns = $false }
+        ) {
+            Mock Invoke-NativeWithin { New-NativeResult -Output $Output }
+
+            $warning = Get-DockerEngineWarning
+
+            [bool]$warning | Should -Be $Warns
+            if ($Warns) { $warning | Should -BeLike '*27.5.1*127.0.0.1*28*' }
+        }
+
+        It 'says nothing when Docker does not answer: the preflight reports that' {
+            Mock Invoke-NativeWithin { New-NativeResult -Problem 'did not answer within 20 s' }
+
+            Get-DockerEngineWarning | Should -BeNullOrEmpty
+        }
+    }
+
     Context 'Get-ServiceLogTail' {
+        It 'says why when Docker fails without a word' {
+            Mock Invoke-NativeWithin { New-NativeResult -ExitCode 1 }
+
+            Get-ServiceLogTail 'vc-platform-web' | Should -BeExactly "'docker compose logs vc-platform-web' failed: exit code 1"
+        }
+
         It 'gives the last lines of both streams' {
             Mock Invoke-NativeWithin { New-NativeResult -Output 'out line' -ErrorOutput 'err line' }
 

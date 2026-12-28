@@ -2,15 +2,16 @@ function Watch-Url-Up {
     # Polls $ApiUrl until it answers 200. Returns $false when it does not within the timeout, or when its container keeps
     # crashing.
     # $OnFailureLog (for example { Get-ServiceLogTail vc-platform-web }) runs on every third failed attempt, and
-    # when the wait ends because the container keeps crashing.
-    # $GetRestartCount (for example { Get-ServiceRestartCount vc-platform-web }) returns how often Docker restarted the
+    # when the wait ends because the platform is gone or its container keeps crashing.
+    # $GetEndReason returns why nothing will answer any more ("its process ended"), or nothing: the wait then ends at once.
+    # It is for a platform that nobody restarts.
+    # $GetRestartCount (for example { Get-ServiceState vc-platform-web }) returns how often Docker restarted the
     # container, as @{ RestartCount; Problem }: RestartCount is $null when that is not known, and Problem says why. A crash
     # or two can heal (a server that was not ready yet), so the wait ends only at the fourth failed attempt that finds a new
     # restart (VCST-7414).
-    # After WaitSeconds it checks every RetrySeconds, at least once, until TimeoutMinutes have passed. The number of checks in
-    # the messages is an upper bound: slow requests leave time for fewer. TimeoutMinutes covers WaitSeconds, the pauses and
-    # the requests. What can come on top: an answer that starts and then stalls (Get-PlatformCallOptions), and what
-    # $GetRestartCount and $OnFailureLog take after the last request.
+    # After WaitSeconds it checks every RetrySeconds, at least once, until TimeoutMinutes have passed. TimeoutMinutes covers
+    # WaitSeconds, the pauses and the requests. What can come on top: an answer that starts and then stalls
+    # (Get-PlatformCallOptions), and what $GetRestartCount and $OnFailureLog take after the last request.
     # In a terminal the attempts redraw one progress line; otherwise each failed attempt is a line of its own.
     param (
         [Parameter(Mandatory, Position = 0)]
@@ -26,6 +27,7 @@ function Watch-Url-Up {
         [int]$WaitSeconds = 6,
         [scriptblock]$OnFailureLog,
         [scriptblock]$GetRestartCount,
+        [scriptblock]$GetEndReason,
         [ValidateRange(1, [int]::MaxValue)]
         [int]$RequestTimeoutSeconds = 30
     )
@@ -40,13 +42,14 @@ function Watch-Url-Up {
     $restartCount = $restarts.RestartCount
     $problemShown = $false
 
-    $waitText = "Waiting for ${DisplayUrl} (up to $maxRepeat checks, $RetrySeconds seconds apart)"
+    $limitText = "$TimeoutMinutes minute$(if ($TimeoutMinutes -ne 1) { 's' })"
+    $waitText = "Waiting for ${DisplayUrl} (up to $limitText, a check every $RetrySeconds seconds)"
     Write-OutputProgress $waitText
     Wait-OutputProgress -Seconds $WaitSeconds -Text $waitText
 
     $lastReason = 'no answer'
     for ($attempt = 1; $attempt -le $maxRepeat; $attempt++) {
-        $logShown = $false
+        $showLog = $false
         $secondsLeft = [Math]::Ceiling(($deadline - (Get-Date -AsUTC)).TotalSeconds)
         $callOptions = Get-PlatformCallOptions -TimeoutSeconds ([Math]::Clamp($secondsLeft, 1, $RequestTimeoutSeconds))
         try {
@@ -58,12 +61,8 @@ function Watch-Url-Up {
             $lastReason = "status $([int]$response.StatusCode)"
         }
         catch {
-            $lastReason = $_.Exception.Message
-            if ($OnFailureLog -and $attempt % $printLogAttempt -eq 0) {
-                Clear-OutputProgress
-                & $OnFailureLog | Out-Host
-                $logShown = $true
-            }
+            $lastReason = if ($_.Exception -is [System.Threading.Tasks.TaskCanceledException]) { "no answer within $($callOptions.ConnectionTimeoutSeconds) s" } else { $_.Exception.Message }
+            $showLog = $attempt % $printLogAttempt -eq 0
         }
         $restarts = if ($GetRestartCount) { & $GetRestartCount }
         if ($null -ne $restarts.RestartCount) {
@@ -74,18 +73,19 @@ function Watch-Url-Up {
             $restartCount = $restarts.RestartCount
         }
         elseif ($restarts.Problem -and -not $problemShown) {
-            Write-OutputStep "Cannot see whether the container keeps crashing: $($restarts.Problem)" -Style Warning
+            Write-OutputStep "Could not check whether the container keeps crashing: $($restarts.Problem)" -Style Warning
             $problemShown = $true
         }
-        if ($crashes -ge $maxCrashes) {
+        $endReason = if ($crashes -ge $maxCrashes) { 'its container keeps stopping' } elseif ($GetEndReason) { & $GetEndReason }
+        if ($OnFailureLog -and ($showLog -or $endReason)) {
             Clear-OutputProgress
-            if ($OnFailureLog -and -not $logShown) {
-                & $OnFailureLog | Out-Host
-            }
-            Write-OutputStep "The container behind $DisplayUrl keeps stopping, so waiting longer will not help." -Style Error
+            & $OnFailureLog | Out-Host
+        }
+        if ($endReason) {
+            Write-OutputStep "$DisplayUrl will not answer: $endReason." -Style Error
             return $false
         }
-        $attemptText = "Attempt $attempt of ${maxRepeat}: $lastReason"
+        $attemptText = "Attempt ${attempt}: $lastReason"
         Write-OutputProgress $attemptText
         if ($attempt -eq $maxRepeat -or (Get-Date -AsUTC).AddSeconds($RetrySeconds) -ge $deadline) {
             break
@@ -93,6 +93,6 @@ function Watch-Url-Up {
         Wait-OutputProgress -Seconds $RetrySeconds -Text $attemptText
     }
 
-    Write-OutputStep "$DisplayUrl did not answer 200 in time (last: $lastReason). It may be down, please check!" -Style Error
+    Write-OutputStep "$DisplayUrl did not answer 200 within $limitText (last: $lastReason)." -Style Error
     return $false
 }

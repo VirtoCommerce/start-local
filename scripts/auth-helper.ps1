@@ -1,33 +1,27 @@
 function Get-AuthToken {
-    # Returns the access token, or $null when the platform refuses the sign-in or cannot be reached. Only a refused
-    # password is quiet, so that the caller tries its next candidate; every other failure is a warning naming the cause.
+    # Returns the access token, or $null when the platform refuses the sign-in. Only a refused password is quiet, so that the
+    # caller tries its next candidate; every other refusal is a warning naming the cause. Throws InvalidOperationException
+    # when the platform gives no answer, or one that is none (a 5xx): that says nothing about the password.
     param (
         [Parameter(Mandatory, Position = 0)]
         [string]$AppAuthUrl,
         [Parameter(Mandatory, Position = 1)]
         [string]$Username,
         [Parameter(Mandatory, Position = 2)]
-        [string]$Password
+        [string]$Password,
+        [AllowNull()]
+        [pscustomobject]$Monitor
     )
 
     # No retries: callers wait for the platform first (start.ps1 runs Watch-Url-Up before any sign-in), and a refused
     # (400) sign-in must not be repeated, or the platform lockout could block the admin before the next candidate.
     $body = @{ username = $Username; password = $Password; grant_type = 'password' }
-    $callOptions = Get-PlatformCallOptions
-    try {
-        $response = Invoke-WebRequest -Uri $AppAuthUrl -Method Post -ContentType 'application/x-www-form-urlencoded' -Body $body @callOptions
-        $statusCode = [int]$response.StatusCode
-        $replyText = [string]$response.Content
-    }
-    catch {
-        $statusCode = if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException]) { [int]$_.Exception.Response.StatusCode }
-        if ($statusCode -ne 400) {
-            Write-Warning "Could not sign in at ${AppAuthUrl}: $($_.Exception.Message)"
-            return $null
-        }
-        # The token endpoint answers 400 for every sign-in and request it refuses. Invoke-WebRequest puts the reply body
-        # in ErrorDetails (the response content is disposed by then).
-        $replyText = [string]$_.ErrorDetails.Message
+    $response = Invoke-PlatformRequest -Uri $AppAuthUrl -Method Post -ContentType 'application/x-www-form-urlencoded' -Body $body -Monitor $Monitor
+    $statusCode = $response.StatusCode
+    $replyText = [string]$response.Content
+    # The token endpoint answers 400 for every sign-in and request it refuses.
+    if ($statusCode -gt 400) {
+        throw [System.InvalidOperationException]::new("The platform answered the sign-in at $AppAuthUrl with status $statusCode ($([System.Net.HttpStatusCode]$statusCode)).")
     }
 
     # One rule for a 400 and for a 200 that carries no token.

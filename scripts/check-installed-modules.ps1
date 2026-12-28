@@ -4,7 +4,9 @@ Param(
     # locks admin for 15 minutes after 5 failed sign-ins, so the scripts do not sign in on their own.
     [Parameter(Mandatory)][string]$Token,
     # The modules the platform should load (Get-ExpectedModuleIds); not compared when not given.
-    [string[]]$ExpectedModuleIds
+    [string[]]$ExpectedModuleIds,
+    # What start watches while it waits for an answer (New-PlatformMonitor).
+    [pscustomobject]$Monitor
 )
 
 # Reads the platform's diagnostics, which list only what is installed. The modules list (/api/platform/modules) also
@@ -16,13 +18,14 @@ $ErrorActionPreference = "Stop"
 $systemInfoUrl = "$ApiUrl/api/platform/diagnostics/systeminfo"
 $errorsUrl = "$ApiUrl/api/platform/diagnostics/errors"
 
-$callOptions = Get-PlatformCallOptions
+# Safe to repeat: a platform that has just started may answer an error at first.
+$callOptions = @{ MaximumRetryCount = 5; RetryIntervalSec = 5; Monitor = $Monitor }
 $requestUrl = $systemInfoUrl
 try {
-    $systemInfo = Invoke-RestMethod $systemInfoUrl -Method Get -Headers @{ Authorization = "Bearer $Token" } @callOptions -MaximumRetryCount 5 -RetryIntervalSec 5
+    $systemInfo = Invoke-PlatformApi $systemInfoUrl -Headers @{ Authorization = "Bearer $Token" } @callOptions
     $requestUrl = $errorsUrl
     # Anonymous. The platform gives the error details in the Development environment only, a generic text otherwise.
-    $failedModules = Invoke-RestMethod $errorsUrl -Method Get @callOptions -MaximumRetryCount 5 -RetryIntervalSec 5
+    $failedModules = Invoke-PlatformApi $errorsUrl @callOptions
 }
 catch {
     Write-OutputStep "Error: Failed to check modules status at $requestUrl" -Style Error

@@ -11,6 +11,14 @@
 $script:StandaloneServerServices = @('vc-db', 'es', 'es-setup', 'kibana', 'redis', 'mailpit')
 $script:StandaloneServerVolumeSuffixes = @('postgres_data', 'mysql_data', 'mssql_data', 'esdata01', 'redisdata', 'mailpitdata')
 
+# S17: the servers a platform stack may use besides the database: the feature, its service in the services stack, and the
+# switch that leaves it out.
+$script:SharedServerChecks = @(
+    @{ Feature = 'Elasticsearch'; Service = 'es'; Switch = '-skipElasticsearch' }
+    @{ Feature = 'Redis'; Service = 'redis'; Switch = '-skipRedis' }
+    @{ Feature = 'Mailpit'; Service = 'mailpit'; Switch = '-skipMailpit' }
+)
+
 # S6: a single lower case label before .dev.internal, as the development certificate's wildcard covers one label. A DNS
 # label holds at most 63 characters (the resolver refuses a longer one).
 $script:PlatformHostnamePattern = '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.dev\.internal$'
@@ -44,16 +52,13 @@ function Get-ComposeProjectArguments {
     , [string[]]@('-p', $ProjectName, '--project-directory', $servicesFolder, '--env-file', (Join-Path $servicesFolder '.env'), '--env-file', (Join-Path $platformFolder '.env'))
 }
 
-function Get-ServicesHealthProblems {
-    # What keeps the servers a platform stack needs from serving, as one message each: not running (`ps` lists running
-    # containers only), restarting or otherwise not 'running', unhealthy, or still starting. -Needs: vc-db, es, redis, mailpit.
-    # Run `docker compose ps` in the services folder, so it reads that stack's own .env. Throws InvalidOperationException
-    # with Compose's message when Compose cannot list the containers.
+function Get-ServicesContainers {
+    # The running containers of the services stack, as `docker compose ps` in its folder lists them, so it reads that stack's
+    # own .env. Throws InvalidOperationException with Compose's message when Compose cannot list them.
     [CmdletBinding()]
-    [OutputType([string[]])]
+    [OutputType([pscustomobject[]])]
     param(
-        [Parameter(Mandatory, Position = 0)][string]$ServicesFolder,
-        [Parameter(Mandatory, Position = 1)][ValidateSet('vc-db', 'es', 'redis', 'mailpit')][string[]]$Needs
+        [Parameter(Mandatory, Position = 0)][string]$ServicesFolder
     )
 
     Push-Location -LiteralPath $ServicesFolder
@@ -68,7 +73,69 @@ function Get-ServicesHealthProblems {
         $message = ConvertTo-NativeMessage @($output | Select-NativeStderr) "exit code $exitCode"
         throw [System.InvalidOperationException]::new("'docker compose ps' in the services folder '$ServicesFolder' failed: $message")
     }
-    $containers = ConvertFrom-ComposePsJson -Json ([string[]]@($output | Select-NativeStdout | ForEach-Object { [string]$_ }))
+    ConvertFrom-ComposePsJson -Json ([string[]]@($output | Select-NativeStdout | ForEach-Object { [string]$_ }))
+}
+
+function Get-PlatformServerNeeds {
+    # The servers a platform stack uses, as services of the services stack: vc-db, and those of its -Features
+    # (Get-ComposeFeatures).
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][pscustomobject]$Features
+    )
+
+    'vc-db'
+    foreach ($check in $script:SharedServerChecks) {
+        if ($Features.($check.Feature)) {
+            $check.Service
+        }
+    }
+}
+
+function Wait-StartingServers {
+    # Waits while Docker still checks a needed server that has just started. There is no time limit here: Docker ends
+    # "starting" itself, with healthy, or with unhealthy after the health check's own retries. When Docker does not answer it
+    # returns at once: the preflight reports that, and what is wrong with a server.
+    [CmdletBinding()]
+    [OutputType([void])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$ServicesFolder,
+        [Parameter(Mandatory, Position = 1)][string[]]$Needs
+    )
+
+    $isAnnounced = $false
+    while ($true) {
+        try {
+            $containers = Get-ServicesContainers -ServicesFolder $ServicesFolder
+        }
+        catch [System.InvalidOperationException], [System.Management.Automation.CommandNotFoundException], [System.Management.Automation.ApplicationFailedException] {
+            return
+        }
+        $starting = @($containers | Where-Object { $_.Service -cin $Needs -and $_.Health -ceq 'starting' } | ForEach-Object { $_.Service })
+        if ($starting.Count -eq 0) {
+            return
+        }
+        if (-not $isAnnounced) {
+            Write-OutputStep "The services stack in '$ServicesFolder' is still starting ($($starting -join ', ')). Waiting until Docker has checked it."
+            $isAnnounced = $true
+        }
+        Start-Sleep -Seconds 3
+    }
+}
+
+function Get-ServicesHealthProblems {
+    # What keeps the servers a platform stack needs from serving, as one message each: not running (`ps` lists running
+    # containers only), restarting or otherwise not 'running', unhealthy, or still starting (start waits for that first:
+    # Wait-StartingServers). -Needs: vc-db, es, redis, mailpit. Throws like Get-ServicesContainers.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$ServicesFolder,
+        [Parameter(Mandatory, Position = 1)][ValidateSet('vc-db', 'es', 'redis', 'mailpit')][string[]]$Needs
+    )
+
+    $containers = Get-ServicesContainers -ServicesFolder $ServicesFolder
 
     $problems = foreach ($server in $Needs) {
         $container = $containers | Where-Object { $_.Service -ceq $server } | Select-Object -First 1
@@ -487,12 +554,7 @@ function Get-PlatformRoleErrors {
         # 2. S17: the servers this stack uses are the ones the services stack runs.
         $needs = [System.Collections.Generic.List[string]]::new()
         $needs.Add('vc-db')
-        $serverChecks = @(
-            @{ Feature = 'Elasticsearch'; Service = 'es'; Switch = '-skipElasticsearch' }
-            @{ Feature = 'Redis'; Service = 'redis'; Switch = '-skipRedis' }
-            @{ Feature = 'Mailpit'; Service = 'mailpit'; Switch = '-skipMailpit' }
-        )
-        foreach ($check in $serverChecks) {
+        foreach ($check in $script:SharedServerChecks) {
             if (-not $features.($check.Feature)) {
                 continue
             }
