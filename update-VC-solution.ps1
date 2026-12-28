@@ -415,8 +415,16 @@ if (Test-Path -Path $publishDir) {
     Remove-Item -Recurse -Force $publishDir
 }
 $vcBuildArgs = @("install")
+$vcBuildLocation = "."
 if ($vcSolutionVersion -eq "edge") {
     $vcBuildArgs += "-Edge"
+    # vc-build -Edge saves the versions to vc-package.json in the current folder and takes them from there next time,
+    # so it runs in a folder that is empty before every build.
+    $vcBuildLocation = Join-Path $backendDir "edge-build"
+    if (Test-Path -Path $vcBuildLocation) {
+        Remove-Item -Recurse -Force $vcBuildLocation
+    }
+    New-Item -ItemType Directory -Path $vcBuildLocation | Out-Null
 }
 else {
     $vcBuildArgs += @("--package-manifest-path", $packagesJsonPath)
@@ -428,7 +436,13 @@ $vcBuildArgs += @(
     "--skip-dependency-solving",
     "--target-architecture", "X64"
 )
-vc-build @vcBuildArgs
+Push-Location $vcBuildLocation
+try {
+    vc-build @vcBuildArgs
+}
+finally {
+    Pop-Location
+}
 if ($LASTEXITCODE -ne 0) {
     Exit-WithError "vc-build install failed with exit code $LASTEXITCODE. The running solution was not changed."
 }

@@ -215,7 +215,7 @@ See the [Mailpit API documentation](https://mailpit.axllent.org/docs/api-v1/) fo
 
 What it does:
 1. Reads the installed platform and module versions from the running platform container.
-2. Builds the new images while the old ones keep running. It stops before changing anything if the platform or any module would be downgraded, because database migrations only go forward (override with `-allowDowngrade $true`). The `latest-stable` bundle can be older than an install that was built with `edge` or `custom`.
+2. Builds the new images while the old ones keep running. It stops before changing anything if the platform or any module would be downgraded, because database migrations only go forward (override with `-allowDowngrade $true`). The `latest-stable` bundle can be older than an install that was built with `edge` or `custom`. `edge` does not contain every module of `latest-stable`: modules missing from the new build are listed as removed, and their tables stay in the database.
 3. Stops only the platform and backs up the database (SQL Server: `BACKUP DATABASE`, checked with `RESTORE VERIFYONLY`; PostgreSQL: `pg_dump`; MySQL: `mysqldump`), cms-content and uploaded assets into `VirtoLocal/backups/update-<timestamp>/`, together with a `ROLLBACK.txt` for this exact update.
 4. Replaces the platform container and the `virto_modules-data` volume. Docker fills a named volume from the image only while the volume is empty, so the old volume would hide the new image's modules.
 5. Restarts the frontend (its nginx resolves the platform address only at start), waits for `/health` and reports every module that did not load.

@@ -113,14 +113,31 @@ $sourceArgs = @(switch ($vcSolutionVersion) {
         "edge" { "-Edge" }
         "custom" { "--package-manifest-path", $customPackagesJsonPath }
     })
+$publishDir = Join-Path (Resolve-Path $backendDir).Path "publish"
+$vcBuildLocation = "."
+if ($vcSolutionVersion -eq "edge") {
+    # vc-build -Edge saves the versions to vc-package.json in the current folder and takes them from there next time,
+    # so it runs in a folder that is empty before every build.
+    $vcBuildLocation = Join-Path $backendDir "edge-build"
+    if (Test-Path -Path $vcBuildLocation) {
+        Remove-Item -Recurse -Force $vcBuildLocation
+    }
+    New-Item -ItemType Directory -Path $vcBuildLocation | Out-Null
+}
 # The platform image is linux/amd64. Without the explicit architecture vc-build takes the one of the host,
 # and on arm64 no module assembly gets to the probing path.
-vc-build install @sourceArgs `
-    --probing-path $backendDir/publish/app_data/modules `
-    --discovery-path $backendDir/publish/modules `
-    --root $backendDir/publish `
-    --skip-dependency-solving `
-    --target-architecture X64
+Push-Location $vcBuildLocation
+try {
+    vc-build install @sourceArgs `
+        --probing-path $publishDir/app_data/modules `
+        --discovery-path $publishDir/modules `
+        --root $publishDir `
+        --skip-dependency-solving `
+        --target-architecture X64
+}
+finally {
+    Pop-Location
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Error: Failed to build backend" -ForegroundColor Red
     Write-Host "Build command failed with exit code: $LASTEXITCODE" -ForegroundColor Red
