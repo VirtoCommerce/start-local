@@ -74,7 +74,10 @@ if ($vcSolutionVersion -eq "custom") {
             Write-Host "Error: custom package manifest not found at '$customPackagesJson'." -ForegroundColor Red
             exit 1
         }
-        Copy-Item -Path $resolvedSource -Destination $customPackagesJsonPath -Force
+        # the installed manifest itself can be passed, for example after editing its versions
+        if ($resolvedSource -ne (Join-Path (Resolve-Path $backendDir).Path "custom-packages.json")) {
+            Copy-Item -Path $resolvedSource -Destination $customPackagesJsonPath -Force
+        }
     }
 
     # Verify the manifest is well-formed JSON and has the required fields
@@ -99,57 +102,31 @@ if ($vcSolutionVersion -eq "custom") {
 }
 
 if ($vcSolutionVersion -eq "latest-stable") {
-    # build latest stable
-    $stablePackagesJsonUrl = "https://raw.githubusercontent.com/VirtoCommerce/vc-modules/refs/heads/master/bundles/$vcModulesBundle/package.json"
     $stablePackagesJsonPath = Join-Path $backendDir "stable-packages.json"
-    Invoke-WebRequest -Uri $stablePackagesJsonUrl -OutFile $stablePackagesJsonPath
+    Invoke-WebRequest -Uri $packagesJsonUrl -OutFile $stablePackagesJsonPath
+}
 
-    Write-Host "Building backend..." -ForegroundColor Yellow
-    vc-build install --package-manifest-path $stablePackagesJsonPath `
-        --probing-path $backendDir/publish/app_data/modules `
-        --discovery-path $backendDir/publish/modules `
-        --root $backendDir/publish `
-        --skip-dependency-solving `
-        --target-architecture X64
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Error: Failed to build backend" -ForegroundColor Red
-        Write-Host "Build command failed with exit code: $LASTEXITCODE" -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "... Backend built successfully" -ForegroundColor Green
+Write-Host "Building backend ($vcSolutionVersion)..." -ForegroundColor Yellow
+# @(): a single value must stay an array to be splatted
+$sourceArgs = @(switch ($vcSolutionVersion) {
+        "latest-stable" { "--package-manifest-path", $stablePackagesJsonPath }
+        "edge" { "-Edge" }
+        "custom" { "--package-manifest-path", $customPackagesJsonPath }
+    })
+# The platform image is linux/amd64. Without the explicit architecture vc-build takes the one of the host,
+# and on arm64 no module assembly gets to the probing path.
+vc-build install @sourceArgs `
+    --probing-path $backendDir/publish/app_data/modules `
+    --discovery-path $backendDir/publish/modules `
+    --root $backendDir/publish `
+    --skip-dependency-solving `
+    --target-architecture X64
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Error: Failed to build backend" -ForegroundColor Red
+    Write-Host "Build command failed with exit code: $LASTEXITCODE" -ForegroundColor Red
+    exit 1
 }
-elseif ($vcSolutionVersion -eq "edge") {
-    # build latest dev
-    Write-Host "Building backend..." -ForegroundColor Yellow
-    vc-build install -Edge `
-        --probing-path $backendDir/publish/app_data/modules `
-        --discovery-path $backendDir/publish/modules `
-        --root $backendDir/publish `
-        --skip-dependency-solving `
-        --target-architecture X64
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Error: Failed to build backend" -ForegroundColor Red
-        Write-Host "Build command failed with exit code: $LASTEXITCODE" -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "... Backend built successfully" -ForegroundColor Green
-}
-else {
-    # build with custom package manifest
-    Write-Host "Building backend with custom package manifest..." -ForegroundColor Yellow
-    vc-build install --package-manifest-path $customPackagesJsonPath `
-        --probing-path $backendDir/publish/app_data/modules `
-        --discovery-path $backendDir/publish/modules `
-        --root $backendDir/publish `
-        --skip-dependency-solving `
-        --target-architecture X64
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Error: Failed to build backend" -ForegroundColor Red
-        Write-Host "Build command failed with exit code: $LASTEXITCODE" -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "... Backend built successfully" -ForegroundColor Green
-}
+Write-Host "... Backend built successfully" -ForegroundColor Green
 
 # build backend Docker image
 Write-Host "Building backend Docker image..." -ForegroundColor Yellow

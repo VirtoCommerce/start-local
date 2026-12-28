@@ -25,6 +25,8 @@ $modulesPath = "$platformRoot/modules"
 $assetsPath = "$platformRoot/wwwroot/assets"
 $cmsContentPath = "$platformRoot/wwwroot/cms-content"
 $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+# Stop at the first failed step (for example, a manifest that was not downloaded) instead of continuing without it.
+$ErrorActionPreference = "Stop"
 # an Invoke-WebRequest progress bar can stall the download on Linux pwsh (VCST-5302)
 $ProgressPreference = 'SilentlyContinue'
 
@@ -53,10 +55,19 @@ foreach ($requiredPath in @($dockerComposePath, $envFile)) {
 
 . "$scriptsDir/docker-compose-helper.ps1"
 
+# Same parser as in start-VC-solution.ps1: values without surrounding quotes and inline comments, as compose reads them.
 $envValues = @{}
 foreach ($envLine in Get-Content $envFile) {
     if ($envLine -match '^\s*([^#=\s][^=]*)=(.*)$') {
-        $envValues[$matches[1].Trim()] = $matches[2].Trim()
+        $envName = $matches[1].Trim()
+        $envValue = $matches[2].Trim()
+        if ($envValue -match '^(["''])(.*?)\1') {
+            $envValue = $matches[2]
+        }
+        else {
+            $envValue = $envValue -replace '(^|\s+)#.*$'
+        }
+        $envValues[$envName] = $envValue
     }
 }
 $dbProvider = "$($envValues['DB_PROVIDER'])".ToLower()
@@ -70,7 +81,8 @@ if (-not (Test-Path -Path $dbOverridePath)) {
 # same defaults as the docker-compose files
 $dbPassword = if ($envValues['DB_PASSWORD']) { $envValues['DB_PASSWORD'] } else { 'v!rto_Labs!' }
 $platformPort = if ($envValues['PLATFORM_PORT']) { $envValues['PLATFORM_PORT'] } else { "8090" }
-$platformApiUrl = "http://localhost:$platformPort"
+# 127.0.0.1, not localhost: PowerShell tries IPv6 (::1) first and can hang on it until the connection times out.
+$platformApiUrl = "http://127.0.0.1:$platformPort"
 
 $composeArgs = @("-f", $dockerComposePath, "-f", $dbOverridePath)
 function Invoke-SolutionCompose {
@@ -92,26 +104,29 @@ function Get-ContainerMount([string]$containerId, [string]$destination) {
 }
 
 function Get-PlatformVersion([string]$dllPath) {
-    $fileVersion = [version]([System.Diagnostics.FileVersionInfo]::GetVersionInfo($dllPath).FileVersion)
-    return "$($fileVersion.Major).$($fileVersion.Minor).$($fileVersion.Build)"
+    # like 3.1002.0-alpha.12+<commit>
+    return ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($dllPath).ProductVersion -split '\+')[0]
 }
 
-# -1 / 0 / 1. A prerelease sorts below the release with the same number; two prerelease tags
-# of the same number cannot be ordered and compare as equal.
+# -1 / 0 / 1. A prerelease sorts below the release with the same number. Tags like alpha.5 and alpha.12
+# are compared by their number; other tags of the same version cannot be ordered and compare as equal.
 function Compare-VcVersion([string]$left, [string]$right) {
     $leftParts = $left -split '-', 2
     $rightParts = $right -split '-', 2
-    $numeric = ([version]$leftParts[0]).CompareTo([version]$rightParts[0])
-    if ($numeric -ne 0) {
-        return [Math]::Sign($numeric)
+    $order = ([version]$leftParts[0]).CompareTo([version]$rightParts[0])
+    if ($order -eq 0) {
+        $order = $rightParts.Count - $leftParts.Count
     }
-    if ($leftParts.Count -eq $rightParts.Count) {
-        return 0
+    if ($order -eq 0 -and $leftParts.Count -eq 2) {
+        $tagPattern = '^([a-z]+)\.(\d+)(.*)$'
+        $leftTag = [regex]::Match($leftParts[1], $tagPattern)
+        $rightTag = [regex]::Match($rightParts[1], $tagPattern)
+        if ($leftTag.Success -and $rightTag.Success -and
+            $leftTag.Groups[1].Value -eq $rightTag.Groups[1].Value -and $leftTag.Groups[3].Value -eq $rightTag.Groups[3].Value) {
+            $order = ([int]$leftTag.Groups[2].Value).CompareTo([int]$rightTag.Groups[2].Value)
+        }
     }
-    if ($leftParts.Count -eq 1) {
-        return 1
-    }
-    return -1
+    return [Math]::Sign($order)
 }
 
 function ConvertFrom-ManifestText([string[]]$manifestTexts) {
@@ -134,7 +149,15 @@ function ConvertFrom-ManifestText([string[]]$manifestTexts) {
 
 function Get-ContainerModules([string]$containerId) {
     $listScript = 'for f in {0}/*/module.manifest; do cat "$f"; echo "<!--manifest-end-->"; done' -f $modulesPath
-    $rawOutput = (docker exec $containerId sh -c $listScript) -join "`n"
+    # The manifests are UTF-8 with a BOM, a Windows console decodes the output with its OEM code page
+    $savedEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    try {
+        $rawOutput = (docker exec $containerId sh -c $listScript) -join "`n"
+    }
+    finally {
+        [Console]::OutputEncoding = $savedEncoding
+    }
     if ($LASTEXITCODE -ne 0) {
         Exit-WithError "Could not read the module manifests from container $containerId"
     }
@@ -142,10 +165,7 @@ function Get-ContainerModules([string]$containerId) {
 }
 
 function Get-FolderModules([string]$modulesDir) {
-    $manifestTexts = Get-ChildItem -Path $modulesDir -Directory |
-        ForEach-Object { Join-Path $_.FullName "module.manifest" } |
-        Where-Object { Test-Path -Path $_ } |
-        ForEach-Object { Get-Content -Raw -Path $_ }
+    $manifestTexts = Get-ChildItem -Path "$modulesDir/*/module.manifest" | Get-Content -Raw
     return ConvertFrom-ManifestText $manifestTexts
 }
 
@@ -182,10 +202,9 @@ function Backup-Database([string]$dbContainerId, [string]$targetDir) {
             docker exec $dbContainerId mkdir -p /var/opt/mssql/backup | Out-Host
             $backupQuery = "BACKUP DATABASE [$databaseName] TO DISK = N'$containerFile' WITH COPY_ONLY, INIT, CHECKSUM"
             # backup compression is not available on SQL Server Express
-            if ((Invoke-ContainerSqlCmd $dbContainerId $sqlcmdPath "$backupQuery, COMPRESSION") -ne 0) {
-                if ((Invoke-ContainerSqlCmd $dbContainerId $sqlcmdPath $backupQuery) -ne 0) {
-                    Exit-AndRestartPlatform "The database backup failed."
-                }
+            if ((Invoke-ContainerSqlCmd $dbContainerId $sqlcmdPath "$backupQuery, COMPRESSION") -ne 0 -and
+                (Invoke-ContainerSqlCmd $dbContainerId $sqlcmdPath $backupQuery) -ne 0) {
+                Exit-AndRestartPlatform "The database backup failed."
             }
             if ((Invoke-ContainerSqlCmd $dbContainerId $sqlcmdPath "RESTORE VERIFYONLY FROM DISK = N'$containerFile' WITH CHECKSUM") -ne 0) {
                 Exit-AndRestartPlatform "The database backup did not pass RESTORE VERIFYONLY."
@@ -213,7 +232,8 @@ function Backup-Database([string]$dbContainerId, [string]$targetDir) {
     return (Join-Path $targetDir $fileName)
 }
 
-function Get-RestoreDatabaseCommands([string]$dbContainerId, [string]$databaseBackupFile) {
+# Commands for ROLLBACK.txt. They use the service name: stop-VC-solution.ps1 removes the containers, so an id would not last.
+function Get-RestoreDatabaseCommands([string]$composeCommand, [string]$dbContainerId, [string]$databaseBackupFile) {
     $fileName = Split-Path -Leaf $databaseBackupFile
     switch ($dbProvider) {
         "sqlserver" {
@@ -221,37 +241,36 @@ function Get-RestoreDatabaseCommands([string]$dbContainerId, [string]$databaseBa
             $trustFlag = if ($sqlcmdPath -like "*mssql-tools18*") { "-C " } else { "" }
             # docker cp creates the file as root, and SQL Server runs as the mssql user
             return @(
-                "docker cp `"$databaseBackupFile`" ${dbContainerId}:/var/opt/mssql/backup/$fileName",
-                "docker exec -u 0 $dbContainerId chmod 644 /var/opt/mssql/backup/$fileName",
-                "docker exec -e SQLCMDPASSWORD=<DB_PASSWORD> $dbContainerId $sqlcmdPath $trustFlag-S localhost -U sa -b -Q `"RESTORE DATABASE [$databaseName] FROM DISK = N'/var/opt/mssql/backup/$fileName' WITH REPLACE`""
+                "$composeCommand cp `"$databaseBackupFile`" ${dbService}:/var/opt/mssql/backup/$fileName",
+                "$composeCommand exec -T -u 0 $dbService chmod 644 /var/opt/mssql/backup/$fileName",
+                "$composeCommand exec -T -e SQLCMDPASSWORD=<DB_PASSWORD> $dbService $sqlcmdPath $trustFlag-S localhost -U sa -b -Q `"RESTORE DATABASE [$databaseName] FROM DISK = N'/var/opt/mssql/backup/$fileName' WITH REPLACE`""
             )
         }
         "postgres" {
             return @(
-                "docker cp `"$databaseBackupFile`" ${dbContainerId}:/tmp/$fileName",
-                "docker exec -e PGPASSWORD=<DB_PASSWORD> $dbContainerId dropdb -U postgres --if-exists --force $databaseName",
-                "docker exec -e PGPASSWORD=<DB_PASSWORD> $dbContainerId createdb -U postgres $databaseName",
-                "docker exec -e PGPASSWORD=<DB_PASSWORD> $dbContainerId pg_restore -U postgres -d $databaseName /tmp/$fileName"
+                "$composeCommand cp `"$databaseBackupFile`" ${dbService}:/tmp/$fileName",
+                "$composeCommand exec -T -e PGPASSWORD=<DB_PASSWORD> $dbService dropdb -U postgres --if-exists --force $databaseName",
+                "$composeCommand exec -T -e PGPASSWORD=<DB_PASSWORD> $dbService createdb -U postgres $databaseName",
+                "$composeCommand exec -T -e PGPASSWORD=<DB_PASSWORD> $dbService pg_restore -U postgres -d $databaseName /tmp/$fileName"
             )
         }
         "mysql" {
             return @(
-                "docker cp `"$databaseBackupFile`" ${dbContainerId}:/tmp/$fileName",
-                "docker exec -e MYSQL_PWD=<DB_PASSWORD> $dbContainerId sh -c `"mysql -uroot -e 'DROP DATABASE IF EXISTS $databaseName' && mysql -uroot < /tmp/$fileName`""
+                "$composeCommand cp `"$databaseBackupFile`" ${dbService}:/tmp/$fileName",
+                "$composeCommand exec -T -e MYSQL_PWD=<DB_PASSWORD> $dbService sh -c `"mysql -uroot -e 'DROP DATABASE IF EXISTS $databaseName' && mysql -uroot < /tmp/$fileName`""
             )
         }
     }
 }
 
-# Used between stopping the old platform and swapping it: puts everything back as it was.
+# Used between stopping the old platform and swapping it: its container and image are still in place.
 function Exit-AndRestartPlatform([string]$message) {
     Write-Host "Error: $message" -ForegroundColor Red
-    Write-Host "Restoring the previous images and starting the previous platform container..." -ForegroundColor Yellow
-    docker tag $previousPlatformImage "vc-platform:local-latest" | Out-Host
-    if ($previousFrontendImage) {
-        docker tag $previousFrontendImage "vc-frontend:local-latest" | Out-Host
-    }
+    Write-Host "Starting the previous platform container..." -ForegroundColor Yellow
     Invoke-SolutionCompose start $platformService | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Exit-WithError "The previous platform container could not be started. Its data was not changed; run: docker start $platformId"
+    }
     Write-Host "Nothing was changed; the previous platform is running again." -ForegroundColor Yellow
     exit 1
 }
@@ -269,6 +288,10 @@ function Wait-PlatformResponse([string]$containerId, [int]$timeoutMinutes = 20) 
         }
         catch {
             # not listening yet
+        }
+        if ([int](docker inspect -f '{{.RestartCount}}' $containerId) -ge 4) {
+            Write-Host "The platform keeps crashing." -ForegroundColor Red
+            return $null
         }
         if (((Get-Date) - $lastLogAt).TotalSeconds -ge 60) {
             Write-Host "... platform is still starting (migrations can take a few minutes). Last log lines:" -ForegroundColor Yellow
@@ -294,21 +317,20 @@ if (-not $dbId -or -not (Test-ContainerRunning $dbId)) {
 }
 $frontendId = Get-ServiceContainerId $frontendService
 
-$workDir = Join-Path ([System.IO.Path]::GetTempPath()) "vc-update-$timestamp"
+$workDir = Join-Path ([System.IO.Path]::GetTempPath()) "vc-update-$(New-Guid)"
 New-Item -ItemType Directory -Path $workDir | Out-Null
 docker cp "${platformId}:$platformRoot/VirtoCommerce.Platform.Web.dll" $workDir | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Exit-WithError "Could not read the platform version from container $platformId"
 }
 $currentPlatformVersion = Get-PlatformVersion (Join-Path $workDir "VirtoCommerce.Platform.Web.dll")
+Remove-Item -Recurse -Force $workDir
 $currentModules = Get-ContainerModules $platformId
 $modulesMount = Get-ContainerMount $platformId $modulesPath
+$modulesVolume = if ($modulesMount -and $modulesMount.Type -eq "volume") { $modulesMount.Name }
 $assetsMount = Get-ContainerMount $platformId $assetsPath
+$countAssetsScript = "find $assetsPath -type f | wc -l"
 $assetsExist = (docker exec $platformId sh -c "test -d $assetsPath && echo yes") -eq "yes"
-$previousCustomPackages = Join-Path $backendDir "custom-packages.json"
-if (Test-Path -Path $previousCustomPackages) {
-    Copy-Item -Path $previousCustomPackages -Destination (Join-Path $workDir "previous-custom-packages.json")
-}
 Write-Host "... installed: platform $currentPlatformVersion, $($currentModules.Count) modules, database provider $dbProvider" -ForegroundColor Green
 
 #
@@ -329,7 +351,8 @@ else {
     if ([string]::IsNullOrWhiteSpace($customPackagesJson)) {
         Exit-WithError "-customPackagesJson is required when -vcSolutionVersion is 'custom'."
     }
-    $packagesJsonPath = Join-Path $backendDir "custom-packages.json"
+    # becomes custom-packages.json at the swap: until then that file describes the installed solution
+    $packagesJsonPath = Join-Path $backendDir "update-packages.json"
     if ($customPackagesJson -match '^https?://') {
         Invoke-WebRequest -Uri $customPackagesJson -OutFile $packagesJsonPath -TimeoutSec 120
     }
@@ -369,14 +392,17 @@ if ($packagesJsonPath) {
 #
 # 3. Build the new images; the running solution is not touched yet
 #
-$previousPlatformImage = "vc-platform:pre-update-$timestamp"
-docker tag (docker inspect -f '{{.Image}}' $platformId) $previousPlatformImage | Out-Host
-$previousFrontendImage = $null
-if ($frontendId) {
-    $previousFrontendImage = "vc-frontend:pre-update-$timestamp"
-    docker tag (docker inspect -f '{{.Image}}' $frontendId) $previousFrontendImage | Out-Host
+# The new images get their own tags until the swap: an interrupted update must not leave them as
+# local-latest, or the next start would migrate the database without a backup.
+$newPlatformImage = "vc-platform:update-$timestamp"
+$newFrontendImage = "vc-frontend:update-$timestamp"
+
+if ($frontendZipUrl) {
+    # downloaded first: a wrong URL fails before the long backend build
+    Write-Host "Downloading frontend from $frontendZipUrl..." -ForegroundColor Yellow
+    $frontendZip = Join-Path $frontendDir "frontend.zip"
+    Invoke-WebRequest -Uri $frontendZipUrl -OutFile $frontendZip -TimeoutSec 300
 }
-Write-Host "... previous images tagged $previousPlatformImage $(if ($previousFrontendImage) { "and $previousFrontendImage" })" -ForegroundColor Green
 
 Write-Host "Building backend..." -ForegroundColor Yellow
 $publishDir = Join-Path $backendDir "publish"
@@ -440,32 +466,26 @@ if ($downgrades.Count -gt 0) {
 }
 
 Write-Host "Building backend Docker image..." -ForegroundColor Yellow
-docker build --no-cache -t "vc-platform:local-latest" -f "$backendDir/Dockerfile" $backendDir
-if ($LASTEXITCODE -ne 0) {
-    docker tag $previousPlatformImage "vc-platform:local-latest" | Out-Host
+docker build --no-cache -t $newPlatformImage -f "$backendDir/Dockerfile" $backendDir
+$backendBuildExitCode = $LASTEXITCODE
+Remove-Item -Recurse -Force $publishDir
+if ($backendBuildExitCode -ne 0) {
     Exit-WithError "Failed to build the backend Docker image. The running solution was not changed."
 }
-Remove-Item -Recurse -Force $publishDir
 Write-Host "... Backend Docker image built" -ForegroundColor Green
 
 if ($frontendZipUrl) {
-    Write-Host "Building frontend Docker image from $frontendZipUrl..." -ForegroundColor Yellow
+    Write-Host "Building frontend Docker image..." -ForegroundColor Yellow
     $artifactDir = Join-Path $frontendDir "artifact"
-    $frontendZip = Join-Path $frontendDir "frontend.zip"
     if (Test-Path -Path $artifactDir) {
         Remove-Item -Recurse -Force $artifactDir
     }
-    Invoke-WebRequest -Uri $frontendZipUrl -OutFile $frontendZip -TimeoutSec 300
     Expand-Archive -Path $frontendZip -DestinationPath $artifactDir
     Remove-Item -Path $frontendZip -Force
-    docker build -t "vc-frontend:local-latest" -f "$frontendDir/Dockerfile" $frontendDir
+    docker build -t $newFrontendImage -f "$frontendDir/Dockerfile" $frontendDir
     $frontendBuildExitCode = $LASTEXITCODE
     Remove-Item -Recurse -Force $artifactDir
     if ($frontendBuildExitCode -ne 0) {
-        docker tag $previousPlatformImage "vc-platform:local-latest" | Out-Host
-        if ($previousFrontendImage) {
-            docker tag $previousFrontendImage "vc-frontend:local-latest" | Out-Host
-        }
         Exit-WithError "Failed to build the frontend Docker image. The running solution was not changed."
     }
     Write-Host "... Frontend Docker image built" -ForegroundColor Green
@@ -477,130 +497,186 @@ else {
 #
 # 4. Stop the platform and back up (database, search and Redis keep running)
 #
-Write-Host "Stopping the platform..." -ForegroundColor Yellow
-Invoke-SolutionCompose stop $platformService | Out-Host
+# keep the running images for a rollback
+$previousPlatformImage = "vc-platform:pre-update-$timestamp"
+docker tag (docker inspect -f '{{.Image}}' $platformId) $previousPlatformImage | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Exit-WithError "Could not tag the image of the running platform, so a rollback would not be possible."
+}
+$previousFrontendImage = $null
+if ($frontendId) {
+    $previousFrontendImage = "vc-frontend:pre-update-$timestamp"
+    docker tag (docker inspect -f '{{.Image}}' $frontendId) $previousFrontendImage | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Exit-WithError "Could not tag the image of the installed frontend, so a rollback would not be possible."
+    }
+}
+Write-Host "... previous images tagged $previousPlatformImage $(if ($previousFrontendImage) { "and $previousFrontendImage" })" -ForegroundColor Green
 
 if (-not $backupFolder) {
-    $backupFolder = Join-Path $solutionFolder "backups/update-$timestamp"
+    $backupFolder = Join-Path $solutionFolder "backups"
 }
-New-Item -ItemType Directory -Force -Path $backupFolder | Out-Null
-$backupFolder = (Resolve-Path -Path $backupFolder).Path
+# always a new folder: docker cp into an existing one would nest the copy inside the previous backup
+$backupFolder = (New-Item -ItemType Directory -Force -Path (Join-Path $backupFolder "update-$timestamp")).FullName
 $assetsBackupDir = Join-Path $backupFolder "assets"
-
 $databaseBackupFile = $null
-if ($skipBackup) {
-    Write-Host "Skipping the database and cms-content backup (-skipBackup)" -ForegroundColor Yellow
-}
-else {
-    Write-Host "Backing up the database to $backupFolder..." -ForegroundColor Yellow
-    $databaseBackupFile = Backup-Database $dbId $backupFolder
-    Write-Host "Backing up cms-content..." -ForegroundColor Yellow
-    docker cp "${platformId}:$cmsContentPath" (Join-Path $backupFolder "cms-content") | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        Exit-AndRestartPlatform "Could not back up cms-content."
-    }
-}
-# Assets that live in the container's own filesystem (no volume) would be lost with the
-# container, so they are copied out even with -skipBackup.
-if ($assetsExist -and (-not $assetsMount -or -not $skipBackup)) {
-    Write-Host "Copying uploaded assets out of the platform container..." -ForegroundColor Yellow
-    docker cp "${platformId}:$assetsPath" $assetsBackupDir | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        Exit-AndRestartPlatform "Could not copy the uploaded assets out of the platform container."
-    }
-}
-$previousCustomPackagesCopy = Join-Path $workDir "previous-custom-packages.json"
-if (Test-Path -Path $previousCustomPackagesCopy) {
-    Copy-Item -Path $previousCustomPackagesCopy -Destination $backupFolder
+
+$assetFilesCount = if ($assetsExist) { [int](docker exec $platformId sh -c $countAssetsScript) } else { 0 }
+
+Write-Host "Stopping the platform..." -ForegroundColor Yellow
+Invoke-SolutionCompose stop $platformService | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Exit-AndRestartPlatform "Could not stop the platform."
 }
 
-$restoreCommands = @()
-if ($databaseBackupFile) {
-    $restoreCommands = Get-RestoreDatabaseCommands $dbId $databaseBackupFile
+try {
+    if ($skipBackup) {
+        Write-Host "Skipping the database and cms-content backup (-skipBackup)" -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "Backing up the database to $backupFolder..." -ForegroundColor Yellow
+        $databaseBackupFile = Backup-Database $dbId $backupFolder
+        Write-Host "Backing up cms-content..." -ForegroundColor Yellow
+        docker cp "${platformId}:$cmsContentPath" (Join-Path $backupFolder "cms-content") | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            Exit-AndRestartPlatform "Could not back up cms-content."
+        }
+    }
+    # Assets that live in the container's own filesystem (no volume) would be lost with the
+    # container, so they are copied out even with -skipBackup.
+    if ($assetsExist -and (-not $assetsMount -or -not $skipBackup)) {
+        Write-Host "Copying uploaded assets out of the platform container..." -ForegroundColor Yellow
+        docker cp "${platformId}:$assetsPath" $assetsBackupDir | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            Exit-AndRestartPlatform "Could not copy the uploaded assets out of the platform container."
+        }
+        # names that differ only by case are one file on Windows and macOS
+        $copiedFilesCount = @(Get-ChildItem -Path $assetsBackupDir -Recurse -File -Force).Count
+        if ($copiedFilesCount -lt $assetFilesCount) {
+            Exit-AndRestartPlatform "Only $copiedFilesCount of $assetFilesCount uploaded assets were copied. Look for file names that differ only by letter case."
+        }
+    }
+    # files of the build that describe the installed solution
+    $buildInfoFiles = @("custom-packages.json", "solution-version.txt") | Where-Object { Test-Path -Path (Join-Path $backendDir $_) }
+    foreach ($fileName in $buildInfoFiles) {
+        Copy-Item -Path (Join-Path $backendDir $fileName) -Destination $backupFolder
+    }
+
+    $composeCommand = "docker compose -f `"$dockerComposePath`" -f `"$dbOverridePath`""
+    $rollbackLines = @(
+        "Rolling back the update of $timestamp (platform $currentPlatformVersion -> $newPlatformVersion)."
+        "Database migrations only go forward: the previous images need the database backup restored."
+        "<DB_PASSWORD> is in $envFile."
+        ""
+        "1. Put the previous images back:"
+        "   docker tag $previousPlatformImage vc-platform:local-latest"
+        if ($previousFrontendImage) {
+            "   docker tag $previousFrontendImage vc-frontend:local-latest"
+        }
+        "2. Remove the platform container and its modules volume (it is re-filled from the image):"
+        "   $composeCommand rm -f -s $platformService"
+        if ($modulesVolume) {
+            "   docker volume rm $modulesVolume"
+        }
+        "3. Restore the database:"
+        if ($databaseBackupFile) {
+            Get-RestoreDatabaseCommands $composeCommand $dbId $databaseBackupFile | ForEach-Object { "   $_" }
+        }
+        else {
+            "   (no database backup was taken: the update ran with -skipBackup)"
+        }
+        "4. Recreate the platform, put the uploaded assets and cms-content back, restart the frontend:"
+        "   $composeCommand up --no-start --no-deps $platformService"
+        if (Test-Path -Path $assetsBackupDir) {
+            "   $composeCommand cp `"$assetsBackupDir/.`" ${platformService}:$assetsPath"
+        }
+        if (-not $skipBackup) {
+            "   $composeCommand cp `"$backupFolder/cms-content/.`" ${platformService}:$cmsContentPath"
+        }
+        "   $composeCommand up -d --no-deps $platformService"
+        "   $composeCommand up -d --no-deps --force-recreate $frontendService"
+        "5. Put the build information files back:"
+        foreach ($fileName in $buildInfoFiles) {
+            "   Copy-Item `"$(Join-Path $backupFolder $fileName)`" `"$backendDir`""
+        }
+        "6. If search results look stale, rebuild the search indexes in the admin UI."
+    )
+    Set-Content -Path (Join-Path $backupFolder "ROLLBACK.txt") -Value $rollbackLines
+    [ordered]@{
+        timestamp              = $timestamp
+        dbProvider             = $dbProvider
+        databaseBackup         = if ($databaseBackupFile) { Split-Path -Leaf $databaseBackupFile } else { $null }
+        previousPlatformVersion = $currentPlatformVersion
+        newPlatformVersion     = $newPlatformVersion
+        previousPlatformImage  = $previousPlatformImage
+        previousFrontendImage  = $previousFrontendImage
+        assetsWereOnVolume     = [bool]$assetsMount
+        previousModules        = $currentModules
+        newModules             = $newModules
+    } | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $backupFolder "update-info.json")
 }
-$composeCommand = "docker compose -f `"$dockerComposePath`" -f `"$dbOverridePath`""
-$rollbackLines = @(
-    "Rolling back the update of $timestamp (platform $currentPlatformVersion -> $newPlatformVersion).",
-    "Database migrations only go forward: the previous images need the database backup restored.",
-    "<DB_PASSWORD> is in $envFile.",
-    "",
-    "1. Put the previous images back:",
-    "   docker tag $previousPlatformImage vc-platform:local-latest"
-)
-if ($previousFrontendImage) {
-    $rollbackLines += "   docker tag $previousFrontendImage vc-frontend:local-latest"
+catch {
+    Exit-AndRestartPlatform "The backup failed: $($_.Exception.Message)"
 }
-$rollbackLines += @(
-    "2. Remove the platform container and its modules volume (it is re-filled from the image):",
-    "   $composeCommand rm -f -s $platformService"
-)
-if ($modulesMount -and $modulesMount.Type -eq "volume") {
-    $rollbackLines += "   docker volume rm $($modulesMount.Name)"
-}
-$rollbackLines += "3. Restore the database:"
-if ($restoreCommands.Count -gt 0) {
-    $rollbackLines += $restoreCommands | ForEach-Object { "   $_" }
-}
-else {
-    $rollbackLines += "   (no database backup was taken: the update ran with -skipBackup)"
-}
-$rollbackLines += @(
-    "4. Recreate the platform, put the uploaded assets back, restart the frontend:",
-    "   $composeCommand up --no-start --no-deps $platformService"
-)
-if (Test-Path -Path $assetsBackupDir) {
-    $rollbackLines += "   docker cp `"$assetsBackupDir/.`" <new platform container id>:$assetsPath"
-}
-$rollbackLines += @(
-    "   $composeCommand up -d --no-deps $platformService",
-    "   $composeCommand up -d --no-deps --force-recreate $frontendService",
-    "5. If search results look stale, rebuild the search indexes in the admin UI."
-)
-Set-Content -Path (Join-Path $backupFolder "ROLLBACK.txt") -Value ($rollbackLines -join [Environment]::NewLine)
-[ordered]@{
-    timestamp              = $timestamp
-    dbProvider             = $dbProvider
-    databaseBackup         = if ($databaseBackupFile) { Split-Path -Leaf $databaseBackupFile } else { $null }
-    previousPlatformVersion = $currentPlatformVersion
-    newPlatformVersion     = $newPlatformVersion
-    previousPlatformImage  = $previousPlatformImage
-    previousFrontendImage  = $previousFrontendImage
-    assetsWereOnVolume     = [bool]$assetsMount
-    previousModules        = $currentModules
-    newModules             = $newModules
-} | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $backupFolder "update-info.json")
 Write-Host "... backup and rollback instructions written to $backupFolder" -ForegroundColor Green
 
 #
 # 5. Replace the platform container
 #
 Write-Host "Replacing the platform container..." -ForegroundColor Yellow
+docker tag $newPlatformImage "vc-platform:local-latest" | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Exit-AndRestartPlatform "Could not tag the new platform image."
+}
+docker rmi $newPlatformImage | Out-Null
+if ($frontendZipUrl) {
+    docker tag $newFrontendImage "vc-frontend:local-latest" | Out-Host
+    docker rmi $newFrontendImage | Out-Null
+}
+if ($vcSolutionVersion -eq "custom") {
+    Move-Item -Path $packagesJsonPath -Destination (Join-Path $backendDir "custom-packages.json") -Force
+}
+# start-VC-solution.ps1 reads it to check the modules of a custom build less strictly
+Set-Content -Path (Join-Path $backendDir "solution-version.txt") -Value $vcSolutionVersion
+$rollbackHint = "Rollback instructions: $backupFolder/ROLLBACK.txt"
+# services added to the compose files after this solution was installed (for example, mailpit)
+$missingServices = @(Invoke-SolutionCompose config --services |
+        Where-Object { $_ -notin @($platformService, $frontendService) -and -not (Get-ServiceContainerId $_) })
+if ($missingServices.Count -gt 0) {
+    Write-Host "Starting new services: $($missingServices -join ', ')..." -ForegroundColor Yellow
+    Invoke-SolutionCompose up -d --no-deps @missingServices | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Warning: some of these services did not start: $($missingServices -join ', ')" -ForegroundColor Yellow
+    }
+}
 Invoke-SolutionCompose rm -f -s $platformService | Out-Host
-if ($modulesMount -and $modulesMount.Type -eq "volume") {
+if ($modulesVolume) {
     # Docker fills a named volume from the image only while it is empty: the old modules volume
     # would hide the new image's modules
-    docker volume rm $modulesMount.Name | Out-Host
+    docker volume rm $modulesVolume | Out-Host
     if ($LASTEXITCODE -ne 0) {
-        Exit-WithError "Could not remove the modules volume $($modulesMount.Name). Rollback instructions: $backupFolder/ROLLBACK.txt"
+        Exit-WithError "Could not remove the modules volume $modulesVolume. $rollbackHint"
     }
 }
 Invoke-SolutionCompose up --no-start --no-deps $platformService | Out-Host
 $newPlatformId = Get-ServiceContainerId $platformService
 if (-not $newPlatformId) {
-    Exit-WithError "Could not create the new platform container. Rollback instructions: $backupFolder/ROLLBACK.txt"
+    Exit-WithError "Could not create the new platform container. $rollbackHint"
 }
-$expectedAssetFiles = 0
 if ($assetsExist -and -not $assetsMount) {
     Write-Host "Moving uploaded assets into the new platform container..." -ForegroundColor Yellow
     docker cp "$assetsBackupDir/." "${newPlatformId}:$assetsPath" | Out-Host
     if ($LASTEXITCODE -ne 0) {
         Exit-WithError "Could not copy the uploaded assets into the new container. They are in $assetsBackupDir"
     }
-    $expectedAssetFiles = @(Get-ChildItem -Path $assetsBackupDir -Recurse -File).Count
 }
 Invoke-SolutionCompose up -d --no-deps $platformService | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Exit-WithError "Could not start the new platform container. $rollbackHint"
+}
 # the frontend's nginx resolves the platform's address once at start: restart it in any case
 Invoke-SolutionCompose up -d --no-deps --force-recreate $frontendService | Out-Host
+$frontendStarted = $LASTEXITCODE -eq 0
 
 #
 # 6. Verify
@@ -609,26 +685,25 @@ Write-Host "Waiting for the platform to start..." -ForegroundColor Yellow
 $healthResponse = Wait-PlatformResponse $newPlatformId
 if (-not $healthResponse) {
     docker logs --tail 60 $newPlatformId 2>&1 | Out-Host
-    Exit-WithError "The platform did not answer within 20 minutes. Rollback instructions: $backupFolder/ROLLBACK.txt"
+    Exit-WithError "The platform did not start. $rollbackHint"
 }
 $health = $healthResponse.Content | ConvertFrom-Json -AsHashtable
 $unhealthy = @($health.GetEnumerator() | Where-Object { $_.Value.Status -ne "Healthy" })
 foreach ($check in $unhealthy) {
     Write-Host "  $($check.Key): $($check.Value.Status) - $($check.Value.Description)" -ForegroundColor Red
 }
-if ($expectedAssetFiles -gt 0) {
-    $actualAssetFiles = [int](docker exec $newPlatformId sh -c "find $assetsPath -type f | wc -l")
-    if ($actualAssetFiles -lt $expectedAssetFiles) {
-        Write-Host "  Uploaded assets: $actualAssetFiles of $expectedAssetFiles files in the new container; the full copy is in $assetsBackupDir" -ForegroundColor Red
+if ($assetFilesCount -gt 0) {
+    $actualAssetFiles = [int](docker exec $newPlatformId sh -c $countAssetsScript)
+    if ($actualAssetFiles -lt $assetFilesCount) {
+        Exit-WithError "Only $actualAssetFiles of $assetFilesCount uploaded assets are in the new container. $rollbackHint"
     }
-    else {
-        Write-Host "  Uploaded assets: $actualAssetFiles files carried over" -ForegroundColor Green
-    }
+    Write-Host "  Uploaded assets: $actualAssetFiles files carried over" -ForegroundColor Green
 }
-Remove-Item -Recurse -Force $workDir
-
-if ($health.ContainsKey("Modules health") -and $health["Modules health"].Status -ne "Healthy") {
-    Exit-WithError "Some modules did not load (see above). Rollback instructions: $backupFolder/ROLLBACK.txt"
+if (-not $frontendStarted -or -not (Test-ContainerRunning (Get-ServiceContainerId $frontendService))) {
+    Exit-WithError "The frontend container is not running. Review its log: docker logs $(Get-ServiceContainerId $frontendService). $rollbackHint"
+}
+if ($unhealthy | Where-Object { $_.Key -eq "Modules health" -or $_.Value.Status -eq "Unhealthy" }) {
+    Exit-WithError "The platform started, but some of its health checks failed (see above). $rollbackHint"
 }
 Write-Host "... VC solution updated: platform $currentPlatformVersion -> $newPlatformVersion" -ForegroundColor Green
 Write-Host "Backup and rollback instructions: $backupFolder" -ForegroundColor Green

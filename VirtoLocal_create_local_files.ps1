@@ -34,28 +34,37 @@ function New-RandomPassword {
 # create target folder
 New-Folder $targetFolder
 
-# Prompt for DB provider if not specified via parameter
-if ([string]::IsNullOrWhiteSpace($dbProvider)) {
-    Write-Host "Select your database provider:" -ForegroundColor Cyan
-    Write-Host "1. PostgreSQL (default)" -ForegroundColor White
-    Write-Host "2. MySQL" -ForegroundColor White
-    Write-Host "3. SQL Server" -ForegroundColor White
-    $dbChoice = Read-Host "Enter your choice (1, 2, or 3, default is 1)"
-
-    switch ($dbChoice) {
-        "2" { $dbProvider = "mysql" }
-        "3" { $dbProvider = "sqlserver" }
-        default { $dbProvider = "postgres" }
+$envFile = Join-Path $targetFolder ".env"
+if (Test-Path -Path $envFile) {
+    # New passwords would not match the ones in the existing database volumes
+    Write-Host "Keeping the existing $envFile with its passwords, ports and DB_PROVIDER (delete it to create a new one)." -ForegroundColor Yellow
+    if ($dbProvider -and -not (Select-String -Path $envFile -Pattern "^\s*DB_PROVIDER=$dbProvider\s*$" -Quiet)) {
+        Write-Host "Error: -dbProvider $dbProvider does not match DB_PROVIDER in $envFile. Change it there to switch the database." -ForegroundColor Red
+        exit 1
     }
 }
+else {
+    # Prompt for DB provider if not specified via parameter
+    if ([string]::IsNullOrWhiteSpace($dbProvider)) {
+        Write-Host "Select your database provider:" -ForegroundColor Cyan
+        Write-Host "1. PostgreSQL (default)" -ForegroundColor White
+        Write-Host "2. MySQL" -ForegroundColor White
+        Write-Host "3. SQL Server" -ForegroundColor White
+        $dbChoice = Read-Host "Enter your choice (1, 2, or 3, default is 1)"
 
-Write-Host "Using database provider: $dbProvider" -ForegroundColor Green
+        switch ($dbChoice) {
+            "2" { $dbProvider = "mysql" }
+            "3" { $dbProvider = "sqlserver" }
+            default { $dbProvider = "postgres" }
+        }
+    }
 
-# create .env file
-Write-Host "Creating .env file..." -ForegroundColor Yellow
-$envFile = Join-Path $targetFolder ".env"
+    Write-Host "Using database provider: $dbProvider" -ForegroundColor Green
 
-$envFileContent = @"
+    # create .env file
+    Write-Host "Creating .env file..." -ForegroundColor Yellow
+
+    $envFileContent = @"
 DB_PROVIDER=$dbProvider
 
 # PostgreSQL
@@ -88,62 +97,33 @@ ES_CLUSTER_NAME=elasticsearch
 ES_LICENSE=basic
 ES_MEM_LIMIT=1g
 "@
-Set-Content -Path $envFile -Value $envFileContent
-Write-Host "... .env file created" -ForegroundColor Green
+    Set-Content -Path $envFile -Value $envFileContent
+    Write-Host "... .env file created" -ForegroundColor Green
+}
 
-# Suppress the progress bar for all downloads: on Linux pwsh a rendered IWR
-# progress bar can hang/stall the request; on Windows/macOS it is merely cosmetic.
-# Restored in the matching finally so the user's session preference is untouched.
-$savedProgressPreference = $ProgressPreference
+# On Linux pwsh a rendered Invoke-WebRequest progress bar can stall the request.
 $ProgressPreference = 'SilentlyContinue'
-try {
-    # download management scripts
-    Write-Host "Downloading management scripts..." -ForegroundColor Yellow
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/build-VC-solution.ps1" -OutFile (Join-Path $targetFolder "build-VC-solution.ps1") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/start-VC-solution.ps1" -OutFile (Join-Path $targetFolder "start-VC-solution.ps1") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/stop-VC-solution.ps1" -OutFile (Join-Path $targetFolder "stop-VC-solution.ps1") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/remove-VC-solution.ps1" -OutFile (Join-Path $targetFolder "remove-VC-solution.ps1") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/update-VC-solution.ps1" -OutFile (Join-Path $targetFolder "update-VC-solution.ps1") -TimeoutSec $timeoutSec
-    Write-Host "... Management scripts downloaded" -ForegroundColor Green
 
-    # download scripts-helpers
-    Write-Host "Downloading scripts-helpers..." -ForegroundColor Yellow
-    $scriptsDir = Join-Path $targetFolder "scripts"
-    $backendDir = Join-Path $targetFolder "backend"
-    $frontendDir = Join-Path $targetFolder "frontend"
-    New-Folder $scriptsDir
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/scripts/check-installed-modules.ps1" -OutFile (Join-Path $scriptsDir "check-installed-modules.ps1") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/scripts/setup-sampledata.ps1" -OutFile (Join-Path $scriptsDir "setup-sampledata.ps1") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/scripts/watch-url-up.ps1" -OutFile (Join-Path $scriptsDir "watch-url-up.ps1") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/scripts/docker-compose-helper.ps1" -OutFile (Join-Path $scriptsDir "docker-compose-helper.ps1") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/scripts/auth-helper.ps1" -OutFile (Join-Path $scriptsDir "auth-helper.ps1") -TimeoutSec $timeoutSec
-    Write-Host "... Scripts-helpers downloaded" -ForegroundColor Green
+$repoUrl = "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch"
+$platformDockerUrl = "https://raw.githubusercontent.com/VirtoCommerce/vc-docker/feat/net10/linux/platform"
 
-    # download config files for the backend
-    Write-Host "Downloading config files for the backend..." -ForegroundColor Yellow
-    New-Folder $backendDir
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/vc-docker/feat/net10/linux/platform/Dockerfile" -OutFile (Join-Path $backendDir "Dockerfile") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/vc-docker/feat/net10/linux/platform/wait-for-it.sh" -OutFile (Join-Path $backendDir "wait-for-it.sh") -TimeoutSec $timeoutSec
-    Write-Host "... Config files for the backend downloaded" -ForegroundColor Green
-
-    # download config files for the frontend
-    Write-Host "Downloading config files for the frontend..." -ForegroundColor Yellow
-    New-Folder $frontendDir
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/frontend/Dockerfile" -OutFile (Join-Path $frontendDir "Dockerfile") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/frontend/nginx.conf" -OutFile (Join-Path $frontendDir "nginx.conf") -TimeoutSec $timeoutSec
-    Write-Host "... Config files for the frontend downloaded" -ForegroundColor Green
-
-    # download docker-compose files (base + all provider overrides)
-    Write-Host "Downloading docker-compose files..." -ForegroundColor Yellow
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/docker-compose.yml" -OutFile (Join-Path $targetFolder "docker-compose.yml") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/docker-compose.postgres.yml" -OutFile (Join-Path $targetFolder "docker-compose.postgres.yml") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/docker-compose.mysql.yml" -OutFile (Join-Path $targetFolder "docker-compose.mysql.yml") -TimeoutSec $timeoutSec
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/refs/heads/$branch/docker-compose.sqlserver.yml" -OutFile (Join-Path $targetFolder "docker-compose.sqlserver.yml") -TimeoutSec $timeoutSec
-    Write-Host "... docker-compose files downloaded" -ForegroundColor Green
+function Get-RemoteFiles([string]$description, [string]$baseUrl, [string]$folder, [string[]]$names) {
+    Write-Host "Downloading $description..." -ForegroundColor Yellow
+    New-Folder $folder
+    foreach ($name in $names) {
+        Invoke-WebRequest -Uri "$baseUrl/$name" -OutFile (Join-Path $folder $name) -TimeoutSec $timeoutSec
+    }
+    Write-Host "... $description downloaded" -ForegroundColor Green
 }
-finally {
-    $ProgressPreference = $savedProgressPreference   # restore, even if a download fails
-}
+
+$backendDir = Join-Path $targetFolder "backend"
+$frontendDir = Join-Path $targetFolder "frontend"
+$scriptsDir = Join-Path $targetFolder "scripts"
+Get-RemoteFiles "management scripts" $repoUrl $targetFolder @("build-VC-solution.ps1", "start-VC-solution.ps1", "stop-VC-solution.ps1", "remove-VC-solution.ps1", "update-VC-solution.ps1")
+Get-RemoteFiles "scripts-helpers" "$repoUrl/scripts" $scriptsDir @("check-installed-modules.ps1", "setup-sampledata.ps1", "watch-url-up.ps1", "docker-compose-helper.ps1", "auth-helper.ps1")
+Get-RemoteFiles "config files for the backend" $platformDockerUrl $backendDir @("Dockerfile", "wait-for-it.sh")
+Get-RemoteFiles "config files for the frontend" "$repoUrl/frontend" $frontendDir @("Dockerfile", "nginx.conf")
+Get-RemoteFiles "docker-compose files" $repoUrl $targetFolder @("docker-compose.yml", "docker-compose.postgres.yml", "docker-compose.mysql.yml", "docker-compose.sqlserver.yml")
 
 Write-Host "File operation completed." -ForegroundColor Green
 

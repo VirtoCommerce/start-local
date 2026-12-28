@@ -225,10 +225,12 @@ The database, Elasticsearch and Redis containers keep running throughout.
 Optional parameters:
 - `-skipFrontend $true` keeps the installed frontend. With `-vcSolutionVersion custom` and no `-customFrontendUrl` the installed frontend is kept too; unlike a fresh build, an update does not fall back to the latest `vc-frontend` release.
 - `-skipBackup $true` skips the database and cms-content backup. Uploaded assets that are not on a volume yet are still carried over.
-- `-backupFolder <path>` puts the backup somewhere else.
+- `-backupFolder <path>` puts the backup into `<path>/update-<timestamp>/`.
 
 > [!IMPORTANT]
 > Uploaded assets (`wwwroot/assets`: product and page images, order documents) now live in the `virto_assets-data` volume. Before, they lived in the platform container's own filesystem and were lost every time the container was recreated, including `stop-VC-solution.ps1` followed by `start-VC-solution.ps1`, since `stop` runs `docker compose down`.
+>
+> To get the new files on an existing install, run `VirtoLocal_create_local_files.ps1` again and answer `n` to the build question. It keeps the existing `.env` (its passwords belong to the existing database) and overwrites the scripts and compose files.
 >
 > On an existing install, run `update-VC-solution.ps1` first after taking the new `docker-compose.yml`: it carries the assets over into the volume. Running `stop-VC-solution.ps1` or `start-VC-solution.ps1` first recreates the platform container with an empty assets volume.
 
