@@ -61,7 +61,7 @@ Run it unattended with the parameters below and `-nonInteractive`:
 ./install.ps1 -nonInteractive -dbProvider postgres -releaseChannel stable
 ```
 
-After `docker compose up`, the services keep running whatever fails. Two failures stop the run with exit `1` in any mode, because the steps after them would fail too or leave a half-done import: the platform refusing every admin password (after 5 failed sign-ins in a row it keeps admin locked for 15 minutes, the right password included), and the installed modules check. The other failures only warn: the platform not becoming ready, the sample data, applying `ADMIN_PASSWORD`, or es-setup giving up on Kibana's password. A non-interactive run then exits `1`, and an interactive one `0`.
+After `docker compose up`, the services keep running whatever fails. Two failures stop the run with exit `1` in any mode, because the steps after them would fail too or leave a half-done import: the platform refusing every admin password (after 5 failed sign-ins in a row it keeps admin locked for 15 minutes, the right password included), and the installed modules check. The other failures only warn: the platform not becoming ready (after 15 minutes, or sooner when its container keeps crashing), the sample data, applying `ADMIN_PASSWORD`, or es-setup giving up on Kibana's password. A non-interactive run then exits `1`, and an interactive one `0`.
 
 The old one-liner (`VirtoLocal_create_local_files.ps1` from `dev`) still works: it forwards to the latest release.
 
@@ -282,7 +282,7 @@ Each platform has one name, `PLATFORM_HOSTNAME` (default `<project name>.dev.int
 127.0.0.1 mgmt.dev.internal tenant.dev.internal
 ```
 
-Put it in `/etc/hosts` (Linux, macOS) or `C:\Windows\System32\drivers\etc\hosts` (Windows). Readiness checks use `localhost`, so a missing line never blocks `start.ps1`, but a platform stack's catalog and page image URLs use the name, so images load in the browser only once the line exists. Calls between platforms need certificate validation to pass: the name must be covered by the development certificate, which the .NET SDK 10 or later issues (`*.dev.internal`). With an older certificate, `start.ps1` stops and names the fix: `dotnet dev-certs https --clean`, then `--trust`. A development certificate issued by a local CA is trusted inside the containers by listing the CA file in `EXTRA_CA_CERTS` (see [HTTPS and trust](#-https-and-trust)).
+Put it in `/etc/hosts` (Linux, macOS) or `C:\Windows\System32\drivers\etc\hosts` (Windows). Readiness checks use `127.0.0.1`, so a missing line never blocks `start.ps1`, but a platform stack's catalog and page image URLs use the name, so images load in the browser only once the line exists. Calls between platforms need certificate validation to pass: the name must be covered by the development certificate, which the .NET SDK 10 or later issues (`*.dev.internal`). With an older certificate, `start.ps1` stops and names the fix: `dotnet dev-certs https --clean`, then `--trust`. A development certificate issued by a local CA is trusted inside the containers by listing the CA file in `EXTRA_CA_CERTS` (see [HTTPS and trust](#-https-and-trust)).
 
 ### Isolation between platforms
 

@@ -539,7 +539,7 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
         $registrations[0].project | Should -BeExactly 'tenant'
         $registrations[0].folder | Should -BeExactly $stacks.PlatformFolder
         $run.Output | Should -BeLike '*Platform       https://tenant.dev.internal:8091*'
-        Should -Invoke Watch-Url-Up -Times 1 -Exactly -ParameterFilter { $ApiUrl -ceq 'https://localhost:8091' }
+        Should -Invoke Watch-Url-Up -Times 1 -Exactly -ParameterFilter { $ApiUrl -ceq 'https://127.0.0.1:8091' -and $GetRestartCount }
         Should -Invoke Test-DevCertificateCoversHostname -Times 1 -Exactly -ParameterFilter { $Hostname -ceq 'tenant.dev.internal' -and $CertificatePath -ceq (Join-Path $stacks.PlatformFolder 'backend/certs/localhost.pem') }
     }
 

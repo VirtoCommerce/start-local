@@ -14,6 +14,35 @@ function Test-PortInUse {
     @($listeners | Where-Object { $_.Port -eq $Port }).Count -gt 0
 }
 
+function Get-PortBindError {
+    # Windows only: why a port cannot be bound, for what the listener list does not show (VCST-7414): AddressAlreadyInUse for
+    # a port Docker Desktop holds, AccessDenied for one in a range that Hyper-V or WinNAT reserves. $null when it can be
+    # bound, for any other error, and on other systems.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][int]$Port
+    )
+
+    if (-not $IsWindows) {
+        return $null
+    }
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+    try {
+        $listener.Start()
+    }
+    catch [System.Net.Sockets.SocketException] {
+        $bindError = [string]$_.Exception.GetBaseException().SocketErrorCode
+        if ($bindError -in 'AddressAlreadyInUse', 'AccessDenied') {
+            return $bindError
+        }
+    }
+    finally {
+        $listener.Stop()
+    }
+    $null
+}
+
 function Get-DockerDaemonError {
     # Why the Docker daemon does not answer, in Docker's own words (not running, socket permission denied, ...).
     # $null when it answers.
@@ -294,6 +323,23 @@ function Get-ServiceUrls {
     , [pscustomobject[]]@($urls)
 }
 
+function Get-ProbeUrl {
+    # The address the scripts call for a localhost URL: 127.0.0.1. For localhost, PowerShell tries ::1 first, and on Windows
+    # it can wait there until the connection times out (VCST-7414). An IPv6 BIND_ADDRESS keeps localhost: 127.0.0.1 may
+    # not reach it.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$EnvValues
+    )
+
+    if (([string]$EnvValues['BIND_ADDRESS']).Contains(':')) {
+        return $Url
+    }
+    $Url -replace '^(https?://)localhost(?=[:/]|$)', '${1}127.0.0.1'
+}
+
 function Get-MissingSolutionImages {
     # The images that ./build.ps1 builds for this folder (platform, storefront) which the listed services need and
     # Docker does not have. Compose would try to pull them, and fail with a registry error. Throws
@@ -479,7 +525,14 @@ function Invoke-Preflight {
         $requiredPorts = @()
     }
     foreach ($required in $requiredPorts) {
-        if ($projectReadable -and (Test-PortInUse -Port $required.Port)) {
+        if (-not $projectReadable) {
+            continue
+        }
+        $bindError = if (Test-PortInUse -Port $required.Port) { 'AddressAlreadyInUse' } else { Get-PortBindError -Port $required.Port }
+        if ($bindError -eq 'AccessDenied') {
+            $errors.Add("Port $($required.Port) ($($required.Key)) is reserved by Windows. Set another $($required.Key) in .env, outside the ranges that 'netsh int ipv4 show excludedportrange protocol=tcp' lists.")
+        }
+        elseif ($bindError) {
             $errors.Add("Port $($required.Port) ($($required.Key)) is already in use. Stop the program that uses it, or set another $($required.Key) in .env.")
         }
     }

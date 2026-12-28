@@ -159,6 +159,54 @@ Describe 'AdminPassword' -Tag 'Unit' {
             Should -Invoke Invoke-WebRequest -Times 2 -Exactly -ParameterFilter { $SkipCertificateCheck }
         }
 
+        It 'does not hang on a server that accepts the request and never answers' {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            try {
+                $watch = [System.Diagnostics.Stopwatch]::StartNew()
+
+                Watch-Url-Up -ApiUrl "http://127.0.0.1:$($listener.LocalEndpoint.Port)" -TimeoutMinutes 1 -RetrySeconds 60 -WaitSeconds 0 -RequestTimeoutSeconds 1 | Should -BeFalse
+
+                $watch.Elapsed.TotalSeconds | Should -BeLessThan 20
+            }
+            finally {
+                $listener.Stop()
+            }
+        }
+
+        It 'stops waiting after four checks that each found the container restarted, and shows its log' {
+            Mock Invoke-WebRequest { throw 'connection refused' }
+            $script:restarts = 0
+            $script:logCalls = 0
+
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -OnFailureLog { $script:logCalls++ } -GetRestartCount { ($script:restarts++) } | Should -BeFalse
+
+            Should -Invoke Invoke-WebRequest -Times 4 -Exactly
+            # On the third failed check, as always, and on giving up.
+            $script:logCalls | Should -Be 2
+        }
+
+        It 'keeps waiting for a container that restarted before, or a few times, and then answers' {
+            $script:attempts = 0
+            Mock Invoke-WebRequest {
+                $script:attempts++
+                if ($script:attempts -lt 8) { throw 'connection refused' }
+                [pscustomobject]@{ StatusCode = 200 }
+            }
+            # The count when the wait starts, then one per failed check: nine earlier restarts, three more, then steady.
+            $script:counts = [System.Collections.Generic.Queue[int]]::new([int[]]@(9, 10, 10, 11, 12, 12, 12, 12))
+
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { $script:counts.Dequeue() } | Should -BeTrue
+        }
+
+        It 'waits as before when Docker cannot tell the restart count' {
+            Mock Invoke-WebRequest { throw 'connection refused' }
+
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 2 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { $null } | Should -BeFalse
+
+            Should -Invoke Invoke-WebRequest -Times 8 -Exactly
+        }
+
         It 'gives up after the timeout when the answer is never 200' {
             Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 204 } }
 

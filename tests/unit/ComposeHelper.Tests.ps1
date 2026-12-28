@@ -173,3 +173,43 @@ Describe 'Compose helper' -Tag 'Unit' {
         }
     }
 }
+
+Describe 'The container of a service' -Tag 'Unit' {
+    Context 'Get-ServiceRestartCount' {
+        It 'asks Compose for the container, in any state, and Docker for its restart count' {
+            Mock Invoke-NativeWithin { [pscustomobject]@{ ExitCode = 0; Output = @('abc123'); ErrorOutput = @('a warning') } } -ParameterFilter { $Arguments[0] -ceq 'compose' }
+            Mock Invoke-NativeWithin { [pscustomobject]@{ ExitCode = 0; Output = @('4'); ErrorOutput = @() } } -ParameterFilter { $Arguments[0] -ceq 'inspect' }
+
+            Get-ServiceRestartCount 'vc-platform-web' | Should -Be 4
+
+            Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'compose ps --all --quiet vc-platform-web' }
+            Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'inspect --format {{.RestartCount}} abc123' }
+        }
+
+        It 'is nothing when <Case>' -ForEach @(
+            @{ Case = 'Docker does not answer in time'; Reply = { $null } }
+            @{ Case = 'Compose fails'; Reply = { [pscustomobject]@{ ExitCode = 1; Output = @(); ErrorOutput = @('no') } } }
+            @{ Case = 'there is no container'; Reply = { [pscustomobject]@{ ExitCode = 0; Output = @(); ErrorOutput = @() } } }
+        ) {
+            Mock Invoke-NativeWithin $Reply
+
+            Get-ServiceRestartCount 'vc-platform-web' | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'Get-ServiceLogTail' {
+        It 'gives the last lines of both streams' {
+            Mock Invoke-NativeWithin { [pscustomobject]@{ ExitCode = 0; Output = @('out line'); ErrorOutput = @('err line') } }
+
+            Get-ServiceLogTail 'vc-platform-web' | Should -Be @('out line', 'err line')
+
+            Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'compose logs --tail 50 vc-platform-web' }
+        }
+
+        It 'says so when Docker does not answer in time' {
+            Mock Invoke-NativeWithin { }
+
+            Get-ServiceLogTail 'vc-platform-web' | Should -BeLike '*docker compose logs*did not answer*'
+        }
+    }
+}

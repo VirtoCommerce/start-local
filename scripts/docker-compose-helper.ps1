@@ -48,6 +48,42 @@ function Invoke-DockerCompose {
     & docker compose @args
 }
 
+function Get-ServiceRestartCount {
+    # How often Docker has restarted the service's container because it ended (its restart policy), counted from the
+    # container's last start by hand. $null when Docker cannot tell or does not answer in time. Run it in the solution folder.
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Service
+    )
+
+    $listed = Invoke-NativeWithin docker 'compose', 'ps', '--all', '--quiet', $Service
+    if (-not $listed -or $listed.ExitCode -ne 0 -or $listed.Output.Count -eq 0) {
+        return $null
+    }
+    $inspected = Invoke-NativeWithin docker 'inspect', '--format', '{{.RestartCount}}', $listed.Output[0]
+    $count = 0
+    if (-not $inspected -or $inspected.ExitCode -ne 0 -or -not [int]::TryParse("$($inspected.Output)", [ref]$count)) {
+        return $null
+    }
+    $count
+}
+
+function Get-ServiceLogTail {
+    # The last lines of the service's log, or one line that says Docker did not answer. Run it in the solution folder.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Service
+    )
+
+    $log = Invoke-NativeWithin docker 'compose', 'logs', '--tail', '50', $Service
+    if (-not $log) {
+        return "'docker compose logs $Service' did not answer in time."
+    }
+    @($log.Output) + @($log.ErrorOutput)
+}
+
 function Test-DockerComposeAvailable {
     # True when the Compose plugin answers. A positive answer is remembered for the session: Invoke-DockerCompose
     # asks before every call, and the plugin does not go away mid-run.

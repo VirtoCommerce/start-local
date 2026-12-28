@@ -74,3 +74,31 @@ Describe 'Test-DockerComposeAvailable' -Tag 'Unit' {
         $script:CachedDockerComposeAvailable = $false
     }
 }
+
+Describe 'Invoke-NativeWithin' -Tag 'Unit' {
+    It 'returns the exit code and each stream, and runs in the current PowerShell folder' {
+        Push-Location -LiteralPath $TestDrive
+        try {
+            $result = Invoke-NativeWithin pwsh '-NoProfile', '-Command', '[Console]::Out.WriteLine((Get-Location).Path); [Console]::Error.WriteLine(''why''); exit 3'
+        }
+        finally {
+            Pop-Location
+        }
+
+        $result.ExitCode | Should -Be 3
+        $result.Output | Should -Be @((Get-Item -LiteralPath $TestDrive).FullName)
+        $result.ErrorOutput | Should -Be @('why')
+    }
+
+    It 'stops a command that does not end in time, and returns nothing' {
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+
+        Invoke-NativeWithin pwsh '-NoProfile', '-Command', 'Start-Sleep -Seconds 60' -TimeoutSeconds 1 | Should -BeNullOrEmpty
+
+        $watch.Elapsed.TotalSeconds | Should -BeLessThan 30
+    }
+
+    It 'returns nothing for a command that cannot be started' {
+        Invoke-NativeWithin 'no-such-command-start-local' '--version' | Should -BeNullOrEmpty
+    }
+}

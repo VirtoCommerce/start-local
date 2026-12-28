@@ -143,6 +143,40 @@ Describe 'Preflight' -Tag 'Unit' {
         }
     }
 
+    # Windows only: the ports netstat does not show (VCST-7414).
+    Context 'Get-PortBindError' {
+        It 'is AddressAlreadyInUse for a port in use, and nothing for a free one' -Skip:(-not $IsWindows) {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            try {
+                $busyPort = $listener.LocalEndpoint.Port
+                Get-PortBindError -Port $busyPort | Should -Be 'AddressAlreadyInUse'
+            }
+            finally {
+                $listener.Stop()
+            }
+            Get-PortBindError -Port $busyPort | Should -BeNullOrEmpty
+        }
+
+        It 'binds nothing on another system, where a port below 1024 is refused to a user but not to Docker' -Skip:$IsWindows {
+            Get-PortBindError -Port 80 | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'Get-ProbeUrl' {
+        It 'asks 127.0.0.1 for a localhost URL: <Url>' -ForEach @(
+            @{ Url = 'https://localhost:8090'; Expected = 'https://127.0.0.1:8090' }
+            @{ Url = 'http://localhost:8090/health'; Expected = 'http://127.0.0.1:8090/health' }
+        ) {
+            Get-ProbeUrl -Url $Url -EnvValues (New-PreflightEnv) | Should -BeExactly $Expected
+            Get-ProbeUrl -Url $Url -EnvValues (New-PreflightEnv @{ BIND_ADDRESS = '0.0.0.0' }) | Should -BeExactly $Expected
+        }
+
+        It 'keeps localhost for the IPv6 BIND_ADDRESS <Bind>, which 127.0.0.1 may not reach' -ForEach @(@{ Bind = '[::1]' }, @{ Bind = '[::]' }) {
+            Get-ProbeUrl -Url 'https://localhost:8090' -EnvValues (New-PreflightEnv @{ BIND_ADDRESS = $Bind }) | Should -BeExactly 'https://localhost:8090'
+        }
+    }
+
     Context 'Get-ServiceUrls' {
         It 'gives HTTP URLs without the https overlay' {
             $urls = Get-ServiceUrls -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles)
@@ -521,6 +555,7 @@ Describe 'Preflight' -Tag 'Unit' {
             Mock Get-ComposeVersion { '2.40.3' }
             Mock Get-ProjectPublishedPorts { [int[]]@() }
             Mock Test-PortInUse { $false }
+            Mock Get-PortBindError { }
         }
 
         It 'reports nothing when everything is in order' {
@@ -665,6 +700,24 @@ Describe 'Preflight' -Tag 'Unit' {
             $errors[0] | Should -Match 'PLATFORM_PORT'
         }
 
+        It 'reports a port that only binding it finds taken (Docker Desktop holds it), as a busy one' {
+            Mock Get-PortBindError { if ($Port -eq 8090) { 'AddressAlreadyInUse' } }
+
+            $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true
+
+            @($errors).Count | Should -Be 1
+            $errors[0] | Should -BeLike 'Port 8090 (PLATFORM_PORT) is already in use.*'
+        }
+
+        It 'reports a port that Windows reserves, with the command that lists the reserved ranges' {
+            Mock Get-PortBindError { if ($Port -eq 8090) { 'AccessDenied' } }
+
+            $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true
+
+            @($errors).Count | Should -Be 1
+            $errors[0] | Should -BeLike 'Port 8090 (PLATFORM_PORT) is reserved by Windows*netsh int ipv4 show excludedportrange protocol=tcp*'
+        }
+
         It 'does not flag the ports the stack publishes itself (a re-run on a running stack)' {
             Mock Get-ProjectPublishedPorts { [int[]]@(5432, 8090) }
             Mock Test-PortInUse { $Port -in 5432, 8090 }
@@ -721,6 +774,7 @@ Describe 'Preflight' -Tag 'Unit' {
             # Neither the version nor the daemon check is mocked: both run the real docker file.
             Mock Get-ProjectPublishedPorts { [int[]]@() }
             Mock Test-PortInUse { $false }
+            Mock Get-PortBindError { }
         }
 
         It 'reports Compose as unavailable and Docker as unreachable, without throwing' -Skip:$IsWindows {
@@ -785,6 +839,7 @@ Describe 'Preflight' -Tag 'Unit' {
             Mock Get-ComposeVersion { '2.40.3' }
             Mock Get-ProjectPublishedPorts { [int[]]@() }
             Mock Test-PortInUse { $false }
+            Mock Get-PortBindError { }
             Mock Get-StackPreflightErrors { [string[]]@() }
             Mock Get-MissingSolutionImages { [string[]]@() }
         }
@@ -922,6 +977,7 @@ Describe 'Source platform preflight' -Tag 'Unit' {
         Mock Get-ComposeVersion { '2.40.3' }
         Mock Get-ProjectPublishedPorts { [int[]]@() }
         Mock Test-PortInUse { $false }
+        Mock Get-PortBindError { }
         Mock Test-FileSharing { $true }
         Mock Get-RunningSourcePlatform { $null }
         Mock Test-SymlinkRights { $true }

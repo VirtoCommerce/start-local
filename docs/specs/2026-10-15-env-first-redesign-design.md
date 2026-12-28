@@ -576,3 +576,12 @@ The original text above is unchanged. Upstream added Mailpit to the 1.x layout; 
 - **§8 table: `-skipMailpit`** on the installer and start, persisted in `COMPOSE_FILE`, like `-skipRedis` (B6).
 - **D9 (exception).** Mailpit's ports are published on `127.0.0.1` whatever `BIND_ADDRESS` says.
 - **§9: migrated folders** list Mailpit, as new ones do. A 1.x folder that had it keeps its volume (`virto_mailpitdata`) and its `MAILPIT_*` values. The migration notes say where the e-mails go.
+
+### 2026-12-28: start checks (VCST-7414)
+
+The original text above is unchanged. Upstream fixed the 1.x start in the same change; these parts are ported. The rest was covered already, or is not taken: a refused admin sign-in still stops start with exit 1, where upstream warns and exits 0 ("§8, one admin sign-in per start").
+
+- **§8.1 start, the wait for the platform.** A request gets 30 seconds, since one without a limit waits forever when the container stops while it is being served. The wait also ends when the platform keeps crashing: at the fourth failed check that finds Docker restarted the container since the check before it. A crash or two can heal. The outcome is the one of a platform that is not ready: a warning, and exit 1 in a non-interactive run. Upstream looks for "Unhandled exception." in the log and exits 1 in any mode; the restart count also sees a container that ends without that line, and counts one crash once. A platform run from source has no container, so only the time limit applies.
+- **§8.1 start, Docker calls of the wait.** The restart count and the log tail get 20 seconds each, since Docker can stop answering while a container restarts.
+- **§11 preflight, ports on Windows.** A port that no listener holds is also bound for a moment: Docker Desktop may hold it ("already in use"), or Hyper-V/WinNAT reserve it (the message names the `netsh` command that lists the ranges).
+- **§8.1 start, addresses.** start calls the platform on `127.0.0.1` instead of `localhost`: PowerShell tries `::1` first, and on Windows can wait there until the connection times out. With an IPv6 `BIND_ADDRESS` it keeps `localhost`. The printed URLs are unchanged.

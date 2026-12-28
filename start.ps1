@@ -344,7 +344,7 @@ try {
     }
 
     $serviceUrls = Get-ServiceUrls -EnvValues $stackValues -ComposeFiles $composeFiles
-    # The probes use localhost whatever the role (S19); the URL printed at the end is the platform's public one.
+    # The calls below go to this machine whatever the role (S19); the URL printed at the end is the platform's public one.
     $platformUrl = ($serviceUrls | Where-Object { $_.Name -eq 'Platform' }).Url
     $platformPublicUrl = Get-PlatformPublicUrl -EnvValues $stackValues -ComposeFiles $composeFiles
     $platformReady = $false
@@ -354,10 +354,13 @@ try {
             { foreach ($logFile in $sourceLogFiles) { Get-Content -LiteralPath $logFile -Tail 50 -ErrorAction Ignore } }
         }
         else {
-            { docker compose logs --tail 50 vc-platform-web }
+            { Get-ServiceLogTail vc-platform-web }
         }
+        # A platform run from source has no container to count restarts of.
+        $restartCounter = if ($platformMode -eq 'docker') { { Get-ServiceRestartCount vc-platform-web } }
+        $probeUrl = Get-ProbeUrl -Url $platformUrl -EnvValues $stackValues
         Open-OutputGroup 'Waiting for the platform'
-        $platformReady = Watch-Url-Up -ApiUrl $platformUrl -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 15 -OnFailureLog $platformLogTail
+        $platformReady = Watch-Url-Up -ApiUrl $probeUrl -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 15 -OnFailureLog $platformLogTail -GetRestartCount $restartCounter
         Close-OutputGroup -Failed:(-not $platformReady)
         if (-not $platformReady) {
             Write-Warning "The platform at $platformUrl did not become ready, so the modules check, the sample data and the admin password are skipped. The services keep running; see the platform log."
@@ -369,14 +372,14 @@ try {
 
         # One sign-in per run, and its token serves every step below: Identity locks admin for 15 minutes after 5 failed
         # sign-ins, and each refused candidate counts. Nothing below works without it, so a refused sign-in stops the run.
-        $adminToken = Get-AdminToken -ApiUrl $platformUrl -AdminPassword $adminPassword
+        $adminToken = Get-AdminToken -ApiUrl $probeUrl -AdminPassword $adminPassword
         if ([string]::IsNullOrWhiteSpace($adminToken)) {
             Write-ScriptError "The platform at $platformUrl accepts none of the admin passwords (ADMIN_PASSWORD from .env, then the seeded one), so the modules check, the sample data and the admin password are skipped. The services keep running. After 5 failed sign-ins in a row the platform keeps admin locked for 15 minutes, the right password included: wait, then run start again. If ADMIN_PASSWORD was changed in .env after the first start, change it in the platform first."
             exit 1
         }
 
         Open-OutputGroup 'Checking installed modules'
-        $modulesCheckArguments = @{ ApiUrl = $platformUrl; Token = $adminToken }
+        $modulesCheckArguments = @{ ApiUrl = $probeUrl; Token = $adminToken }
         # The image's modules are the ones of the package manifest vc-build installed them from.
         $manifestPath = Get-PackageManifestPath -SolutionFolder $solutionPath
         $expectedModuleIds = Get-ExpectedModuleIds -PackageManifestPath $manifestPath -PlatformMode $platformMode -Classification $moduleClassification -ContentRoot $platformContentRoot
@@ -401,7 +404,7 @@ try {
         if ($installSampleData) {
             Open-OutputGroup 'Installing sample data'
             $global:LASTEXITCODE = 0
-            & (Join-Path $PSScriptRoot 'scripts/setup-sampledata.ps1') -ApiUrl $platformUrl -Token $adminToken
+            & (Join-Path $PSScriptRoot 'scripts/setup-sampledata.ps1') -ApiUrl $probeUrl -Token $adminToken
             $sampleDataFailed = $LASTEXITCODE -ne 0
             Close-OutputGroup -Failed:$sampleDataFailed
             if ($sampleDataFailed) {
@@ -421,7 +424,7 @@ try {
                 Write-EnvFile -Document $document -Path $envPath
                 Write-OutputStep 'Generated ADMIN_PASSWORD and saved it in .env.'
             }
-            $applied = [bool](Set-AdminPassword -ApiUrl $platformUrl -Token $adminToken -NewPassword $adminPassword)
+            $applied = [bool](Set-AdminPassword -ApiUrl $probeUrl -Token $adminToken -NewPassword $adminPassword)
             if ($applied) {
                 Write-OutputStep 'Applied ADMIN_PASSWORD from .env.'
             }
