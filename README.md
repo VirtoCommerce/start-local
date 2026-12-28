@@ -234,7 +234,7 @@ Optional parameters:
 >
 > On an existing install, run `update-VC-solution.ps1` first after taking the new `docker-compose.yml`: it carries the assets over into the volume. Running `stop-VC-solution.ps1` or `start-VC-solution.ps1` first recreates the platform container with an empty assets volume.
 
-To roll an update back, follow `ROLLBACK.txt` in its backup folder. The previous images are kept as `vc-platform:pre-update-<timestamp>` and `vc-frontend:pre-update-<timestamp>`; the database has to be restored from the backup as well, because the new version has already migrated it.
+To roll an update back, follow `ROLLBACK.txt` in its backup folder. The previous images are kept as `vc-platform:pre-update-<timestamp>` and `vc-frontend:pre-update-<timestamp>`; the database has to be restored from the backup as well, because the new version has already migrated it. Everything written to the database after the update is lost, while files added to assets and cms-content after the update stay in place.
 
 ## ⬆️ Upgrading from an earlier install
 

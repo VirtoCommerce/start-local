@@ -271,6 +271,11 @@ function Exit-AndRestartPlatform([string]$message) {
     if ($LASTEXITCODE -ne 0) {
         Exit-WithError "The previous platform container could not be started. Its data was not changed; run: docker start $platformId"
     }
+    # the images built for this update are not needed any more: the next run builds its own
+    $unusedImages = docker images --filter "reference=$newPlatformImage" --filter "reference=$newFrontendImage" --format "{{.Repository}}:{{.Tag}}"
+    if ($unusedImages) {
+        docker rmi $unusedImages | Out-Null
+    }
     Write-Host "Nothing was changed; the previous platform is running again." -ForegroundColor Yellow
     exit 1
 }
@@ -593,6 +598,7 @@ try {
         if (-not $skipBackup) {
             "   $composeCommand cp `"$backupFolder/cms-content/.`" ${platformService}:$cmsContentPath"
         }
+        "   (files added to assets and cms-content after the update are kept: the copy only restores the files from the backup)"
         "   $composeCommand up -d --no-deps $platformService"
         "   $composeCommand up -d --no-deps --force-recreate $frontendService"
         "5. Put the build information files back:"
