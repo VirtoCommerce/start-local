@@ -7,7 +7,7 @@
 # Catalog entry: [pscustomobject]@{ Name; Kind; Feature; OverlayOf; Requires; Excludes; Generated; Roles; MinComposeVersion }
 #   Kind      base | mode | provider | feature | overlay | optin | link | role | shared
 #             role    the Docker network of a stack role (services-network, shared-network): emitted whenever the role has it
-#             shared  a marker of a platform stack (shared-<provider|elasticsearch|redis>): it declares nothing, says which
+#             shared  a marker of a platform stack (shared-<provider|elasticsearch|redis|mailpit>): it declares nothing, says which
 #                     servers of the services stack the platform stack uses, and drives feature inference
 #                     (shared-services P4)
 #   Feature   switch key of a provider, feature, opt-in or shared marker (postgres, platform, esLimited, ...); else $null
@@ -102,6 +102,8 @@ $script:ComposeFileCatalog = & {
     $entries.Add((New-ComposeCatalogEntry 'kibana.https.yml' 'overlay' -OverlayOf 'kibana.yml' -Roles $serverRoles))
     $entries.Add((New-ComposeCatalogEntry 'redis.yml' 'feature' -Feature 'redis' -Roles $serverRoles))
     $entries.Add((New-ComposeCatalogEntry 'shared-redis.yml' 'shared' -Feature 'redis' -Requires 'shared-network.yml' -Roles $platform))
+    $entries.Add((New-ComposeCatalogEntry 'mailpit.yml' 'feature' -Feature 'mailpit' -Roles $serverRoles))
+    $entries.Add((New-ComposeCatalogEntry 'shared-mailpit.yml' 'shared' -Feature 'mailpit' -Requires 'shared-network.yml' -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'frontend.yml' 'feature' -Feature 'frontend' -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'frontend.https.yml' 'overlay' -OverlayOf 'frontend.yml' -Roles $platformRoles))
     foreach ($provider in $script:DbProviders) {
@@ -110,11 +112,13 @@ $script:ComposeFileCatalog = & {
     $entries.Add((New-ComposeCatalogEntry 'platform-elasticsearch.yml' 'link' -Requires 'platform.yml', 'elasticsearch.yml' -Roles $standalone))
     $entries.Add((New-ComposeCatalogEntry 'platform-elasticsearch.https.yml' 'overlay' -OverlayOf 'platform-elasticsearch.yml' -Roles $standalone))
     $entries.Add((New-ComposeCatalogEntry 'platform-redis.yml' 'link' -Requires 'platform.yml', 'redis.yml' -Roles $standalone))
+    $entries.Add((New-ComposeCatalogEntry 'platform-mailpit.yml' 'link' -Requires 'platform.yml', 'mailpit.yml' -Roles $standalone))
     # A services stack's servers join the shared network (S2). The database link needs only the network: a services
     # stack lists exactly one provider, and the link is the same for every provider.
     $entries.Add((New-ComposeCatalogEntry 'services-database.yml' 'link' -Requires 'services-network.yml' -Roles $services))
     $entries.Add((New-ComposeCatalogEntry 'services-elasticsearch.yml' 'link' -Requires 'services-network.yml', 'elasticsearch.yml' -Roles $services))
     $entries.Add((New-ComposeCatalogEntry 'services-redis.yml' 'link' -Requires 'services-network.yml', 'redis.yml' -Roles $services))
+    $entries.Add((New-ComposeCatalogEntry 'services-mailpit.yml' 'link' -Requires 'services-network.yml', 'mailpit.yml' -Roles $services))
     # A platform stack's wiring to the services stack (shared-services P4): the platform links need platform.yml
     # (shared-certs.yml only HTTPS and the network: the storefront mounts it too), the markers say which servers.
     $entries.Add((New-ComposeCatalogEntry 'shared-certs.yml' 'link' -Requires 'https.yml', 'shared-network.yml' -Roles $platform))
@@ -127,6 +131,7 @@ $script:ComposeFileCatalog = & {
     $entries.Add((New-ComposeCatalogEntry 'platform-shared-elasticsearch.yml' 'link' -Requires 'platform.yml', 'shared-elasticsearch.yml' -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-shared-elasticsearch.https.yml' 'overlay' -OverlayOf 'platform-shared-elasticsearch.yml' -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-shared-redis.yml' 'link' -Requires 'platform.yml', 'shared-redis.yml' -Roles $platform))
+    $entries.Add((New-ComposeCatalogEntry 'platform-shared-mailpit.yml' 'link' -Requires 'platform.yml', 'shared-mailpit.yml' -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-frontend.yml' 'link' -Requires 'platform.yml', 'frontend.yml' -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'platform-modules.yml' 'link' -Requires 'platform.yml' -Generated $true -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'platform-peers.yml' 'link' -Requires 'platform.yml' -Generated $true -Roles $platform))
@@ -145,7 +150,7 @@ $script:ComposeModulesFile = Get-ComposeFileName 'platform-modules.yml'
 # Every published port, in the order the file list gives the services: its .env key, the standard host port
 # (FRONTEND_PORT: 443 in HTTPS mode, 80 in HTTP mode), the port inside the container, and the name the service list
 # shows. The one place these numbers live. The platform's ContainerPort is $null: it listens on PLATFORM_PORT inside the
-# container too (S7), so a caller that needs it reads the key's value.
+# container too (S7), so a caller that needs it reads the key's value. HttpOnly: a web UI without TLS, whatever the mode.
 $script:PortCatalog = @(
     @{ Provider = 'postgres'; Key = 'PGSQL_PORT'; Default = 5432; ContainerPort = 5432 }
     @{ Provider = 'mysql'; Key = 'MYSQL_PORT'; Default = 3306; ContainerPort = 3306 }
@@ -154,6 +159,8 @@ $script:PortCatalog = @(
     @{ File = (Get-ComposeFileName 'elasticsearch.yml'); Key = 'ES_PORT'; Default = 9200; ContainerPort = 9200; Name = 'Elasticsearch' }
     @{ File = (Get-ComposeFileName 'kibana.yml'); Key = 'KIBANA_PORT'; Default = 5601; ContainerPort = 5601; Name = 'Kibana' }
     @{ File = (Get-ComposeFileName 'redis.yml'); Key = 'REDIS_PORT'; Default = 6379; ContainerPort = 6379 }
+    @{ File = (Get-ComposeFileName 'mailpit.yml'); Key = 'MAILPIT_PORT'; Default = 8025; ContainerPort = 8025; Name = 'Mailpit'; HttpOnly = $true }
+    @{ File = (Get-ComposeFileName 'mailpit.yml'); Key = 'MAILPIT_SMTP_PORT'; Default = 1025; ContainerPort = 1025 }
     @{ File = (Get-ComposeFileName 'frontend.yml'); Key = 'FRONTEND_PORT'; Default = 443; HttpDefault = 80; ContainerPort = 8080; Name = 'Storefront' }
 )
 
@@ -235,8 +242,8 @@ function ConvertTo-ComposeFileValue {
 }
 
 function Get-ComposeFeatures {
-    # What a list uses. Elasticsearch and Redis are true for the server files and for the markers of a platform stack
-    # (shared-elasticsearch, shared-redis); Shared and Services say which network file the list has.
+    # What a list uses. Elasticsearch, Redis and Mailpit are true for the server files and for the markers of a platform
+    # stack (shared-elasticsearch, shared-redis, shared-mailpit); Shared and Services say which network file the list has.
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -250,6 +257,7 @@ function Get-ComposeFeatures {
         Elasticsearch = (& $isListed 'elasticsearch.yml') -or (& $isListed 'shared-elasticsearch.yml')
         Kibana        = & $isListed 'kibana.yml'
         Redis         = (& $isListed 'redis.yml') -or (& $isListed 'shared-redis.yml')
+        Mailpit       = (& $isListed 'mailpit.yml') -or (& $isListed 'shared-mailpit.yml')
         Frontend      = & $isListed 'frontend.yml'
         Https         = & $isListed 'https.yml'
         Shared        = & $isListed 'shared-network.yml'
@@ -424,13 +432,13 @@ function Set-ComposeFile {
 }
 
 function Set-ComposeFeature {
-    # Switches a feature on or off. In a platform stack, elasticsearch and redis are the shared markers (S17). A feature the
+    # Switches a feature on or off. In a platform stack, elasticsearch, redis and mailpit are the shared markers (S17). A feature the
     # role has no file for cannot be switched on; switching it off leaves the list as it is.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
         [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][string[]]$ComposeFiles,
-        [Parameter(Mandatory, Position = 1)][ValidateSet('platform', 'elasticsearch', 'kibana', 'redis', 'frontend', 'esLimited')][string]$Feature,
+        [Parameter(Mandatory, Position = 1)][ValidateSet('platform', 'elasticsearch', 'kibana', 'redis', 'mailpit', 'frontend', 'esLimited')][string]$Feature,
         [Parameter(Mandatory, Position = 2)][bool]$Enabled,
         [ValidateSet('', 'services', 'platform', IgnoreCase = $false)][AllowEmptyString()][string]$Role = ''
     )
@@ -520,7 +528,7 @@ function Get-ServicesAnchorEntry {
 function Sync-PlatformComposeFiles {
     # Brings a platform stack's list in line with its services stack (S5): the anchor first and the old one gone; the
     # provider marker the services stack's provider; https.yml listed exactly when the services stack has it; none of the
-    # services stack's server files. The Elasticsearch and Redis markers stay as the user set them (S17: preflight checks
+    # services stack's server files. The Elasticsearch, Redis and Mailpit markers stay as the user set them (S17: preflight checks
     # that the services stack runs what they name).
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -578,7 +586,7 @@ function Get-DefaultPlatformComposeFiles {
     if ($features.Https) {
         $names.Add($script:ComposeHttpsFile)
     }
-    foreach ($server in 'elasticsearch', 'redis') {
+    foreach ($server in 'elasticsearch', 'redis', 'mailpit') {
         if ($features.$server) {
             $names.Add((Get-ComposeFileName "shared-$server.yml"))
         }
@@ -615,7 +623,7 @@ function Get-SolutionVolumeNames {
     )
 
     # modules-data is no longer mounted; it stays listed so a full remove deletes the one an earlier version created.
-    $suffixes = 'postgres_data', 'mysql_data', 'mssql_data', 'cms-content-data', 'assets-data', 'modules-data', 'esdata01', 'redisdata', 'certs'
+    $suffixes = 'postgres_data', 'mysql_data', 'mssql_data', 'cms-content-data', 'assets-data', 'modules-data', 'esdata01', 'redisdata', 'mailpitdata', 'certs'
     , [string[]]@($suffixes | ForEach-Object { "${Prefix}_$_" })
 }
 

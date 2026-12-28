@@ -174,7 +174,8 @@ Describe 'ScriptOutput' -Tag 'Unit' {
             }
 
             $script:exitCode | Should -Be 3
-            $script:lines | Should -Be @('out', 'err')
+            # Two streams: which line arrives first is not fixed.
+            @($script:lines | Sort-Object { "$_" }) | Should -Be @('err', 'out')
             $printed | Should -BeNullOrEmpty
         }
     }

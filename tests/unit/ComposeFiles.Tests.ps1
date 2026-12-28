@@ -14,11 +14,11 @@ Describe 'ComposeFiles' -Tag 'Unit' {
         'platform.yml', 'platform.https.yml',
         'elasticsearch.yml', 'elasticsearch.https.yml',
         'kibana.yml', 'kibana.https.yml',
-        'redis.yml',
+        'redis.yml', 'mailpit.yml',
         'frontend.yml', 'frontend.https.yml',
         'platform-postgres.yml',
         'platform-elasticsearch.yml', 'platform-elasticsearch.https.yml',
-        'platform-redis.yml',
+        'platform-redis.yml', 'platform-mailpit.yml',
         'platform-frontend.yml',
         'kibana-elasticsearch.yml', 'kibana-elasticsearch.https.yml'
         $actual = Get-DefaultComposeFiles -Provider postgres
@@ -124,6 +124,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
         $features.Elasticsearch | Should -BeTrue
         $features.Kibana | Should -BeTrue
         $features.Redis | Should -BeTrue
+        $features.Mailpit | Should -BeTrue
         $features.Frontend | Should -BeTrue
         $features.Https | Should -BeTrue
     }
@@ -292,11 +293,11 @@ Describe 'ComposeFiles' -Tag 'Unit' {
         Test-PathInsideFolder -Path (Join-Path (Join-Path ([System.IO.Path]::GetTempPath()) 'stack') 'child') -Folder $folder | Should -Be ([bool]$IsWindows)
     }
 
-    It 'Get-SolutionVolumeNames lists the nine volumes' {
+    It 'Get-SolutionVolumeNames lists the ten volumes' {
         $volumes = Get-SolutionVolumeNames -Prefix virto
         $volumes | Should -Be @(
             'virto_postgres_data', 'virto_mysql_data', 'virto_mssql_data', 'virto_cms-content-data',
-            'virto_assets-data', 'virto_modules-data', 'virto_esdata01', 'virto_redisdata', 'virto_certs')
+            'virto_assets-data', 'virto_modules-data', 'virto_esdata01', 'virto_redisdata', 'virto_mailpitdata', 'virto_certs')
     }
 
     It 'Get-SolutionImageNames lists the two images' {
@@ -313,13 +314,14 @@ Describe 'ComposeFiles' -Tag 'Unit' {
                     [string]$Provider = 'postgres',
                     [bool]$Https = $true,
                     [bool]$Elasticsearch = $true,
-                    [bool]$Redis = $true
+                    [bool]$Redis = $true,
+                    [bool]$Mailpit = $true
                 )
 
                 [pscustomobject]@{
                     Folder      = $Folder
                     ProjectName = 'svc'
-                    Features    = [pscustomobject]@{ Provider = $Provider; Https = $Https; Elasticsearch = $Elasticsearch; Redis = $Redis }
+                    Features    = [pscustomobject]@{ Provider = $Provider; Https = $Https; Elasticsearch = $Elasticsearch; Redis = $Redis; Mailpit = $Mailpit }
                     NetworkName = 'svc-shared'
                     CertsVolume = 'svc_certs'
                     EnvTable    = [ordered]@{}
@@ -361,12 +363,13 @@ Describe 'ComposeFiles' -Tag 'Unit' {
             }
 
             It 'lets the markers drive the links' {
-                $files = Compose 'yml', 'shared-postgres.yml', 'shared-redis.yml', 'platform.yml'
+                $files = Compose 'yml', 'shared-postgres.yml', 'shared-redis.yml', 'shared-mailpit.yml', 'platform.yml'
 
                 $result = Update-ComposeFileList $files $false -Role platform -ServicesAnchor $script:Anchor
 
                 $result | Should -Contain 'docker-compose/platform-shared-postgres.yml'
                 $result | Should -Contain 'docker-compose/platform-shared-redis.yml'
+                $result | Should -Contain 'docker-compose/platform-shared-mailpit.yml'
                 $result | Should -Contain 'docker-compose/platform-shared.yml'
             }
 
@@ -384,24 +387,24 @@ Describe 'ComposeFiles' -Tag 'Unit' {
             }
 
             It 'is canonical for a full Docker list with HTTPS' {
-                $files = Compose 'yml', 'https.yml', 'shared-postgres.yml', 'platform.yml', 'shared-elasticsearch.yml', 'shared-redis.yml', 'frontend.yml'
+                $files = Compose 'yml', 'https.yml', 'shared-postgres.yml', 'platform.yml', 'shared-elasticsearch.yml', 'shared-redis.yml', 'shared-mailpit.yml', 'frontend.yml'
 
                 $result = Update-ComposeFileList $files $false -Role platform -ServicesAnchor $script:Anchor -ComposeVersion '5.7.1'
 
                 $result | Should -Be (@($script:Anchor) + (Compose 'yml', 'https.yml', 'shared-network.yml', 'shared-postgres.yml',
-                        'platform.yml', 'platform.https.yml', 'shared-elasticsearch.yml', 'shared-redis.yml', 'frontend.yml', 'frontend.https.yml',
+                        'platform.yml', 'platform.https.yml', 'shared-elasticsearch.yml', 'shared-redis.yml', 'shared-mailpit.yml', 'frontend.yml', 'frontend.https.yml',
                         'shared-certs.yml',
                         'platform-shared.yml', 'platform-shared.https.yml', 'platform-shared-alias.yml', 'platform-shared-postgres.yml',
-                        'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml',
+                        'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml', 'platform-shared-mailpit.yml',
                         'platform-frontend.yml'))
             }
 
             It 'keeps the shared links apart from the standalone ones' {
-                $files = Compose 'yml', 'shared-postgres.yml', 'platform.yml', 'elasticsearch.yml', 'redis.yml', 'kibana.yml', 'platform-postgres.yml'
+                $files = Compose 'yml', 'shared-postgres.yml', 'platform.yml', 'elasticsearch.yml', 'redis.yml', 'mailpit.yml', 'kibana.yml', 'platform-postgres.yml'
 
                 $result = Update-ComposeFileList $files $false -Role platform -ServicesAnchor $script:Anchor -WarningAction SilentlyContinue
 
-                @($result | Where-Object { $_ -match '/(elasticsearch|redis|kibana|platform-postgres|platform-redis)' }) | Should -HaveCount 0
+                @($result | Where-Object { $_ -match '/(elasticsearch|redis|mailpit|kibana|platform-postgres|platform-redis|platform-mailpit)' }) | Should -HaveCount 0
             }
 
             It 'is idempotent' {
@@ -440,20 +443,20 @@ Describe 'ComposeFiles' -Tag 'Unit' {
 
         Context 'a services list' {
             It 'drops platform.yml and frontend.yml, adds the network and one link per listed server' {
-                $files = Compose 'yml', 'https.yml', 'postgres.yml', 'platform.yml', 'elasticsearch.yml', 'kibana.yml', 'redis.yml', 'frontend.yml'
+                $files = Compose 'yml', 'https.yml', 'postgres.yml', 'platform.yml', 'elasticsearch.yml', 'kibana.yml', 'redis.yml', 'mailpit.yml', 'frontend.yml'
 
                 $result = Update-ComposeFileList $files $false -Role services -WarningVariable warnings -WarningAction SilentlyContinue
 
                 $result | Should -Be (Compose 'yml', 'https.yml', 'services-network.yml', 'postgres.yml', 'elasticsearch.yml', 'elasticsearch.https.yml',
-                    'kibana.yml', 'kibana.https.yml', 'redis.yml',
-                    'services-database.yml', 'services-elasticsearch.yml', 'services-redis.yml',
+                    'kibana.yml', 'kibana.https.yml', 'redis.yml', 'mailpit.yml',
+                    'services-database.yml', 'services-elasticsearch.yml', 'services-redis.yml', 'services-mailpit.yml',
                     'kibana-elasticsearch.yml', 'kibana-elasticsearch.https.yml')
                 $warnings | Should -HaveCount 2
                 ($warnings -join "`n") | Should -BeLike '*platform.yml*STACK_ROLE*'
                 ($warnings -join "`n") | Should -BeLike '*frontend.yml*STACK_ROLE*'
             }
 
-            It 'adds the Elasticsearch and Redis links only for a listed server' {
+            It 'adds the Elasticsearch, Redis and Mailpit links only for a listed server' {
                 $result = Update-ComposeFileList (Compose 'yml', 'mysql.yml') $false -Role services
 
                 $result | Should -Be (Compose 'yml', 'services-network.yml', 'mysql.yml', 'services-database.yml')
@@ -572,11 +575,12 @@ Describe 'ComposeFiles' -Tag 'Unit' {
 
         Context 'Get-ComposeFeatures and Resolve-DbProvider' {
             It 'reads the shared markers as the servers a platform stack uses' {
-                $features = Get-ComposeFeatures (Compose 'yml', 'shared-network.yml', 'shared-mysql.yml', 'shared-elasticsearch.yml')
+                $features = Get-ComposeFeatures (Compose 'yml', 'shared-network.yml', 'shared-mysql.yml', 'shared-elasticsearch.yml', 'shared-mailpit.yml')
 
                 $features.Provider | Should -BeExactly 'mysql'
                 $features.Elasticsearch | Should -BeTrue
                 $features.Redis | Should -BeFalse
+                $features.Mailpit | Should -BeTrue
                 $features.Shared | Should -BeTrue
                 $features.Services | Should -BeFalse
             }
@@ -603,13 +607,14 @@ Describe 'ComposeFiles' -Tag 'Unit' {
 
         Context 'Set-ComposeFeature in a platform list' {
             BeforeAll {
-                $script:Docker = Update-ComposeFileList (Compose 'yml', 'https.yml', 'shared-postgres.yml', 'platform.yml', 'shared-elasticsearch.yml', 'shared-redis.yml', 'frontend.yml') $false `
+                $script:Docker = Update-ComposeFileList (Compose 'yml', 'https.yml', 'shared-postgres.yml', 'platform.yml', 'shared-elasticsearch.yml', 'shared-redis.yml', 'shared-mailpit.yml', 'frontend.yml') $false `
                     -Role platform -ServicesAnchor $script:Anchor -GeneratedFiles (Compose 'platform-peers.yml')
             }
 
             It 'maps <Feature> to its shared marker, with no warning' -ForEach @(
                 @{ Feature = 'elasticsearch'; Marker = 'shared-elasticsearch.yml'; Wiring = 'platform-shared-elasticsearch.yml' }
                 @{ Feature = 'redis'; Marker = 'shared-redis.yml'; Wiring = 'platform-shared-redis.yml' }
+                @{ Feature = 'mailpit'; Marker = 'shared-mailpit.yml'; Wiring = 'platform-shared-mailpit.yml' }
             ) {
                 $without = Set-ComposeFeature $script:Docker $Feature $false -Role platform -WarningVariable warnings -WarningAction SilentlyContinue
 
@@ -666,7 +671,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
                 $result = Get-DefaultComposeFiles -Provider postgres -Role services
 
                 $result | Should -Be (Compose 'yml', 'https.yml', 'services-network.yml', 'postgres.yml', 'elasticsearch.yml', 'elasticsearch.https.yml',
-                    'kibana.yml', 'kibana.https.yml', 'redis.yml', 'services-database.yml', 'services-elasticsearch.yml', 'services-redis.yml',
+                    'kibana.yml', 'kibana.https.yml', 'redis.yml', 'mailpit.yml', 'services-database.yml', 'services-elasticsearch.yml', 'services-redis.yml', 'services-mailpit.yml',
                     'kibana-elasticsearch.yml', 'kibana-elasticsearch.https.yml')
             }
         }
@@ -784,9 +789,9 @@ Describe 'ComposeFiles' -Tag 'Unit' {
                 $script:ServicesFolder = Join-Path $TestDrive 'work/svc'
                 $script:FullServices = New-ServicesInfo -Folder $script:ServicesFolder -Provider postgres -Https $true -Elasticsearch $true -Redis $true
                 $script:FirstRun = Compose 'yml', 'https.yml', 'shared-network.yml', 'shared-postgres.yml', 'platform.yml', 'platform.https.yml',
-                'shared-elasticsearch.yml', 'shared-redis.yml', 'frontend.yml', 'frontend.https.yml', 'shared-certs.yml',
+                'shared-elasticsearch.yml', 'shared-redis.yml', 'shared-mailpit.yml', 'frontend.yml', 'frontend.https.yml', 'shared-certs.yml',
                 'platform-shared.yml', 'platform-shared.https.yml', 'platform-shared-postgres.yml',
-                'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml', 'platform-frontend.yml'
+                'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml', 'platform-shared-mailpit.yml', 'platform-frontend.yml'
             }
 
             It 'fills a Docker platform list from the services stack' {
@@ -806,13 +811,14 @@ Describe 'ComposeFiles' -Tag 'Unit' {
             }
 
             It 'lists only the markers of the servers the services stack runs, and HTTP when it has none' {
-                $info = New-ServicesInfo -Folder $script:ServicesFolder -Provider mysql -Https $false -Elasticsearch $false -Redis $true
+                $info = New-ServicesInfo -Folder $script:ServicesFolder -Provider mysql -Https $false -Elasticsearch $false -Redis $true -Mailpit $false
 
                 $result = Get-DefaultPlatformComposeFiles $info 'docker' $script:Solution
 
                 $result | Should -Contain 'docker-compose/shared-mysql.yml'
                 $result | Should -Contain 'docker-compose/shared-redis.yml'
                 $result | Should -Not -Contain 'docker-compose/shared-elasticsearch.yml'
+                $result | Should -Not -Contain 'docker-compose/shared-mailpit.yml'
                 $result | Should -Not -Contain 'docker-compose/https.yml'
                 $result | Should -Not -Contain 'docker-compose/shared-certs.yml'
             }

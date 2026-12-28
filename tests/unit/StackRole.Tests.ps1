@@ -53,7 +53,7 @@ Describe 'StackRole' -Tag 'Unit' {
         It 'lists the secrets, the server versions and ports, and the two keys the services start writes' {
             $expected = @($script:SecretKeys) + @(
                 'PGSQL_VERSION', 'PGSQL_PORT', 'MYSQL_VERSION', 'MYSQL_PORT', 'MSSQL_VERSION', 'MSSQL_PORT',
-                'STACK_VERSION', 'ES_PORT', 'KIBANA_PORT', 'ES_MEM_LIMIT', 'REDIS_PORT', 'SERVICES_NETWORK_NAME', 'SERVICES_CERTS_VOLUME'
+                'STACK_VERSION', 'ES_PORT', 'KIBANA_PORT', 'ES_MEM_LIMIT', 'REDIS_PORT', 'MAILPIT_VERSION', 'MAILPIT_PORT', 'MAILPIT_SMTP_PORT', 'SERVICES_NETWORK_NAME', 'SERVICES_CERTS_VOLUME'
             )
             (Get-ServicesOwnedKeys) | Should -Be $expected
         }

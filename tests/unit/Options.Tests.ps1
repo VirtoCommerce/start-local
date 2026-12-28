@@ -93,6 +93,7 @@ Describe 'Options' -Tag 'Unit' {
             @{ Switch = 'skipFrontend'; Removed = 'docker-compose/frontend.yml' }
             @{ Switch = 'skipElasticsearch'; Removed = 'docker-compose/elasticsearch.yml' }
             @{ Switch = 'skipRedis'; Removed = 'docker-compose/redis.yml' }
+            @{ Switch = 'skipMailpit'; Removed = 'docker-compose/mailpit.yml' }
         ) {
             $document = New-OptionsDocument
             $null = Update-EnvFromOptions -Document $document -Bound @{ $Switch = [switch]$true } -WarningAction SilentlyContinue
@@ -455,18 +456,18 @@ Describe 'Options' -Tag 'Unit' {
         BeforeAll {
             $script:Anchor = '../svc/docker-compose.yml'
 
-            # A services .env: the default services list (postgres, HTTPS, Elasticsearch, Kibana, Redis).
+            # A services .env: the default services list (postgres, HTTPS, Elasticsearch, Kibana, Redis, Mailpit).
             function script:New-ServicesDocument {
                 param([hashtable]$Values = @{})
 
                 New-OptionsDocument -ComposeFiles (Get-DefaultComposeFiles -Provider postgres -Role services) -Values (@{ STACK_ROLE = 'services' } + $Values)
             }
 
-            # A platform .env: the anchor and a Docker platform list over the shared postgres, Elasticsearch and Redis.
+            # A platform .env: the anchor and a Docker platform list over the shared postgres, Elasticsearch, Redis and Mailpit.
             function script:New-PlatformOptionsDocument {
                 param([hashtable]$Values = @{}, [string]$Version = '')
 
-                $markers = 'yml', 'https.yml', 'shared-postgres.yml', 'platform.yml', 'shared-elasticsearch.yml', 'shared-redis.yml', 'frontend.yml' |
+                $markers = 'yml', 'https.yml', 'shared-postgres.yml', 'platform.yml', 'shared-elasticsearch.yml', 'shared-redis.yml', 'shared-mailpit.yml', 'frontend.yml' |
                     ForEach-Object { Get-ComposeFileName $_ }
                 $files = Update-ComposeFileList $markers $false -Role platform -ServicesAnchor $script:Anchor -ComposeVersion $Version
                 New-OptionsDocument -ComposeFiles $files -Values (@{ STACK_ROLE = 'platform' } + $Values)
@@ -479,11 +480,13 @@ Describe 'Options' -Tag 'Unit' {
                 @{ Role = 'services'; Switch = 'allowInsecureHttp'; Value = [switch]$true; Gone = 'docker-compose/https.yml'; Added = $null }
                 @{ Role = 'services'; Switch = 'skipElasticsearch'; Value = [switch]$true; Gone = 'docker-compose/services-elasticsearch.yml'; Added = $null }
                 @{ Role = 'services'; Switch = 'skipRedis'; Value = [switch]$true; Gone = 'docker-compose/services-redis.yml'; Added = $null }
+                @{ Role = 'services'; Switch = 'skipMailpit'; Value = [switch]$true; Gone = 'docker-compose/services-mailpit.yml'; Added = $null }
                 @{ Role = 'services'; Switch = 'skipKibana'; Value = [switch]$true; Gone = 'docker-compose/kibana.yml'; Added = $null }
                 @{ Role = 'platform'; Switch = 'skipPlatform'; Value = [switch]$true; Gone = 'docker-compose/platform.yml'; Added = 'docker-compose/frontend-hostplatform.yml' }
                 @{ Role = 'platform'; Switch = 'skipFrontend'; Value = [switch]$true; Gone = 'docker-compose/frontend.yml'; Added = $null }
                 @{ Role = 'platform'; Switch = 'skipElasticsearch'; Value = [switch]$true; Gone = 'docker-compose/shared-elasticsearch.yml'; Added = $null }
                 @{ Role = 'platform'; Switch = 'skipRedis'; Value = [switch]$true; Gone = 'docker-compose/shared-redis.yml'; Added = $null }
+                @{ Role = 'platform'; Switch = 'skipMailpit'; Value = [switch]$true; Gone = 'docker-compose/shared-mailpit.yml'; Added = $null }
             ) {
                 $document = if ($Role -eq 'services') { New-ServicesDocument } else { New-PlatformOptionsDocument }
 

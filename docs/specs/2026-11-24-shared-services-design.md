@@ -247,3 +247,10 @@ The original text above is unchanged. These changes came out of the review of th
 - **S18 in a platform stack (narrows "runs `remove` first").** A platform stack's `remove` never removes server volumes, so the message for a volume names `docker volume rm`. A leftover server container belongs to the stack's project but to no service its files define, so its `down --remove-orphans` would take it; the message for a container just names `docker rm -f`.
 - **2026-11-24 amendment, the safety rule.** When Compose doesn't answer, `stop` and `remove` say that Compose is not available, with Compose's reason, instead of calling it too old.
 - **S5(a): Compose's messages.** In a platform stack, a services-owned secret that Compose finds empty (`:?`) is reported as missing from the services stack's `.env`, since the platform `.env` must not hold it, with a fix that works: set it there, or run `install.ps1` over the services folder (start fills no secret).
+
+### 2026-12-28 (Mailpit, VCST-7414)
+
+- **S2, S17: Mailpit is a shared server.** The services stack runs it by default and joins it to the shared network (`services-mailpit.yml`). A platform stack uses it through the marker `shared-mailpit.yml` and the link `platform-shared-mailpit.yml`, and leaves it out with `-skipMailpit`. The preflight checks it like Elasticsearch and Redis. All platform stacks share one mailbox: messages need no isolation, so there is no S9 key.
+- **S5(a): services-owned keys** gain `MAILPIT_VERSION`, `MAILPIT_PORT` and `MAILPIT_SMTP_PORT`.
+- **S16 (narrows "Everything listens on `BIND_ADDRESS`").** Mailpit's two ports stay on `127.0.0.1`, because it has no authentication. The Compose-tier test asserts that exception.
+- **S18:** a standalone Mailpit container or its volume counts as a leftover of the folder's own servers.

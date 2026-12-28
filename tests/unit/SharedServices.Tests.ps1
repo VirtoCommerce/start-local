@@ -165,6 +165,7 @@ Describe 'Get-ServicesHealthProblems' -Tag 'Unit' {
             '{"Service":"vc-db","State":"running","Health":"healthy"}'
             '{"Service":"es","State":"running","Health":"healthy"}'
             '{"Service":"redis","State":"running","Health":"healthy"}'
+            '{"Service":"mailpit","State":"running","Health":"healthy"}'
             '{"Service":"kibana","State":"running","Health":""}'
         )
     }
@@ -175,7 +176,7 @@ Describe 'Get-ServicesHealthProblems' -Tag 'Unit' {
         $script:dockerLocation = $null
         function docker { $script:dockerArguments = $args; $script:dockerLocation = (Get-Location).ProviderPath; $script:healthyLines; $global:LASTEXITCODE = 0 }
 
-        $problems = Get-ServicesHealthProblems -ServicesFolder $servicesFolder -Needs 'vc-db', 'es', 'redis'
+        $problems = Get-ServicesHealthProblems -ServicesFolder $servicesFolder -Needs 'vc-db', 'es', 'redis', 'mailpit'
 
         $problems | Should -BeNullOrEmpty
         ($script:dockerArguments -join ' ') | Should -BeExactly 'compose ps --format json'
@@ -232,7 +233,7 @@ Describe 'Get-ServicesHealthProblems' -Tag 'Unit' {
             Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage '*no configuration file provided*'
     }
 
-    It 'rejects a server that is not vc-db, es or redis' {
+    It 'rejects a server that is not vc-db, es, redis or mailpit' {
         { Get-ServicesHealthProblems -ServicesFolder (New-ServicesFolder) -Needs 'kibana' } | Should -Throw
     }
 }
@@ -253,10 +254,11 @@ Describe 'Get-StandaloneServerLeftovers' -Tag 'Unit' {
             (New-ContainerLine 'solo-es-setup-1' 'solo' 'es-setup')
             (New-ContainerLine 'solo-kibana-1' 'solo' 'kibana')
             (New-ContainerLine 'solo-redis-1' 'solo' 'redis')
+            (New-ContainerLine 'solo-mailpit-1' 'solo' 'mailpit')
             (New-ContainerLine 'solo-vc-platform-web-1' 'solo' 'vc-platform-web')
             (New-ContainerLine 'solo-vc-frontend-1' 'solo' 'vc-frontend')
         )
-        $script:volumeNames = @('pre_postgres_data', 'pre_mysql_data', 'pre_mssql_data', 'pre_esdata01', 'pre_redisdata', 'pre_certs', 'pre_assets-data', 'pre_postgres_data_backup', 'xpre_postgres_data')
+        $script:volumeNames = @('pre_postgres_data', 'pre_mysql_data', 'pre_mssql_data', 'pre_esdata01', 'pre_redisdata', 'pre_mailpitdata', 'pre_certs', 'pre_assets-data', 'pre_postgres_data_backup', 'xpre_postgres_data')
         $script:dockerCalls = [System.Collections.Generic.List[string]]::new()
         function docker {
             $script:dockerCalls.Add("$args")
@@ -266,8 +268,8 @@ Describe 'Get-StandaloneServerLeftovers' -Tag 'Unit' {
 
         $leftovers = Get-StandaloneServerLeftovers -VolumePrefix 'pre' -ProjectName 'solo'
 
-        $leftovers.Containers | Should -Be @('solo-vc-db-1', 'solo-es-1', 'solo-es-setup-1', 'solo-kibana-1', 'solo-redis-1')
-        $leftovers.Volumes | Should -Be @('pre_postgres_data', 'pre_mysql_data', 'pre_mssql_data', 'pre_esdata01', 'pre_redisdata')
+        $leftovers.Containers | Should -Be @('solo-vc-db-1', 'solo-es-1', 'solo-es-setup-1', 'solo-kibana-1', 'solo-redis-1', 'solo-mailpit-1')
+        $leftovers.Volumes | Should -Be @('pre_postgres_data', 'pre_mysql_data', 'pre_mssql_data', 'pre_esdata01', 'pre_redisdata', 'pre_mailpitdata')
         # The containers are found by the Compose project label, in every state.
         ($script:dockerCalls -join "`n") | Should -BeLike '*label=com.docker.compose.project=solo*'
         ($script:dockerCalls -join "`n") | Should -BeLike '*--all*'
@@ -678,6 +680,7 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
         It 'refuses a platform stack that uses <Server> the services stack does not run, and names the switch' -ForEach @(
             @{ Server = 'Elasticsearch'; Switch = '-skipElasticsearch'; Services = 'docker-compose/redis.yml'; Files = @('docker-compose/shared-elasticsearch.yml') }
             @{ Server = 'Redis'; Switch = '-skipRedis'; Services = 'docker-compose/elasticsearch.yml'; Files = @('docker-compose/shared-redis.yml') }
+            @{ Server = 'Mailpit'; Switch = '-skipMailpit'; Services = 'docker-compose/redis.yml'; Files = @('docker-compose/shared-mailpit.yml') }
         ) {
             $servicesFolder = New-ServicesFolder -Files @('docker-compose.yml', 'docker-compose/services-network.yml', 'docker-compose/postgres.yml', $Services)
             $files = [string[]]@($script:PlatformFileListHttp + $Files)
@@ -694,6 +697,15 @@ Describe 'Get-StackPreflightErrors' -Tag 'Unit' {
             Get-StackPreflightErrors -EnvValues (New-PlatformValues $script:ServicesFolder) -ComposeFiles $script:PlatformFileList -SolutionFolder $script:PlatformFolder -ProjectName 'platform' | Out-Null
 
             Should -Invoke Get-ServicesHealthProblems -Times 1 -ParameterFilter { $ServicesFolder -ceq $script:ServicesFolder -and ($Needs -join ',') -ceq 'vc-db,es,redis' }
+        }
+
+        It 'asks for the health of Mailpit when the stack uses it' {
+            $servicesFolder = New-ServicesFolder -Files @('docker-compose.yml', 'docker-compose/services-network.yml', 'docker-compose/postgres.yml', 'docker-compose/mailpit.yml')
+            $files = [string[]]@($script:PlatformFileListHttp + 'docker-compose/shared-mailpit.yml')
+
+            Get-StackPreflightErrors -EnvValues (New-PlatformValues $servicesFolder) -ComposeFiles $files -SolutionFolder $script:PlatformFolder -ProjectName 'platform' | Should -BeNullOrEmpty
+
+            Should -Invoke Get-ServicesHealthProblems -Times 1 -ParameterFilter { ($Needs -join ',') -ceq 'vc-db,mailpit' }
         }
 
         It 'asks for the database only when the stack uses no Elasticsearch and no Redis' {

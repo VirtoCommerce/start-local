@@ -21,6 +21,8 @@ BeforeAll {
             ES_PORT          = '9200'
             KIBANA_PORT      = '5601'
             REDIS_PORT       = '6379'
+            MAILPIT_PORT     = '8025'
+            MAILPIT_SMTP_PORT = '1025'
             PLATFORM_PORT    = '8090'
             FRONTEND_PORT    = '443'
         }
@@ -40,6 +42,13 @@ Describe 'Preflight' -Tag 'Unit' {
 
             ($ports | ForEach-Object { $_.Key }) | Should -Be @('PGSQL_PORT', 'PLATFORM_PORT', 'REDIS_PORT')
             ($ports | ForEach-Object { $_.Port }) | Should -Be @(5432, 8090, 6379)
+        }
+
+        It 'needs both ports of Mailpit, the web UI''s and the SMTP one' {
+            $ports = Get-RequiredPorts -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles -Extra 'docker-compose/mailpit.yml')
+
+            ($ports | ForEach-Object { $_.Key }) | Should -Be @('PGSQL_PORT', 'PLATFORM_PORT', 'MAILPIT_PORT', 'MAILPIT_SMTP_PORT')
+            ($ports | ForEach-Object { $_.Port }) | Should -Be @(5432, 8090, 8025, 1025)
         }
 
         It 'maps each provider to its own port key' -TestCases @(
@@ -158,6 +167,15 @@ Describe 'Preflight' -Tag 'Unit' {
             ($with | Where-Object { $_.Name -eq 'Kibana' }).Url | Should -Be 'http://localhost:5601'
         }
 
+        It 'lists Mailpit once, over HTTP in HTTPS mode too: its web UI has no TLS' {
+            $files = [string[]]@('docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/mailpit.yml')
+
+            $urls = Get-ServiceUrls -EnvValues (New-PreflightEnv @{ MAILPIT_PORT = '18025' }) -ComposeFiles $files
+
+            @($urls | Where-Object { $_.Name -eq 'Mailpit' }).Url | Should -Be 'http://localhost:18025'
+            (Get-ServiceUrls -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles)).Name | Should -Not -Contain 'Mailpit'
+        }
+
         It 'lists the platform at PLATFORM_PORT whether it runs from source or is skipped (the user runs it)' {
             $files = [string[]]@('docker-compose.yml', 'docker-compose/postgres.yml')
 
@@ -168,8 +186,8 @@ Describe 'Preflight' -Tag 'Unit' {
             ($skipped | Where-Object { $_.Name -eq 'Platform' }).Url | Should -Be 'http://localhost:8090'
         }
 
-        It 'lists neither Elasticsearch nor Kibana in a platform stack: the services stack publishes them' {
-            $files = [string[]]@('../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/shared-elasticsearch.yml', 'docker-compose/shared-redis.yml', 'docker-compose/platform.yml', 'docker-compose/frontend.yml')
+        It 'lists no Elasticsearch, Kibana or Mailpit in a platform stack: the services stack publishes them' {
+            $files = [string[]]@('../services/docker-compose.yml', 'docker-compose/shared-network.yml', 'docker-compose/shared-postgres.yml', 'docker-compose/shared-elasticsearch.yml', 'docker-compose/shared-redis.yml', 'docker-compose/shared-mailpit.yml', 'docker-compose/platform.yml', 'docker-compose/frontend.yml')
 
             $urls = Get-ServiceUrls -EnvValues (New-PreflightEnv @{ STACK_ROLE = 'platform' }) -ComposeFiles $files
 

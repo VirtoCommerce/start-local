@@ -56,6 +56,14 @@ Describe 'SettingsFile' -Tag 'Unit' {
                 'ConnectionStrings:RedisConnectionString' = 'redis:6379,password=r1,defaultDatabase=0'
                 'Caching:Redis:ChannelName'               = 'VirtoCommerceChannel'
                 'PushNotifications:RedisBackplane:ChannelName' = 'VirtoCommerceChannel'
+                'Notifications:Gateway'                   = 'Smtp'
+                'Notifications:DefaultSender'             = 'noreply@virtolocal.test'
+                'Notifications:Smtp:SmtpServer'           = 'mailpit'
+                'Notifications:Smtp:Port'                 = '1025'
+                'Notifications:Smtp:Login'                = 'virtolocal'
+                'Notifications:Smtp:Password'             = 'virtolocal'
+                'Notifications:Smtp:ForceSslTls'          = 'false'
+                'Notifications:Smtp:AllowInsecureConnection' = 'true'
             }
             @($settings.Keys) | Should -Be @($expected.Keys)
             @($settings.Values) | Should -Be @($expected.Values)
@@ -81,6 +89,11 @@ Describe 'SettingsFile' -Tag 'Unit' {
             $noRedis = Get-Settings -Without 'docker-compose/redis.yml'
             $noRedis.Contains('ConnectionStrings:RedisConnectionString') | Should -BeFalse
             $noRedis.Contains('Search:Provider') | Should -BeTrue
+        }
+
+        It 'omits the Notifications keys without mailpit: the platform keeps its own mail settings' {
+            $settings = Get-Settings -Without 'docker-compose/mailpit.yml'
+            @($settings.Keys | Where-Object { $_ -like 'Notifications:*' }) | Should -BeNullOrEmpty
         }
 
         It 'does not need the secrets of features that are not listed' {
@@ -185,14 +198,17 @@ Describe 'SettingsFile' -Tag 'Unit' {
             $settings['ConnectionStrings:VirtoCommerce'] | Should -Be 'User ID=postgres;Password=pg1;Host=localhost;Port=5432;Database=VirtoCommerce3'
             $settings['Search:ElasticSearch8:Server'] | Should -Be 'http://localhost:9200'
             $settings['ConnectionStrings:RedisConnectionString'] | Should -Be 'localhost:6379,password=r1,defaultDatabase=0'
+            $settings['Notifications:Smtp:SmtpServer'] | Should -Be 'localhost'
+            $settings['Notifications:Smtp:Port'] | Should -Be '1025'
             $settings['Kestrel:Endpoints:Main:Url'] | Should -Be 'http://127.0.0.1:8090'
         }
 
         It 'uses the published port values from .env' {
-            $settings = Get-Settings -Topology Host -Override @{ PGSQL_PORT = '15432'; ES_PORT = '19200'; REDIS_PORT = '16379'; PLATFORM_PORT = '18090'; BIND_ADDRESS = '0.0.0.0' }
+            $settings = Get-Settings -Topology Host -Override @{ PGSQL_PORT = '15432'; ES_PORT = '19200'; REDIS_PORT = '16379'; MAILPIT_SMTP_PORT = '11025'; PLATFORM_PORT = '18090'; BIND_ADDRESS = '0.0.0.0' }
             $settings['ConnectionStrings:VirtoCommerce'] | Should -BeLike '*Host=localhost;Port=15432;*'
             $settings['Search:ElasticSearch8:Server'] | Should -Be 'http://localhost:19200'
             $settings['ConnectionStrings:RedisConnectionString'] | Should -Be 'localhost:16379,password=r1,defaultDatabase=0'
+            $settings['Notifications:Smtp:Port'] | Should -Be '11025'
             $settings['Kestrel:Endpoints:Main:Url'] | Should -Be 'http://0.0.0.0:18090'
         }
 

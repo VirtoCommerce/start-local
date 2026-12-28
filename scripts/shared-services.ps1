@@ -8,8 +8,8 @@
 # stack's.
 
 # The services of a standalone stack's own servers (S18), and the suffixes of their data volumes.
-$script:StandaloneServerServices = @('vc-db', 'es', 'es-setup', 'kibana', 'redis')
-$script:StandaloneServerVolumeSuffixes = @('postgres_data', 'mysql_data', 'mssql_data', 'esdata01', 'redisdata')
+$script:StandaloneServerServices = @('vc-db', 'es', 'es-setup', 'kibana', 'redis', 'mailpit')
+$script:StandaloneServerVolumeSuffixes = @('postgres_data', 'mysql_data', 'mssql_data', 'esdata01', 'redisdata', 'mailpitdata')
 
 # S6: a single lower case label before .dev.internal, as the development certificate's wildcard covers one label. A DNS
 # label holds at most 63 characters (the resolver refuses a longer one).
@@ -46,14 +46,14 @@ function Get-ComposeProjectArguments {
 
 function Get-ServicesHealthProblems {
     # What keeps the servers a platform stack needs from serving, as one message each: not running (`ps` lists running
-    # containers only), restarting or otherwise not 'running', unhealthy, or still starting. -Needs: vc-db, es, redis.
+    # containers only), restarting or otherwise not 'running', unhealthy, or still starting. -Needs: vc-db, es, redis, mailpit.
     # Run `docker compose ps` in the services folder, so it reads that stack's own .env. Throws InvalidOperationException
     # with Compose's message when Compose cannot list the containers.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
         [Parameter(Mandatory, Position = 0)][string]$ServicesFolder,
-        [Parameter(Mandatory, Position = 1)][ValidateSet('vc-db', 'es', 'redis')][string[]]$Needs
+        [Parameter(Mandatory, Position = 1)][ValidateSet('vc-db', 'es', 'redis', 'mailpit')][string[]]$Needs
     )
 
     Push-Location -LiteralPath $ServicesFolder
@@ -87,7 +87,7 @@ function Get-ServicesHealthProblems {
 
 function Get-StandaloneServerLeftovers {
     # The leftovers of a standalone start (S18): [pscustomobject]@{ Containers; Volumes }. Containers are the names of the
-    # project's own server containers (any state: vc-db, es, es-setup, kibana, redis, found by the Compose project label),
+    # project's own server containers (any state: $script:StandaloneServerServices, found by the Compose project label),
     # as Docker lists them; Volumes the names of the server volumes of the prefix. Throws InvalidOperationException with
     # Docker's message when Docker fails.
     [CmdletBinding()]
@@ -490,6 +490,7 @@ function Get-PlatformRoleErrors {
         $serverChecks = @(
             @{ Feature = 'Elasticsearch'; Service = 'es'; Switch = '-skipElasticsearch'; Name = 'Elasticsearch' }
             @{ Feature = 'Redis'; Service = 'redis'; Switch = '-skipRedis'; Name = 'Redis' }
+            @{ Feature = 'Mailpit'; Service = 'mailpit'; Switch = '-skipMailpit'; Name = 'Mailpit' }
         )
         foreach ($check in $serverChecks) {
             if (-not $features.($check.Feature)) {

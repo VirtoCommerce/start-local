@@ -5,7 +5,8 @@ BeforeDiscovery {
 
     # 3 providers x platform/storefront (none, platform, platform + storefront, storefront on a host platform)
     # x Elasticsearch on/off x Kibana (with Elasticsearch only) x Redis on/off x es-limited (with Elasticsearch only),
-    # in HTTP and in HTTPS mode.
+    # in HTTP and in HTTPS mode. Mailpit is on where Redis is off, so both appear with everything else without doubling the
+    # cases; the default lists of the other tests have both.
     $script:stacks = [ordered]@{
         none               = @()
         platform           = @('platform')
@@ -25,7 +26,7 @@ BeforeDiscovery {
                                 $requested.Add('docker-compose/https.yml')
                             }
                             $requested.Add("docker-compose/$provider.yml")
-                            $features = [ordered]@{ elasticsearch = $elasticsearch; kibana = $kibana; redis = $redis; 'es-limited' = $esLimited }
+                            $features = [ordered]@{ elasticsearch = $elasticsearch; kibana = $kibana; redis = $redis; mailpit = -not $redis; 'es-limited' = $esLimited }
                             foreach ($feature in $script:stacks[$stack]) {
                                 $features[$feature] = $true
                             }
@@ -46,6 +47,7 @@ BeforeDiscovery {
                                 Elasticsearch = $elasticsearch
                                 Kibana        = $kibana
                                 Redis         = $redis
+                                Mailpit       = -not $redis
                                 EsLimited     = $esLimited
                                 ComposeFiles  = $composeFiles
                             }
@@ -149,6 +151,7 @@ Describe 'Compose config' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             ($names -contains 'es') | Should -Be $Elasticsearch
             ($names -contains 'kibana') | Should -Be $Kibana
             ($names -contains 'redis') | Should -Be $Redis
+            ($names -contains 'mailpit') | Should -Be $Mailpit
             ($names -contains 'vc-db') | Should -BeTrue
             ($names -contains 'vc-platform-web') | Should -Be $Platform
             ($names -contains 'vc-frontend') | Should -Be $Frontend
@@ -158,7 +161,7 @@ Describe 'Compose config' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             if (-not $Platform) {
                 return
             }
-            $implied = @('vc-db') + @(if ($Elasticsearch) { 'es' }) + @(if ($Redis) { 'redis' })
+            $implied = @('vc-db') + @(if ($Elasticsearch) { 'es' }) + @(if ($Redis) { 'redis' }) + @(if ($Mailpit) { 'mailpit' })
             $dependsOn = $script:config.services.'vc-platform-web'.depends_on
             @($dependsOn.PSObject.Properties.Name | Sort-Object) | Should -Be @($implied | Sort-Object)
             foreach ($dependency in $dependsOn.PSObject.Properties) {
@@ -382,7 +385,7 @@ Describe 'Compose VOLUME_PREFIX' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
     ) {
         $requested = @('docker-compose.yml') + @(if ($Https) { 'docker-compose/https.yml' }) + @(
             "docker-compose/$Provider.yml", 'docker-compose/platform.yml', 'docker-compose/frontend.yml',
-            'docker-compose/elasticsearch.yml', 'docker-compose/kibana.yml', 'docker-compose/redis.yml')
+            'docker-compose/elasticsearch.yml', 'docker-compose/kibana.yml', 'docker-compose/redis.yml', 'docker-compose/mailpit.yml')
         $files = [string[]](Update-ComposeFileList -ComposeFiles $requested -HasSourceModules $false)
         $folder = New-ComposeFixtureFolder -ComposeFiles $files
         $previousPrefix = $env:VOLUME_PREFIX
@@ -407,16 +410,34 @@ Describe 'Compose VOLUME_PREFIX' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
 }
 
 Describe 'Compose V12: all links of a platform' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
-    It 'merges depends_on of vc-db, es and redis, each service_healthy' {
+    It 'merges depends_on of vc-db, es, redis and mailpit, each service_healthy' {
         $files = [string[]](Update-ComposeFileList -HasSourceModules $false -ComposeFiles @(
                 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml',
-                'docker-compose/elasticsearch.yml', 'docker-compose/redis.yml', 'docker-compose/frontend.yml'))
+                'docker-compose/elasticsearch.yml', 'docker-compose/redis.yml', 'docker-compose/mailpit.yml', 'docker-compose/frontend.yml'))
         $folder = New-ComposeFixtureFolder -ComposeFiles $files
         try {
             $dependsOn = (Invoke-ComposeConfigJson $folder).services.'vc-platform-web'.depends_on
-            foreach ($name in 'vc-db', 'es', 'redis') {
+            foreach ($name in 'vc-db', 'es', 'redis', 'mailpit') {
                 $dependsOn.$name.condition | Should -Be 'service_healthy' -Because "dependency $name"
             }
+        }
+        finally {
+            Remove-Item -LiteralPath (Split-Path $folder -Parent) -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Compose: Mailpit' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
+    It 'publishes both ports on 127.0.0.1 whatever BIND_ADDRESS says: it has no authentication' {
+        $folder = New-ComposeFixtureFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/mailpit.yml' -EnvOverrides @{ BIND_ADDRESS = '0.0.0.0'; MAILPIT_PORT = '18025'; MAILPIT_SMTP_PORT = '11025' }
+        try {
+            $mailpit = (Invoke-ComposeConfigJson $folder).services.mailpit
+
+            @($mailpit.ports | ForEach-Object { "$($_.host_ip):$($_.published):$($_.target)" }) | Should -Be @('127.0.0.1:18025:8025', '127.0.0.1:11025:1025')
+            $mailpit.image | Should -BeExactly 'axllent/mailpit:v1.35.1'
+            # Without a volume, stop would delete the messages.
+            @($mailpit.volumes | ForEach-Object { "$($_.source):$($_.target)" }) | Should -Be @('mailpitdata:/data')
+            $mailpit.environment.MP_DATABASE | Should -BeExactly '/data/mailpit.db'
         }
         finally {
             Remove-Item -LiteralPath (Split-Path $folder -Parent) -Recurse -Force -ErrorAction SilentlyContinue

@@ -262,8 +262,8 @@ function Test-EnvValues {
 
 function Get-ServiceUrls {
     # The URLs of the services a run makes available, as [pscustomobject]@{ Name; Url }. The platform is listed except
-    # in a services stack (shared-services P13); Elasticsearch and Kibana are not when the list is a platform stack's
-    # (the services stack publishes them). The host stays localhost in every role: the readiness probe doesn't depend on
+    # in a services stack (shared-services P13); Elasticsearch, Kibana and Mailpit are not when the list is a platform
+    # stack's (the services stack publishes them). The host stays localhost in every role: the readiness probe doesn't depend on
     # the hosts line (S19).
     [CmdletBinding()]
     [OutputType([pscustomobject[]])]
@@ -282,11 +282,13 @@ function Get-ServiceUrls {
         Storefront    = $features.Frontend
         Elasticsearch = $features.Elasticsearch -and -not $features.Shared
         Kibana        = $features.Kibana -and -not $features.Shared
+        Mailpit       = $features.Mailpit -and -not $features.Shared
     }
     $urls = foreach ($entry in @($script:PortCatalog | Where-Object { $_.Name })) {
         if ($listed[$entry.Name]) {
             $port = Get-EnvSettingValue -EnvValues $EnvValues -Key $entry.Key -Default (Get-PortDefault $entry.Key -Https $features.Https)
-            [pscustomobject]@{ Name = $entry.Name; Url = "${scheme}://localhost:$port" }
+            $entryScheme = if ($entry.HttpOnly) { 'http' } else { $scheme }
+            [pscustomobject]@{ Name = $entry.Name; Url = "${entryScheme}://localhost:$port" }
         }
     }
     , [pscustomobject[]]@($urls)

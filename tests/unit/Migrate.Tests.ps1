@@ -198,6 +198,18 @@ Describe 'Migrate' -Tag 'Unit' {
             ($result.Notes -join "`n") | Should -Match 'BIND_ADDRESS=0\.0\.0\.0'
         }
 
+        It 'lists Mailpit, keeps the ports of a 1.x folder that had it, and Notes explain where the e-mails go' {
+            $document = Read-Fixture 'layout1-postgres'
+            Set-EnvValue -Document $document -Key 'MAILPIT_PORT' -Value '18025'
+
+            $result = Convert-EnvToLayout2 -Document $document -Template $script:Template
+
+            Get-EnvValue -Document $document -Key 'COMPOSE_FILE' | Should -BeLike '*;docker-compose/mailpit.yml;*;docker-compose/platform-mailpit.yml*'
+            Get-EnvValue -Document $document -Key 'MAILPIT_PORT' | Should -BeExactly '18025'
+            Get-EnvValue -Document $document -Key 'MAILPIT_SMTP_PORT' | Should -BeExactly '1025'
+            ($result.Notes -join "`n") | Should -BeLike '*http://localhost:18025*-skipMailpit*'
+        }
+
         It 'fails on a missing or bad provider (<fixture>)' -ForEach @(
             @{ Fixture = 'layout1-no-provider' }, @{ Fixture = 'layout1-bad-provider' }
         ) {

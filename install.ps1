@@ -19,6 +19,7 @@ param (
     [switch]$skipElasticsearch,
     [switch]$skipKibana,
     [switch]$skipRedis,
+    [switch]$skipMailpit,
     # --- Per run ---
     # Sample data is opt-in: the platform imports it into any database that never had it, an existing one included.
     [switch]$installSampleData,

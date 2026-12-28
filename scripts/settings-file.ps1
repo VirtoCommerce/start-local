@@ -157,6 +157,24 @@ function Get-PlatformSettings {
         $settings['PushNotifications:RedisBackplane:ChannelName'] = $redisChannel
     }
 
+    # Without Mailpit the platform keeps its own mail settings.
+    if ($features.Mailpit) {
+        $settings['Notifications:Gateway'] = 'Smtp'
+        $settings['Notifications:DefaultSender'] = 'noreply@virtolocal.test'
+        $settings['Notifications:Smtp:SmtpServer'] = if ($hostSide) { 'localhost' } else { 'mailpit' }
+        $settings['Notifications:Smtp:Port'] = if ($hostSide) {
+            Get-EnvSettingValue -EnvValues $EnvValues -Key 'MAILPIT_SMTP_PORT' -Default (Get-PortDefault 'MAILPIT_SMTP_PORT')
+        }
+        else {
+            [string](Get-PortEntry -Key 'MAILPIT_SMTP_PORT').ContainerPort
+        }
+        # Placeholders: the platform always signs in, and Mailpit accepts any login.
+        $settings['Notifications:Smtp:Login'] = 'virtolocal'
+        $settings['Notifications:Smtp:Password'] = 'virtolocal'
+        $settings['Notifications:Smtp:ForceSslTls'] = 'false'
+        $settings['Notifications:Smtp:AllowInsecureConnection'] = 'true'
+    }
+
     if ($hostSide) {
         $bindAddress = Get-EnvSettingValue -EnvValues $EnvValues -Key 'BIND_ADDRESS' -Default '127.0.0.1'
         $settings['Kestrel:Endpoints:Main:Url'] = "${scheme}://${bindAddress}:$platformPort"

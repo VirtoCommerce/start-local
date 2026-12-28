@@ -566,3 +566,13 @@ The original text above is unchanged. The [shared-services design](2026-11-24-sh
 - **§6 platform rows (S7).** The platform listens on `PLATFORM_PORT` inside its container too, in every role, instead of a fixed container port.
 - **§5.1, §6: `STACK_ROLE` (S1).** The role decides which catalog files `COMPOSE_FILE` may list, and adds the keys of that design's §6a.
 - **§9, R35 (narrows the 2026-11-11 bullet "§8 *Optional files* and §9").** A `.env` without `START_LOCAL_LAYOUT` also counts as layout 2 when it sets a non-empty `STACK_ROLE` and no `DB_PROVIDER`: a services or platform `.env` starts with an empty `COMPOSE_FILE`, which the installer fills.
+
+### 2026-12-28: Mailpit (VCST-7414)
+
+The original text above is unchanged. Upstream added Mailpit to the 1.x layout; this is its port to layout 2 (D11).
+
+- **§5.1, §6: a new optional part.** `mailpit.yml` (feature `mailpit`) runs `axllent/mailpit` with the volume `<prefix>_mailpitdata`; the link `platform-mailpit.yml` gives the Docker platform the `Notifications:*` settings and waits for Mailpit's health, which the image checks itself. `.env.example` has `MAILPIT_VERSION`, `MAILPIT_PORT` (web UI) and `MAILPIT_SMTP_PORT`.
+- **§5.3, §7.2: the platform settings.** `Get-PlatformSettings` gives a platform run from source the same settings, with `localhost` and `MAILPIT_SMTP_PORT`. They override the mail settings of its appsettings files, but not its user secrets (H5).
+- **§8 table: `-skipMailpit`** on the installer and start, persisted in `COMPOSE_FILE`, like `-skipRedis` (B6).
+- **D9 (exception).** Mailpit's ports are published on `127.0.0.1` whatever `BIND_ADDRESS` says.
+- **§9: migrated folders** list Mailpit, as new ones do. A 1.x folder that had it keeps its volume (`virto_mailpitdata`) and its `MAILPIT_*` values. The migration notes say where the e-mails go.

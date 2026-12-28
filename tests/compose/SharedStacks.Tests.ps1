@@ -27,33 +27,33 @@ BeforeAll {
     $script:servicesFiles = @{}
     $script:servicesFiles.Http = @(
         'docker-compose.yml'
-        'docker-compose/postgres.yml', 'docker-compose/elasticsearch.yml', 'docker-compose/kibana.yml', 'docker-compose/kibana-elasticsearch.yml', 'docker-compose/redis.yml'
-        'docker-compose/services-network.yml', 'docker-compose/services-database.yml', 'docker-compose/services-elasticsearch.yml', 'docker-compose/services-redis.yml'
+        'docker-compose/postgres.yml', 'docker-compose/elasticsearch.yml', 'docker-compose/kibana.yml', 'docker-compose/kibana-elasticsearch.yml', 'docker-compose/redis.yml', 'docker-compose/mailpit.yml'
+        'docker-compose/services-network.yml', 'docker-compose/services-database.yml', 'docker-compose/services-elasticsearch.yml', 'docker-compose/services-redis.yml', 'docker-compose/services-mailpit.yml'
     )
     $script:servicesFiles.Https = @(
         'docker-compose.yml', 'docker-compose/https.yml'
         'docker-compose/postgres.yml', 'docker-compose/elasticsearch.yml', 'docker-compose/elasticsearch.https.yml'
         'docker-compose/kibana.yml', 'docker-compose/kibana.https.yml', 'docker-compose/kibana-elasticsearch.yml', 'docker-compose/kibana-elasticsearch.https.yml'
-        'docker-compose/redis.yml'
-        'docker-compose/services-network.yml', 'docker-compose/services-database.yml', 'docker-compose/services-elasticsearch.yml', 'docker-compose/services-redis.yml'
+        'docker-compose/redis.yml', 'docker-compose/mailpit.yml'
+        'docker-compose/services-network.yml', 'docker-compose/services-database.yml', 'docker-compose/services-elasticsearch.yml', 'docker-compose/services-redis.yml', 'docker-compose/services-mailpit.yml'
     )
 
     # A platform stack: the platform, the storefront and every shared link, in HTTP or HTTPS mode.
     $script:platformFiles = @{}
     $script:platformFiles.Http = @(
         'docker-compose.yml', 'docker-compose/shared-network.yml'
-        'docker-compose/shared-postgres.yml', 'docker-compose/shared-elasticsearch.yml', 'docker-compose/shared-redis.yml'
+        'docker-compose/shared-postgres.yml', 'docker-compose/shared-elasticsearch.yml', 'docker-compose/shared-redis.yml', 'docker-compose/shared-mailpit.yml'
         'docker-compose/platform.yml', 'docker-compose/frontend.yml', 'docker-compose/platform-frontend.yml'
         'docker-compose/platform-shared.yml', 'docker-compose/platform-shared-postgres.yml'
-        'docker-compose/platform-shared-elasticsearch.yml', 'docker-compose/platform-shared-redis.yml'
+        'docker-compose/platform-shared-elasticsearch.yml', 'docker-compose/platform-shared-redis.yml', 'docker-compose/platform-shared-mailpit.yml'
     )
     $script:platformFiles.Https = @(
         'docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/shared-certs.yml', 'docker-compose/shared-network.yml'
-        'docker-compose/shared-postgres.yml', 'docker-compose/shared-elasticsearch.yml', 'docker-compose/shared-redis.yml'
+        'docker-compose/shared-postgres.yml', 'docker-compose/shared-elasticsearch.yml', 'docker-compose/shared-redis.yml', 'docker-compose/shared-mailpit.yml'
         'docker-compose/platform.yml', 'docker-compose/platform.https.yml'
         'docker-compose/frontend.yml', 'docker-compose/frontend.https.yml', 'docker-compose/platform-frontend.yml'
         'docker-compose/platform-shared.yml', 'docker-compose/platform-shared.https.yml', 'docker-compose/platform-shared-postgres.yml'
-        'docker-compose/platform-shared-elasticsearch.yml', 'docker-compose/platform-shared-elasticsearch.https.yml', 'docker-compose/platform-shared-redis.yml'
+        'docker-compose/platform-shared-elasticsearch.yml', 'docker-compose/platform-shared-elasticsearch.https.yml', 'docker-compose/platform-shared-redis.yml', 'docker-compose/platform-shared-mailpit.yml'
     )
 }
 
@@ -65,7 +65,7 @@ AfterAll {
 
 Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
     Context 'the services stack' {
-        It 'vc-db, es and redis join the shared network; kibana and es-setup do not (<Mode>)' -ForEach @(
+        It 'vc-db, es, redis and mailpit join the shared network; kibana and es-setup do not (<Mode>)' -ForEach @(
             @{ Mode = 'Http' }
             @{ Mode = 'Https' }
         ) {
@@ -75,7 +75,7 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
 
             $config.networks.shared.name | Should -Be 'services-shared'
             $config.networks.shared.PSObject.Properties.Name | Should -Not -Contain 'external'
-            foreach ($name in 'vc-db', 'es', 'redis') {
+            foreach ($name in 'vc-db', 'es', 'redis', 'mailpit') {
                 @($config.services.$name.networks.PSObject.Properties.Name | Sort-Object) | Should -Be @('shared', 'virto') -Because $name
             }
             @($config.services.kibana.networks.PSObject.Properties.Name) | Should -Be @('virto')
@@ -161,6 +161,7 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             $environment.Caching__Redis__ChannelName | Should -Be 'VirtoCommerceChannel-platform'
             $environment.PushNotifications__RedisBackplane__ChannelName | Should -Be 'VirtoCommerceChannel-platform'
             $environment.Search__ElasticSearch8__Server | Should -Be 'http://es:9200'
+            $environment.Notifications__Smtp__SmtpServer | Should -Be 'mailpit'
             $environment.DatabaseProvider | Should -Be 'PostgreSql'
         }
 
@@ -180,7 +181,7 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             $config.services.'vc-platform-web'.environment.Search__ElasticSearch8__Server | Should -Be 'https://es:9200'
         }
 
-        It 'every published port follows its own folder''s non-default BIND_ADDRESS in both roles' {
+        It 'every published port follows its own folder''s non-default BIND_ADDRESS in both roles, except Mailpit''s, which stay on 127.0.0.1' {
             # S16, and P2 for a key the platform keeps: each role reads its own value, not the other's.
             $fixture = New-Fixture -ServicesFiles $script:servicesFiles.Https -PlatformFiles $script:platformFiles.Https -ServicesEnv @{ BIND_ADDRESS = '127.0.0.2' } -PlatformEnv @{ BIND_ADDRESS = '127.0.0.3' }
 
@@ -189,7 +190,13 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
                 @{ Folder = $fixture.PlatformFolder; HostIp = '127.0.0.3' }
             )
             foreach ($case in $expected) {
-                $ports = @(Get-PublishedPorts (Invoke-ComposeConfigJson $case.Folder))
+                $config = Invoke-ComposeConfigJson $case.Folder
+                # Mailpit has no authentication.
+                foreach ($port in $config.services.mailpit.ports) {
+                    $port.host_ip | Should -Be '127.0.0.1' -Because 'mailpit'
+                }
+                $config.services.PSObject.Properties.Remove('mailpit')
+                $ports = @(Get-PublishedPorts $config)
                 $ports.Count | Should -BeGreaterThan 0 -Because $case.Folder
                 foreach ($port in $ports) {
                     $port.host_ip | Should -Be $case.HostIp -Because $case.Folder

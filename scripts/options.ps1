@@ -10,6 +10,7 @@ $script:SkipSwitchFeatures = [ordered]@{
     skipElasticsearch = 'elasticsearch'
     skipKibana        = 'kibana'
     skipRedis         = 'redis'
+    skipMailpit       = 'mailpit'
 }
 
 # The switches a role does not take, and why (S1, S17): Update-EnvFromOptions warns for each one that is bound, and
@@ -33,7 +34,7 @@ function Update-EnvFromOptions {
     # COMPOSE_FILE is rewritten through Update-ComposeFileList. A change of HTTP/HTTPS mode moves
     # FRONTEND_PORT between the two standard ports (env-first P17); any other value is the user's.
     # The stack role of the document decides which switches apply ($script:RoleIgnoredSwitches); in a platform stack
-    # -skipElasticsearch and -skipRedis switch the shared markers (S17).
+    # -skipElasticsearch, -skipRedis and -skipMailpit switch the shared markers (S17).
     [CmdletBinding()]
     [OutputType([string[]])]
     param(

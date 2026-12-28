@@ -7,13 +7,14 @@ Set up a complete Virto Commerce environment on your local machine with a single
 - Redis
 - Elasticsearch
 - Kibana
+- Mailpit (a test mailbox for the e-mails the platform sends)
 
 Everything is configured in one `.env` file. The stack is served over HTTPS by default, and the platform and its modules can run from your own source checkouts instead of Docker.
 
 > [!IMPORTANT]
 > This setup is for local development and testing only. Not for production use!
 >
-> - **Ports bind to `127.0.0.1`** (`BIND_ADDRESS`), so the stack is reachable from your machine only. Set `BIND_ADDRESS=0.0.0.0` in `.env` to reach it from other machines, and only on a network you trust.
+> - **Ports bind to `127.0.0.1`** (`BIND_ADDRESS`), so the stack is reachable from your machine only. Set `BIND_ADDRESS=0.0.0.0` in `.env` to reach it from other machines, and only on a network you trust. Mailpit has no authentication, so its ports stay on `127.0.0.1` whatever `BIND_ADDRESS` is.
 > - **In HTTPS mode (the default)** Elasticsearch and Kibana run with security on and TLS from a local setup CA, and the passwords come from `.env`.
 > - **In HTTP mode** (`-allowInsecureHttp`, and every folder migrated from 1.x) Elasticsearch and Kibana run with security features disabled (`xpack.security.enabled=false`, TLS off). There is no authentication on the search cluster: anyone who can reach the published ports can read or modify the indexes. **Do not expose these ports beyond your local machine.**
 >
@@ -75,7 +76,7 @@ Parameters that persist are saved to `.env` (or to `COMPOSE_FILE`), so later run
 | `-dbProvider postgres\|mysql\|sqlserver` | ✓ | | ✓ | | `COMPOSE_FILE` |
 | `-releaseChannel`, `-customPackagesJson`, `-customFrontendUrl` | ✓ | ✓ | | | `RELEASE_CHANNEL`, `CUSTOM_PACKAGES_JSON`, `CUSTOM_FRONTEND_URL` |
 | `-allowInsecureHttp` | ✓ | | ✓ | | `COMPOSE_FILE` (no `.https` overlays) |
-| `-skipPlatform`, `-skipFrontend`, `-skipElasticsearch`, `-skipKibana`, `-skipRedis` | ✓ | | ✓ | | `COMPOSE_FILE`; `-skipPlatform` sets `SKIP_PLATFORM` |
+| `-skipPlatform`, `-skipFrontend`, `-skipElasticsearch`, `-skipKibana`, `-skipRedis`, `-skipMailpit` | ✓ | | ✓ | | `COMPOSE_FILE`; `-skipPlatform` sets `SKIP_PLATFORM` |
 | `-installSampleData` | ✓ | ✓ | ✓ | | per run |
 | `-nonInteractive` (also automatic when stdin is redirected or `CI=true`) | ✓ | ✓ | ✓ | ✓ | per run |
 | `-keepData` | | | | ✓ | per run |
@@ -155,6 +156,7 @@ VirtoLocal/
 After running the script (HTTPS mode, the default):
 * **Virto Commerce Frontend**: https://localhost (`FRONTEND_PORT=443`)
 * **Virto Commerce Backend**: https://localhost:8090 (`PLATFORM_PORT`)
+* **Mailpit** (the e-mails the platform sends): http://localhost:8025 (`MAILPIT_PORT`), over HTTP in both modes
 
 In HTTP mode (`-allowInsecureHttp`) the same services run at http://localhost (`FRONTEND_PORT=80`) and http://localhost:8090. `start.ps1` prints the actual URLs at the end of every run.
 
@@ -190,8 +192,8 @@ Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.
 | `ADMIN_PASSWORD` | applied by non-interactive runs (see [Initial Configuration](#initial-configuration)) |
 | `PLATFORM_SOURCE_PATH`, `MODULE_SOURCE_PATHS` | run from source (see below); empty means Docker |
 | `SKIP_PLATFORM` | `true`: no platform runs at all, in Docker or from source; you run it yourself |
-| `PGSQL_VERSION`, `MYSQL_VERSION`, `MSSQL_VERSION`, `STACK_VERSION` | image versions; `STACK_VERSION` is the Elasticsearch and Kibana version |
-| `PGSQL_PORT`, `MYSQL_PORT`, `MSSQL_PORT`, `ES_PORT`, `KIBANA_PORT`, `REDIS_PORT`, `PLATFORM_PORT`, `FRONTEND_PORT` | published ports; the port of every part in use must be set, because `start.ps1` refuses an empty one (Docker would publish it on a random port) |
+| `PGSQL_VERSION`, `MYSQL_VERSION`, `MSSQL_VERSION`, `STACK_VERSION`, `MAILPIT_VERSION` | image versions; `STACK_VERSION` is the Elasticsearch and Kibana version |
+| `PGSQL_PORT`, `MYSQL_PORT`, `MSSQL_PORT`, `ES_PORT`, `KIBANA_PORT`, `REDIS_PORT`, `MAILPIT_PORT` (web UI), `MAILPIT_SMTP_PORT`, `PLATFORM_PORT`, `FRONTEND_PORT` | published ports; the port of every part in use must be set, because `start.ps1` refuses an empty one (Docker would publish it on a random port) |
 | `ES_MEM_LIMIT` | Elasticsearch memory limit; it sizes the heap itself |
 | `STACK_ROLE` | empty: a standalone stack (own servers, the default); `services`: the servers only; `platform`: a platform that uses a services stack (see [Shared services](#-shared-services)) |
 | `SERVICES_FOLDER` | `platform` only, required: the services stack's folder, absolute or relative to this folder |
@@ -212,9 +214,35 @@ Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.
 
 ### `COMPOSE_FILE`
 
-`COMPOSE_FILE` lists the stack: the database, the platform, Elasticsearch, Kibana, Redis, the storefront, plus small link files that wire two parts together and `.https` overlays. Pick parts with the `-skip*` switches and `-dbProvider`; do not hand-edit the link files and overlays, because every script run adds the missing ones and removes the ones that no longer apply. Your own override files stay listed after the built-in files, so you can add them by hand.
+`COMPOSE_FILE` lists the stack: the database, the platform, Elasticsearch, Kibana, Redis, Mailpit, the storefront, plus small link files that wire two parts together and `.https` overlays. Pick parts with the `-skip*` switches and `-dbProvider`; do not hand-edit the link files and overlays, because every script run adds the missing ones and removes the ones that no longer apply. Your own override files stay listed after the built-in files, so you can add them by hand.
 
 `docker-compose/es-limited.yml` is the one opt-in file: add it to `COMPOSE_FILE` to run Elasticsearch single-node, without memory locking (for hosts that cap kernel resource limits, such as cloud VMs and CI). It is safe over existing data.
+
+### 📧 Test e-mails (Mailpit)
+
+The platform sends every notification (registration and e-mail verification, password reset, invitations, order notifications, MFA codes) to [Mailpit](https://github.com/axllent/mailpit), a test mailbox that accepts all messages and never delivers them to real recipients.
+
+- **Web UI:** http://localhost:8025 (`MAILPIT_PORT`).
+- **SMTP:** `mailpit:1025` inside Docker, `localhost:1025` (`MAILPIT_SMTP_PORT`) from your machine. `start.ps1` gives both the Docker platform and a platform run from source the right address (the `Notifications:*` settings). The login and password are placeholders: Mailpit accepts any.
+- **Storage:** the latest 5000 messages are kept in the `<prefix>_mailpitdata` volume and survive `stop.ps1`. A full `remove.ps1` deletes them.
+- **Turning it off or on:** `-skipMailpit` leaves it out, and the platform then uses its own mail settings. A folder installed before Mailpit was added does not get it by itself: after you update the folder with the installer, run `./start.ps1 -skipMailpit:$false`.
+- **Shared services:** the services stack runs one Mailpit, so the messages of all its platform stacks are in one mailbox.
+
+Tests and scripts can read the messages through the [REST API](https://mailpit.axllent.org/docs/api-v1/):
+
+```pwsh
+# Find messages by recipient and subject
+Invoke-RestMethod 'http://127.0.0.1:8025/api/v1/search?query=to:"user@example.com" subject:"password"'
+
+# Read one message: HTML, text, headers, attachments
+Invoke-RestMethod 'http://127.0.0.1:8025/api/v1/message/<ID>'
+
+# Delete all messages
+Invoke-RestMethod -Method Delete 'http://127.0.0.1:8025/api/v1/messages'
+```
+
+> [!NOTE]
+> Storefront password reset e-mails are not sent while the store has no URL, although the request reports success. The `B2B-store` store of the sample data has none: open the store in the Virto Commerce Backend and set both its URL and its secure URL to the storefront address, for example `https://localhost`.
 
 ### Writing `.env` before the first install
 
@@ -222,15 +250,15 @@ A wrapper (for example a cloud environment) can write `VirtoLocal/.env` before t
 
 ## 🧱 Shared services
 
-By default a folder is a **standalone** stack: its own database server, Elasticsearch, Kibana and Redis next to its platform and storefront. To run several platforms on one set of servers, split them into roles with `STACK_ROLE` in `.env`, set before the first install:
+By default a folder is a **standalone** stack: its own database server, Elasticsearch, Kibana, Redis and Mailpit next to its platform and storefront. To run several platforms on one set of servers, split them into roles with `STACK_ROLE` in `.env`, set before the first install:
 
 | Role | Runs | Needs |
 |------|------|-------|
 | empty (standalone) | everything, as in the rest of this README | |
-| `services` | the database server, Elasticsearch, Kibana, Redis and the certificates volume; no platform, no storefront, no release channel, no image to build | |
+| `services` | the database server, Elasticsearch, Kibana, Redis, Mailpit and the certificates volume; no platform, no storefront, no release channel, no image to build | |
 | `platform` | a platform and a storefront (with their own modules and images) on the servers of a services stack | `SERVICES_FOLDER`, a running services stack |
 
-A `platform` stack uses the services stack's database server always, and Elasticsearch and Redis unless you pass `-skipElasticsearch` or `-skipRedis` (it never uses Kibana). Start refuses a stack that uses a server its services stack does not run, and tells apart a services folder that does not exist, one that is not a services stack (no `.env` with `STACK_ROLE=services`) and one never started, with the fix for each.
+A `platform` stack uses the services stack's database server always, and Elasticsearch, Redis and Mailpit unless you pass `-skipElasticsearch`, `-skipRedis` or `-skipMailpit` (it never uses Kibana). Start refuses a stack that uses a server its services stack does not run, and tells apart a services folder that does not exist, one that is not a services stack (no `.env` with `STACK_ROLE=services`) and one never started, with the fix for each.
 
 ### Setting up a services stack and two platform stacks
 
@@ -276,7 +304,7 @@ The platform listens on `PLATFORM_PORT` inside its container too, in every role,
 
 ### What a platform stack's `.env` holds
 
-The services stack's `.env` is read in place, never copied, so the keys it owns (the four passwords, the database server's version and port, `STACK_VERSION`, the Elasticsearch, Kibana and Redis ports, `ES_MEM_LIMIT`, `SERVICES_NETWORK_NAME`, `SERVICES_CERTS_VOLUME`) are removed from a platform stack's `.env`, and every other key stays. If you delete a key that is not the services stack's, such as `VOLUME_PREFIX`, `start.ps1` puts it back from `.env.example`. A plain `docker compose` command in the platform folder sees the same values. Start refuses `STACK_ROLE=services` or `platform` in a folder that still holds the containers or volumes of its own standalone servers, and names them: start from a fresh folder, or remove them (in a services folder `./remove.ps1` does it; in a platform folder it never removes server data, so the message gives the `docker volume rm` or `docker rm -f` command). A role is set before the first install, never switched in place.
+The services stack's `.env` is read in place, never copied, so the keys it owns (the four passwords, the database server's version and port, `STACK_VERSION`, the Elasticsearch, Kibana, Redis and Mailpit ports, `MAILPIT_VERSION`, `ES_MEM_LIMIT`, `SERVICES_NETWORK_NAME`, `SERVICES_CERTS_VOLUME`) are removed from a platform stack's `.env`, and every other key stays. If you delete a key that is not the services stack's, such as `VOLUME_PREFIX`, `start.ps1` puts it back from `.env.example`. A plain `docker compose` command in the platform folder sees the same values. Start refuses `STACK_ROLE=services` or `platform` in a folder that still holds the containers or volumes of its own standalone servers, and names them: start from a fresh folder, or remove them (in a services folder `./remove.ps1` does it; in a platform folder it never removes server data, so the message gives the `docker volume rm` or `docker rm -f` command). A role is set before the first install, never switched in place.
 
 ### Keep both stacks on the same release
 
@@ -321,7 +349,7 @@ The platform and the modules can run from your own checkouts. `start.ps1` only r
 | Platform | `PLATFORM_SOURCE_PATH` empty | `PLATFORM_SOURCE_PATH` is a vc-platform checkout or a prebuilt platform folder |
 | Modules | installed by `build.ps1` from the release channel | `MODULE_SOURCE_PATHS`: module `*.Web` folders separated by `;`, **or** one whole `modules` folder, never both |
 | Storefront | `docker-compose/frontend.yml` listed | not supported; run it with yarn and pass `-skipFrontend` |
-| Database, Elasticsearch, Kibana, Redis | always Docker | not applicable |
+| Database, Elasticsearch, Kibana, Redis, Mailpit | always Docker | not applicable |
 
 - **Platform from source.** `start.ps1` writes the platform settings (the same values the Docker platform gets) to `VirtoCommerce.Platform.Web.settings.json` in the platform's content root, then runs it in the background with `ASPNETCORE_ENVIRONMENT=Development`, writing `logs/platform.log` and `logs/platform.pid` (on Windows, errors go to `logs/platform.error.log`). `stop.ps1` and `remove.ps1` stop it. It needs a .NET 10 platform and the content root as the working directory, which also applies to an IDE launch. With the storefront in Docker on native Linux Docker Engine, the platform also listens on the Docker bridge address (usually `172.17.0.1`): the storefront reaches the host through it. That address is far narrower than `0.0.0.0`, but not loopback: Linux answers for its own addresses on every interface, so a machine on your network that routes `172.17.0.0/16` to this host can reach the platform there too. Drop such traffic with a firewall rule if that matters on your network (for example, accept `PLATFORM_PORT` only from `docker0` and the Compose networks). A firewall that filters `docker0` must let the storefront through to `PLATFORM_PORT`.
 - **In a shared-services platform stack.** A platform from source reaches the servers of its services stack on `localhost` and their published ports, and always also listens on the Docker bridge address on native Linux Docker Engine (the firewall note above applies), because a Docker platform may call it. Its URL is the same `https://<name>.dev.internal:<PLATFORM_PORT>` as for a Docker platform, through the hosts line. A **Docker** platform reaches a platform run from source only if you list that platform's `PLATFORM_HOSTNAME` in its own `PEER_PLATFORMS_FROM_SOURCE` (`;`-separated, for example `PEER_PLATFORMS_FROM_SOURCE=mgmt.dev.internal`); each name becomes `extra_hosts: <name>:host-gateway` on its container. Every other combination works with the key empty: a Docker peer resolves on the shared network, and a platform run from source uses the hosts line. When you switch a peer between Docker and source, update the callers' key and restart them.
@@ -357,6 +385,7 @@ What changes for a migrated folder:
 - **HTTP mode.** It keeps running over HTTP, so its URLs stay the same. Switch to HTTPS later with `./start.ps1 -allowInsecureHttp:$false`; `FRONTEND_PORT` moves from `80` to `443` if you had not changed it. Elasticsearch stays at the version in `STACK_VERSION` and keeps its data.
 - **`BIND_ADDRESS=127.0.0.1`.** The published ports now bind to your machine only. To reach the stack from other machines again, set `BIND_ADDRESS=0.0.0.0` in `.env`.
 - **Redis** is now a cache without a volume, and the platform uses it. The old `virto_redisdata` volume is left alone, and a full `./remove.ps1` deletes it.
+- **Mailpit** receives the platform's e-mails. A 1.x folder that had it already keeps its messages and its `MAILPIT_*` values. Pass `-skipMailpit` to keep the platform's own mail settings.
 - **Modules come from the image.** Every build's modules now match its platform; modules installed from the admin UI do not survive a new container. The old `virto_modules-data` volume is left alone, and a full `./remove.ps1` deletes it.
 - **Uploaded assets are on a volume.** Catalog and page images and order documents (`wwwroot/assets`) are now kept in `virto_assets-data`. A 1.x platform kept them inside its container, so they were lost on every `stop-VC-solution.ps1`, and the upgrade's first start replaces that container too. Before the installer: `docker cp <platform container>:/opt/virtocommerce/platform/wwwroot/assets ./assets`. After it, in the folder: `docker compose cp ./assets/. vc-platform-web:/opt/virtocommerce/platform/wwwroot/assets`.
 - **The old scripts are guards.** `build-VC-solution.ps1`, `start-VC-solution.ps1`, `stop-VC-solution.ps1` and `remove-VC-solution.ps1` were renamed to `build.ps1`, `start.ps1`, `stop.ps1` and `remove.ps1`. The old names now only print that and stop.
@@ -447,7 +476,7 @@ The guards see Docker containers only. A platform stack whose platform runs from
 > A full remove permanently destroys all data.
 
 > [!WARNING]
-> Database (PostgreSQL, MySQL, or SQL Server), Redis, Elasticsearch, and Kibana base images remain installed.
+> Database (PostgreSQL, MySQL, or SQL Server), Redis, Elasticsearch, Kibana, and Mailpit base images remain installed.
 
 ## 🧪 Advanced / Testing
 
