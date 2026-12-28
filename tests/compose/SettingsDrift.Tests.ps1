@@ -9,16 +9,16 @@ BeforeDiscovery {
     $script:cases = foreach ($https in $false, $true) {
     foreach ($provider in 'postgres', 'mysql', 'sqlserver') {
         foreach ($elasticsearch in $false, $true) {
-            foreach ($redis in $false, $true) {
+            foreach ($server in 'mailpit', 'redis') {
                 $requested = [System.Collections.Generic.List[string]]::new()
                 $requested.Add('docker-compose.yml')
                 if ($https) { $requested.Add('docker-compose/https.yml') }
                 $requested.Add("docker-compose/$provider.yml")
                 $requested.Add('docker-compose/platform.yml')
                 if ($elasticsearch) { $requested.Add('docker-compose/elasticsearch.yml') }
-                $requested.Add($(if ($redis) { 'docker-compose/redis.yml' } else { 'docker-compose/mailpit.yml' }))
+                $requested.Add("docker-compose/$server.yml")
                 @{
-                    Label        = (@($provider) + @(if ($elasticsearch) { 'elasticsearch' }) + @(if ($redis) { 'redis' } else { 'mailpit' }) + @(if ($https) { 'https' })) -join '+'
+                    Label        = (@($provider) + @(if ($elasticsearch) { 'elasticsearch' }) + @($server) + @(if ($https) { 'https' })) -join '+'
                     ComposeFiles = [string[]](Update-ComposeFileList -ComposeFiles $requested.ToArray() -HasSourceModules $false)
                 }
             }
@@ -31,17 +31,17 @@ BeforeDiscovery {
     $script:stackCases = foreach ($https in $false, $true) {
     foreach ($provider in 'postgres', 'mysql', 'sqlserver') {
         foreach ($elasticsearch in $false, $true) {
-            foreach ($redis in $false, $true) {
+            foreach ($server in 'mailpit', 'redis') {
                 $servicesFiles = [System.Collections.Generic.List[string]]::new()
                 $servicesFiles.Add('docker-compose.yml')
                 if ($https) { $servicesFiles.Add('docker-compose/https.yml') }
                 $servicesFiles.Add("docker-compose/$provider.yml")
                 if ($elasticsearch) { $servicesFiles.Add('docker-compose/elasticsearch.yml'); if ($https) { $servicesFiles.Add('docker-compose/elasticsearch.https.yml') } }
-                $servicesFiles.Add($(if ($redis) { 'docker-compose/redis.yml' } else { 'docker-compose/mailpit.yml' }))
+                $servicesFiles.Add("docker-compose/$server.yml")
                 $servicesFiles.Add('docker-compose/services-network.yml')
                 $servicesFiles.Add('docker-compose/services-database.yml')
                 if ($elasticsearch) { $servicesFiles.Add('docker-compose/services-elasticsearch.yml') }
-                $servicesFiles.Add($(if ($redis) { 'docker-compose/services-redis.yml' } else { 'docker-compose/services-mailpit.yml' }))
+                $servicesFiles.Add("docker-compose/services-$server.yml")
 
                 $platformFiles = [System.Collections.Generic.List[string]]::new()
                 $platformFiles.Add('docker-compose.yml')
@@ -49,16 +49,16 @@ BeforeDiscovery {
                 $platformFiles.Add('docker-compose/shared-network.yml')
                 $platformFiles.Add("docker-compose/shared-$provider.yml")
                 if ($elasticsearch) { $platformFiles.Add('docker-compose/shared-elasticsearch.yml') }
-                $platformFiles.Add($(if ($redis) { 'docker-compose/shared-redis.yml' } else { 'docker-compose/shared-mailpit.yml' }))
+                $platformFiles.Add("docker-compose/shared-$server.yml")
                 $platformFiles.Add('docker-compose/platform.yml')
                 if ($https) { $platformFiles.Add('docker-compose/platform.https.yml') }
                 $platformFiles.Add('docker-compose/platform-shared.yml')
                 if ($https) { $platformFiles.Add('docker-compose/platform-shared.https.yml') }
                 $platformFiles.Add("docker-compose/platform-shared-$provider.yml")
                 if ($elasticsearch) { $platformFiles.Add('docker-compose/platform-shared-elasticsearch.yml'); if ($https) { $platformFiles.Add('docker-compose/platform-shared-elasticsearch.https.yml') } }
-                $platformFiles.Add($(if ($redis) { 'docker-compose/platform-shared-redis.yml' } else { 'docker-compose/platform-shared-mailpit.yml' }))
+                $platformFiles.Add("docker-compose/platform-shared-$server.yml")
                 @{
-                    Label         = (@($provider) + @(if ($elasticsearch) { 'elasticsearch' }) + @(if ($redis) { 'redis' } else { 'mailpit' }) + @(if ($https) { 'https' })) -join '+'
+                    Label         = (@($provider) + @(if ($elasticsearch) { 'elasticsearch' }) + @($server) + @(if ($https) { 'https' })) -join '+'
                     ServicesFiles = $servicesFiles.ToArray()
                     PlatformFiles = $platformFiles.ToArray()
                 }

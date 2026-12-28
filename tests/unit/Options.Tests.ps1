@@ -100,6 +100,17 @@ Describe 'Options' -Tag 'Unit' {
             Get-DocumentComposeFiles $document | Should -Not -Contain $Removed
         }
 
+        It 'a list from before Mailpit stays without it until -skipMailpit:$false (D11)' {
+            $before = [string[]]@((Get-DefaultComposeFiles -Provider postgres) | Where-Object { $_ -notlike '*mailpit*' })
+            $document = New-OptionsDocument -ComposeFiles $before
+
+            $null = Update-EnvFromOptions -Document $document -Bound @{ skipKibana = [switch]::new($false) }
+            Get-DocumentComposeFiles $document | Should -Be $before
+
+            $null = Update-EnvFromOptions -Document $document -Bound @{ skipMailpit = [switch]::new($false) }
+            Get-DocumentComposeFiles $document | Should -Be (Get-DefaultComposeFiles -Provider postgres)
+        }
+
         It '-skipElasticsearch drops Kibana with a warning' {
             $document = New-OptionsDocument
             $null = Update-EnvFromOptions -Document $document -Bound @{ skipElasticsearch = [switch]$true } -WarningVariable dropped -WarningAction SilentlyContinue

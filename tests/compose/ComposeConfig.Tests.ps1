@@ -438,6 +438,9 @@ Describe 'Compose: Mailpit' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             # Without a volume, stop would delete the messages.
             @($mailpit.volumes | ForEach-Object { "$($_.source):$($_.target)" }) | Should -Be @('mailpitdata:/data')
             $mailpit.environment.MP_DATABASE | Should -BeExactly '/data/mailpit.db'
+            # The platform always signs in, over plain SMTP: without these two, no e-mail arrives.
+            $mailpit.environment.MP_SMTP_AUTH_ACCEPT_ANY | Should -BeExactly 'true'
+            $mailpit.environment.MP_SMTP_AUTH_ALLOW_INSECURE | Should -BeExactly 'true'
         }
         finally {
             Remove-Item -LiteralPath (Split-Path $folder -Parent) -Recurse -Force -ErrorAction SilentlyContinue

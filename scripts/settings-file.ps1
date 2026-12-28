@@ -157,7 +157,7 @@ function Get-PlatformSettings {
         $settings['PushNotifications:RedisBackplane:ChannelName'] = $redisChannel
     }
 
-    # Without Mailpit the platform keeps its own mail settings.
+    # Without Mailpit the platform keeps its own mail settings (D11).
     if ($features.Mailpit) {
         $settings['Notifications:Gateway'] = 'Smtp'
         $settings['Notifications:DefaultSender'] = 'noreply@virtolocal.test'

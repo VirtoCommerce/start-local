@@ -165,7 +165,7 @@ foreach ($project in $projects) {
 # Ports: the services stack, then the two platform stacks (S9 wants every platform port and storefront port apart).
 $ports = @{
     PGSQL = $BasePort + 1; ES = $BasePort + 2; KIBANA = $BasePort + 3; REDIS = $BasePort + 4
-    MAILPIT = $BasePort + 5; MAILPITSMTP = $BasePort + 6
+    MAILPIT = $BasePort + 5; MAILPIT_SMTP = $BasePort + 6
     MgmtPlatform = $BasePort + 10; MgmtFrontend = $BasePort + 11
     TenantPlatform = $BasePort + 20; TenantFrontend = $BasePort + 21
 }
@@ -187,12 +187,12 @@ try {
     Write-StackEnv -Folder $services -Line @(
         'STACK_ROLE=services', "COMPOSE_FILE=$(ConvertTo-ComposeFileValue $servicesFiles ';')",
         "PGSQL_PORT=$($ports.PGSQL)", "ES_PORT=$($ports.ES)", "KIBANA_PORT=$($ports.KIBANA)", "REDIS_PORT=$($ports.REDIS)"
-        "MAILPIT_PORT=$($ports.MAILPIT)", "MAILPIT_SMTP_PORT=$($ports.MAILPITSMTP)"
+        "MAILPIT_PORT=$($ports.MAILPIT)", "MAILPIT_SMTP_PORT=$($ports.MAILPIT_SMTP)"
     )
     Invoke-SmokeInstall -Target $services -RepositoryRoot $repositoryRoot -ReleaseChannel ''
     Invoke-SmokeStart -Folder $services
 
-    # 2. mgmt uses no Elasticsearch (RND-167); tenant uses all three servers. Both trust the development certificate.
+    # 2. mgmt uses no Elasticsearch (RND-167); tenant uses every shared server. Both trust the development certificate.
     Write-StackEnv -Folder $mgmt -Line @(
         'STACK_ROLE=platform', 'SERVICES_FOLDER=../services', "EXTRA_CA_CERTS=$mgmtCa",
         "PLATFORM_PORT=$($ports.MgmtPlatform)", "FRONTEND_PORT=$($ports.MgmtFrontend)"

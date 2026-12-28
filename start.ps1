@@ -344,7 +344,7 @@ try {
     }
 
     $serviceUrls = Get-ServiceUrls -EnvValues $stackValues -ComposeFiles $composeFiles
-    # The calls below go to this machine whatever the role (S19); the URL printed at the end is the platform's public one.
+    # $platformUrl is for messages, and $platformPublicUrl is the one printed at the end. The calls use $probeUrl, below.
     $platformUrl = ($serviceUrls | Where-Object { $_.Name -eq 'Platform' }).Url
     $platformPublicUrl = Get-PlatformPublicUrl -EnvValues $stackValues -ComposeFiles $composeFiles
     $platformReady = $false
@@ -358,6 +358,7 @@ try {
         }
         # A platform run from source has no container to count restarts of.
         $restartCounter = if ($platformMode -eq 'docker') { { Get-ServiceRestartCount vc-platform-web } }
+        # Every call to the platform uses this address, which is on this machine whatever the role (S19).
         $probeUrl = Get-ProbeUrl -Url $platformUrl -EnvValues $stackValues
         Open-OutputGroup 'Waiting for the platform'
         $platformReady = Watch-Url-Up -ApiUrl $probeUrl -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 15 -OnFailureLog $platformLogTail -GetRestartCount $restartCounter

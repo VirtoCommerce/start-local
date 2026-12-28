@@ -226,7 +226,7 @@ The platform sends every notification (registration and e-mail verification, pas
 - **SMTP:** `mailpit:1025` inside Docker, `localhost:1025` (`MAILPIT_SMTP_PORT`) from your machine. `start.ps1` gives both the Docker platform and a platform run from source the right address (the `Notifications:*` settings). The login and password are placeholders: Mailpit accepts any.
 - **Storage:** the latest 5000 messages are kept in the `<prefix>_mailpitdata` volume and survive `stop.ps1`. A full `remove.ps1` deletes them.
 - **Turning it off or on:** `-skipMailpit` leaves it out, and the platform then uses its own mail settings. A folder installed before Mailpit was added does not get it by itself: after you update the folder with the installer, run `./start.ps1 -skipMailpit:$false`.
-- **Shared services:** the services stack runs one Mailpit, so the messages of all its platform stacks are in one mailbox.
+- **Shared services:** the services stack runs one Mailpit, so the messages of all its platform stacks are in one mailbox. To add it to existing stacks, run `./start.ps1 -skipMailpit:$false` in the services folder first, then in each platform folder.
 
 Tests and scripts can read the messages through the [REST API](https://mailpit.axllent.org/docs/api-v1/):
 
@@ -282,7 +282,7 @@ Each platform has one name, `PLATFORM_HOSTNAME` (default `<project name>.dev.int
 127.0.0.1 mgmt.dev.internal tenant.dev.internal
 ```
 
-Put it in `/etc/hosts` (Linux, macOS) or `C:\Windows\System32\drivers\etc\hosts` (Windows). Readiness checks use `127.0.0.1`, so a missing line never blocks `start.ps1`, but a platform stack's catalog and page image URLs use the name, so images load in the browser only once the line exists. Calls between platforms need certificate validation to pass: the name must be covered by the development certificate, which the .NET SDK 10 or later issues (`*.dev.internal`). With an older certificate, `start.ps1` stops and names the fix: `dotnet dev-certs https --clean`, then `--trust`. A development certificate issued by a local CA is trusted inside the containers by listing the CA file in `EXTRA_CA_CERTS` (see [HTTPS and trust](#-https-and-trust)).
+Put it in `/etc/hosts` (Linux, macOS) or `C:\Windows\System32\drivers\etc\hosts` (Windows). Readiness checks use `127.0.0.1` (`localhost` with an IPv6 `BIND_ADDRESS`), so a missing line never blocks `start.ps1`, but a platform stack's catalog and page image URLs use the name, so images load in the browser only once the line exists. Calls between platforms need certificate validation to pass: the name must be covered by the development certificate, which the .NET SDK 10 or later issues (`*.dev.internal`). With an older certificate, `start.ps1` stops and names the fix: `dotnet dev-certs https --clean`, then `--trust`. A development certificate issued by a local CA is trusted inside the containers by listing the CA file in `EXTRA_CA_CERTS` (see [HTTPS and trust](#-https-and-trust)).
 
 ### Isolation between platforms
 

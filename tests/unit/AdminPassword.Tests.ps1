@@ -199,6 +199,18 @@ Describe 'AdminPassword' -Tag 'Unit' {
             Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { $script:counts.Dequeue() } | Should -BeTrue
         }
 
+        It 'counts the restarts it can see when some counts are unknown: <Case>' -ForEach @(
+            @{ Case = 'an unanswered check loses no restart'; Counts = @(0, 1, $null, 2, 3, 4) }
+            @{ Case = 'the first known count is the baseline'; Counts = @($null, 9, 10, 11, 12, 13) }
+        ) {
+            Mock Invoke-WebRequest { throw 'connection refused' }
+            $script:counts = [System.Collections.Generic.Queue[object]]::new([object[]]$Counts)
+
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { $script:counts.Dequeue() } | Should -BeFalse
+
+            Should -Invoke Invoke-WebRequest -Times 5 -Exactly
+        }
+
         It 'waits as before when Docker cannot tell the restart count' {
             Mock Invoke-WebRequest { throw 'connection refused' }
 

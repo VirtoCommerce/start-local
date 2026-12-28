@@ -291,6 +291,23 @@ Describe 'start.ps1' -Tag 'Unit' {
             Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { "$Uri" -like '*/sampledata/*' -or "$Uri" -like '*/users/admin/resetpassword' }
         }
 
+        It 'calls the platform on 127.0.0.1 only, and asks Docker about the platform''s own service during the wait' {
+            Mock Get-ServiceRestartCount { 0 }
+            Mock Get-ServiceLogTail { 'log line' }
+            Mock Watch-Url-Up { $null = & $GetRestartCount; $null = & $OnFailureLog; $true }
+
+            $run = Invoke-StartScript (New-TestSolutionFolder) -InstallSampleData
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            Should -Invoke Get-ServiceRestartCount -Times 1 -Exactly -ParameterFilter { $Service -ceq 'vc-platform-web' }
+            Should -Invoke Get-ServiceLogTail -Times 1 -Exactly -ParameterFilter { $Service -ceq 'vc-platform-web' }
+            Should -Invoke Get-AuthToken -Times 0 -ParameterFilter { $AppAuthUrl -notlike 'http*://127.0.0.1:*' }
+            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { "$Uri" -notlike 'http*://127.0.0.1:*' }
+            foreach ($path in 'diagnostics/systeminfo', 'sampledata/autoinstall', 'users/admin/resetpassword') {
+                Should -Invoke Invoke-RestMethod -Times 1 -ParameterFilter { "$Uri" -like "http*://127.0.0.1:*/$path" }
+            }
+        }
+
         It 'warns, skips the platform checks and exits 1 when the platform does not become ready' {
             $folder = New-TestSolutionFolder
             Mock Watch-Url-Up { $false }

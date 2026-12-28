@@ -292,8 +292,8 @@ function Test-EnvValues {
 function Get-ServiceUrls {
     # The URLs of the services a run makes available, as [pscustomobject]@{ Name; Url }. The platform is listed except
     # in a services stack (shared-services P13); Elasticsearch, Kibana and Mailpit are not when the list is a platform
-    # stack's (the services stack publishes them). The host stays localhost in every role: the readiness probe doesn't depend on
-    # the hosts line (S19).
+    # stack's (the services stack publishes them). The host is localhost in every role, never
+    # PLATFORM_HOSTNAME, so nothing here depends on the hosts line (S19). The scripts call the platform through Get-ProbeUrl.
     [CmdletBinding()]
     [OutputType([pscustomobject[]])]
     param(

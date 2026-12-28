@@ -1,7 +1,8 @@
 function Watch-Url-Up {
     # Polls $ApiUrl until it answers 200. Returns $false when it does not within the timeout, or when its container keeps
     # crashing.
-    # $OnFailureLog (for example { Get-ServiceLogTail vc-platform-web }) runs on every third failed attempt.
+    # $OnFailureLog (for example { Get-ServiceLogTail vc-platform-web }) runs on every third failed attempt, and
+    # when the wait ends because the container keeps crashing.
     # $GetRestartCount (for example { Get-ServiceRestartCount vc-platform-web }) returns how often Docker restarted the
     # container, or $null when that is not known. A crash or two can heal (a server that was not ready yet), so the wait ends
     # only at the fourth failed attempt that finds a new restart (VCST-7414).

@@ -197,6 +197,21 @@ Describe 'The container of a service' -Tag 'Unit' {
         }
     }
 
+    Context 'Get-ServiceRestartCount, when docker inspect gives no count' {
+        It 'is nothing, not 0, when <Case>' -ForEach @(
+            @{ Case = 'inspect does not answer in time'; Reply = { $null } }
+            @{ Case = 'inspect fails'; Reply = { [pscustomobject]@{ ExitCode = 1; Output = @(); ErrorOutput = @('no') } } }
+            @{ Case = 'inspect prints no number'; Reply = { [pscustomobject]@{ ExitCode = 0; Output = @('<no value>'); ErrorOutput = @() } } }
+        ) {
+            Mock Invoke-NativeWithin { [pscustomobject]@{ ExitCode = 0; Output = @('abc123'); ErrorOutput = @() } } -ParameterFilter { $Arguments[0] -ceq 'compose' }
+            Mock Invoke-NativeWithin $Reply -ParameterFilter { $Arguments[0] -ceq 'inspect' }
+
+            Get-ServiceRestartCount 'vc-platform-web' | Should -BeNullOrEmpty
+
+            Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { $Arguments[0] -ceq 'inspect' }
+        }
+    }
+
     Context 'Get-ServiceLogTail' {
         It 'gives the last lines of both streams' {
             Mock Invoke-NativeWithin { [pscustomobject]@{ ExitCode = 0; Output = @('out line'); ErrorOutput = @('err line') } }

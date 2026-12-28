@@ -143,7 +143,7 @@ Describe 'Preflight' -Tag 'Unit' {
         }
     }
 
-    # Windows only: the ports netstat does not show (VCST-7414).
+    # The ports the listener list does not show (VCST-7414). Only Windows has them, so the function binds nothing elsewhere.
     Context 'Get-PortBindError' {
         It 'is AddressAlreadyInUse for a port in use, and nothing for a free one' -Skip:(-not $IsWindows) {
             $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
