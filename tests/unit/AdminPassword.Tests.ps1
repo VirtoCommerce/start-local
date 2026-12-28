@@ -3,7 +3,7 @@ BeforeAll {
 
     # What Get-ServiceRestartCount returns: a count, or the reason there is none.
     function script:New-RestartCount {
-        param([AllowNull()][object]$RestartCount, [string]$Problem)
+        param([AllowNull()][object]$RestartCount, $Problem)
         [pscustomobject]@{ RestartCount = $RestartCount; Problem = $Problem }
     }
 }
@@ -229,6 +229,21 @@ Describe 'AdminPassword' -Tag 'Unit' {
             Should -Invoke Invoke-WebRequest -Times 2 -Exactly
             Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $ConnectionTimeoutSeconds -eq 15 -and $OperationTimeoutSeconds -eq 15 }
             $script:clock | Should -Be 60
+            # Local time would move the end when summer time starts or ends.
+            Should -Invoke Get-Date -ParameterFilter { $AsUTC }
+        }
+
+        It 'counts the first wait, and the first question to Docker, in the time limit' {
+            $script:clock = 0
+            Mock Get-Date { [datetime]::UnixEpoch.AddSeconds($script:clock) }
+            Mock Start-Sleep { $script:clock += $Seconds + $Milliseconds / 1000 }
+            Mock Invoke-WebRequest { throw 'connection refused' }
+            $script:questions = 0
+
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 1 -RetrySeconds 15 -WaitSeconds 25 -GetRestartCount { if ($script:questions++ -eq 0) { $script:clock += 10 }; New-RestartCount 0 } | Should -BeFalse
+
+            # At 35 s and at 50 s; the next one would be at 65 s.
+            Should -Invoke Invoke-WebRequest -Times 2 -Exactly
         }
 
         It 'checks at least once, even when the first wait takes all the time' {
@@ -248,10 +263,10 @@ Describe 'AdminPassword' -Tag 'Unit' {
             Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $NoProxy }
         }
 
-        It 'shows -DisplayUrl, not the address it calls, when <Case>' -ForEach @(
+        It 'names -DisplayUrl, not -ApiUrl, when <Case>' -ForEach @(
             @{ Case = 'the platform answers'; Reply = { [pscustomobject]@{ StatusCode = 200 } }; Crashes = $false }
-            @{ Case = 'the platform never answers'; Reply = { throw 'connection refused' }; Crashes = $false }
-            @{ Case = 'the container keeps crashing'; Reply = { throw 'connection refused' }; Crashes = $true }
+            @{ Case = 'the platform never answers'; Reply = { throw 'Connection refused (127.0.0.1:8090)' }; Crashes = $false }
+            @{ Case = 'the container keeps crashing'; Reply = { throw 'Connection refused (127.0.0.1:8090)' }; Crashes = $true }
         ) {
             Mock Invoke-WebRequest $Reply
             # The context's mock of Write-Host would hide the messages.
@@ -262,7 +277,7 @@ Describe 'AdminPassword' -Tag 'Unit' {
             $null = Watch-Url-Up -ApiUrl 'http://127.0.0.1:8090' -DisplayUrl 'http://localhost:8090' -TimeoutMinutes 2 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { New-RestartCount $(if ($Crashes) { ($script:restarts++) } else { 0 }) }
 
             $script:printed -join "`n" | Should -BeLike '*http://localhost:8090*http://localhost:8090*'
-            $script:printed -join "`n" | Should -Not -BeLike '*127.0.0.1*'
+            $script:printed -join "`n" | Should -Not -BeLike '*http://127.0.0.1*'
         }
 
         It 'keeps waiting for a container that restarted before, or a few times, and then answers' {

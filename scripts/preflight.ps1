@@ -1,4 +1,5 @@
-# Preflight checks and the service listing of a stack (SPEC §8.1, §11).
+# Preflight checks and the service listing of a stack (SPEC §8.1, §11), and how the scripts call the platform
+# (Get-ProbeUrl, Get-PlatformCallOptions).
 #
 # Each check returns a message that names its fix; Invoke-Preflight collects them and the caller prints them.
 
@@ -285,8 +286,8 @@ function Test-EnvValues {
 function Get-ServiceUrls {
     # The URLs of the services a run makes available, as [pscustomobject]@{ Name; Url }. The platform is listed except
     # in a services stack (shared-services P13); Elasticsearch, Kibana and Mailpit are not when the list is a platform
-    # stack's (the services stack publishes them). The host is localhost in every role, never
-    # PLATFORM_HOSTNAME, so nothing here depends on the hosts line (S19). The scripts call the platform through Get-ProbeUrl.
+    # stack's (the services stack publishes them). The host is localhost in every role, never PLATFORM_HOSTNAME, so nothing
+    # here depends on the hosts line (S19). The scripts call the platform through Get-ProbeUrl.
     [CmdletBinding()]
     [OutputType([pscustomobject[]])]
     param(
@@ -298,7 +299,8 @@ function Get-ServiceUrls {
     $scheme = if ($features.Https) { 'https' } else { 'http' }
 
     # Every stack but a services stack has a platform: in Docker, from source, or run by the user (skipped), always on
-    # PLATFORM_PORT. The others are listed by the file that publishes them, which a platform stack does not list.
+    # PLATFORM_PORT. The others are listed when $ComposeFiles has the file that publishes them: a platform stack has the
+    # storefront's, but only markers (shared-*.yml) for the servers.
     $hasPlatform = (Get-StackRole -EnvValues $EnvValues) -cne 'services'
     $urls = foreach ($entry in @($script:PortCatalog | Where-Object { $_.Name })) {
         $isListed = if ($entry.Name -eq 'Platform') { $hasPlatform } else { $ComposeFiles -ccontains $entry.File }
@@ -329,7 +331,7 @@ function Get-ProbeUrl {
 }
 
 function Get-PlatformCallOptions {
-    # The options of every call to the platform on this machine, to splat into Invoke-WebRequest or Invoke-RestMethod.
+    # The options of every call the scripts make to the platform on this machine, to splat into Invoke-WebRequest or Invoke-RestMethod.
     # - Its certificate is the development one.
     # - No proxy: PowerShell uses the system's, which may exempt localhost but not 127.0.0.1 (Get-ProbeUrl).
     # - A time limit, for the answer to start and for each pause while it is read: without one, a call waits forever when

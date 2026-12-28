@@ -292,7 +292,7 @@ Describe 'start.ps1' -Tag 'Unit' {
         }
 
         It 'calls the platform on 127.0.0.1 only, and asks Docker about the platform''s own service during the wait' {
-            Mock Get-ServiceRestartCount { 0 }
+            Mock Get-ServiceRestartCount { [pscustomobject]@{ RestartCount = 0; Problem = $null } }
             Mock Get-ServiceLogTail { 'log line' }
             Mock Watch-Url-Up { $null = & $GetRestartCount; $null = & $OnFailureLog; $true }
 
@@ -460,13 +460,19 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike '*┌ Checking installed modules*Modules installed: 1*└ Completed*'
         }
 
-        It 'counts no container restarts, and names its log files when it does not become ready' {
+        It 'counts no container restarts, and shows and names its log files when it does not become ready' {
             $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml' -Values @{ PLATFORM_SOURCE_PATH = (New-PrebuiltPlatformFolder) }
-            Mock Watch-Url-Up { $false }
+            Mock Start-SourcePlatform {
+                $null = New-Item -ItemType Directory -Path $LogDir -Force
+                Set-Content -LiteralPath (Join-Path $LogDir 'platform.log') -Value 'the reason in the log'
+                4242
+            }
+            Mock Watch-Url-Up { $global:StartScriptCalls.AddRange([string[]]@(& $OnFailureLog)); $false }
 
             $run = Invoke-StartScript $folder
 
-            $run.Output | Should -BeLike '*did not become ready*see the platform log: *platform*.log*'
+            $global:StartScriptCalls | Should -Contain 'the reason in the log'
+            $run.Output | Should -BeLike '*did not become ready*see the platform log: *platform.log*'
             Should -Invoke Watch-Url-Up -Times 1 -Exactly -ParameterFilter { -not $GetRestartCount }
         }
     }

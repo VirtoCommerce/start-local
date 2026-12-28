@@ -46,8 +46,9 @@ filter Select-NativeStderr {
 function Invoke-NativeWithin {
     # Runs a native command in the current folder and returns [pscustomobject]@{ ExitCode; Output; ErrorOutput; Problem }
     # (Output and ErrorOutput are the lines of each stream). When it cannot be started, or it and its output have not ended
-    # after -TimeoutSeconds (it is then stopped), Problem says so, ExitCode is $null and there are no lines. For a question
-    # whose answer the caller can do without: Docker can stop answering while a container restarts (VCST-7414).
+    # after -TimeoutSeconds, Problem says so, ExitCode is $null and there are no lines. A command that still runs is then
+    # stopped with its child processes; a process left behind by a command that has ended is not. For a question whose answer
+    # the caller can do without: Docker can stop answering while a container restarts (VCST-7414).
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -58,7 +59,8 @@ function Invoke-NativeWithin {
 
     $noAnswer = { param($problem) [pscustomobject]@{ ExitCode = $null; Output = [string[]]@(); ErrorOutput = [string[]]@(); Problem = $problem } }
 
-    # By its full path: for a bare name, .NET runs a file from the folder the script was started in before one on PATH.
+    # By its full path: for a bare name, .NET runs a file from the process's current directory (where pwsh was started) before
+    # one on PATH.
     $executable = Get-Command $Command -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if (-not $executable) {
         return & $noAnswer "could not be started: there is no '$Command' on PATH"

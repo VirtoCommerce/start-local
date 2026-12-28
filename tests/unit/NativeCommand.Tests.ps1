@@ -101,6 +101,31 @@ Describe 'Invoke-NativeWithin' -Tag 'Unit' {
         $result.ExitCode | Should -BeNullOrEmpty
     }
 
+    It 'stops the processes of a command that does not end in time too' -Skip:$IsWindows {
+        $pidFile = Join-Path $TestDrive 'child.pid'
+
+        $null = Invoke-NativeWithin sh '-c', "sleep 30 & echo `$! > '$pidFile'; wait" -TimeoutSeconds 1
+
+        $childId = (Get-Content -LiteralPath $pidFile).Trim()
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        do {
+            # Gone, or a zombie (Z) that its new parent has not collected yet.
+            $state = "$(ps -o stat= -p $childId)".Trim()
+            $isStopped = -not $state -or $state.StartsWith('Z')
+        } while (-not $isStopped -and $watch.Elapsed.TotalSeconds -lt 5)
+        $isStopped | Should -BeTrue -Because "process $childId is in state '$state'"
+    }
+
+    It 'has one time limit for the command and its output together' -Skip:$IsWindows {
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+
+        # The command ends after 2 s; a limit of its own for the output would add 3 s to that.
+        $result = Invoke-NativeWithin sh '-c', 'sleep 15 & sleep 2' -TimeoutSeconds 3
+
+        $watch.Elapsed.TotalSeconds | Should -BeLessThan 4.5
+        $result.Problem | Should -BeExactly 'did not answer within 3 s'
+    }
+
     It 'keeps the time limit when the command ends but a process it started holds the output open' -Skip:$IsWindows {
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -117,21 +142,50 @@ Describe 'Invoke-NativeWithin' -Tag 'Unit' {
         $result.ExitCode | Should -BeNullOrEmpty
     }
 
-    # .NET looks in the current directory of the process before PATH, on every system.
-    It 'does not run a file of that name from the folder the script was started in' -Skip:$IsWindows {
-        $planted = Join-Path $TestDrive 'planted-command-start-local'
-        Set-Content -LiteralPath $planted -Value "#!/bin/sh`necho planted"
-        chmod +x $planted
-        $previous = [System.Environment]::CurrentDirectory
-        [System.Environment]::CurrentDirectory = (Get-Item -LiteralPath $TestDrive).FullName
-        try {
-            $result = Invoke-NativeWithin 'planted-command-start-local' '--version'
-        }
-        finally {
-            [System.Environment]::CurrentDirectory = $previous
+    It 'gives the reason when the system refuses to start the file' -Skip:$IsWindows {
+        $broken = Join-Path $TestDrive 'broken-command'
+        Set-Content -LiteralPath $broken -Value '#!/no/such/interpreter'
+        chmod +x $broken
+
+        $result = Invoke-NativeWithin $broken '--version'
+
+        $result.Problem | Should -BeLike 'could not be started: *'
+        $result.ExitCode | Should -BeNullOrEmpty
+    }
+
+    # .NET looks in the current directory of the process before PATH, on every system. Skipped on Windows only because the
+    # planted files are sh scripts.
+    Context 'a file of the same name in the current directory of the process' -Skip:$IsWindows {
+        BeforeAll {
+            foreach ($place in 'planted', 'installed') {
+                $file = Join-Path (New-Item -ItemType Directory -Path (Join-Path $TestDrive $place)) 'command-start-local'
+                Set-Content -LiteralPath $file -Value "#!/bin/sh`necho $place"
+                chmod +x $file
+            }
         }
 
-        $result.Output | Should -BeNullOrEmpty
-        $result.Problem | Should -BeLike 'could not be started: *'
+        BeforeEach {
+            $script:previousDirectory = [System.Environment]::CurrentDirectory
+            $script:previousPath = $env:PATH
+            [System.Environment]::CurrentDirectory = (Get-Item -LiteralPath (Join-Path $TestDrive 'planted')).FullName
+        }
+
+        AfterEach {
+            [System.Environment]::CurrentDirectory = $script:previousDirectory
+            $env:PATH = $script:previousPath
+        }
+
+        It 'does not run it instead of the one on PATH' {
+            $env:PATH = "$(Join-Path $TestDrive 'installed')$([System.IO.Path]::PathSeparator)$env:PATH"
+
+            (Invoke-NativeWithin 'command-start-local' '--version').Output | Should -Be @('installed')
+        }
+
+        It 'does not run it when there is none on PATH' {
+            $result = Invoke-NativeWithin 'command-start-local' '--version'
+
+            $result.Output | Should -BeNullOrEmpty
+            $result.Problem | Should -BeLike 'could not be started: *'
+        }
     }
 }

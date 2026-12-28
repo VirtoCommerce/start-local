@@ -7,14 +7,16 @@ function Watch-Url-Up {
     # container, as @{ RestartCount; Problem }: RestartCount is $null when that is not known, and Problem says why. A crash
     # or two can heal (a server that was not ready yet), so the wait ends only at the fourth failed attempt that finds a new
     # restart (VCST-7414).
-    # After WaitSeconds it tries up to floor(TimeoutMinutes * 60 / RetrySeconds) times (at least once), RetrySeconds apart.
-    # TimeoutMinutes covers WaitSeconds, the pauses and the requests; only what $GetRestartCount and $OnFailureLog take after
-    # the last request can come on top.
+    # After WaitSeconds it checks every RetrySeconds, at least once, until TimeoutMinutes have passed. The number of checks in
+    # the messages is an upper bound: slow requests leave time for fewer. TimeoutMinutes covers WaitSeconds, the pauses and
+    # the requests. What can come on top: an answer that starts and then stalls (Get-PlatformCallOptions), and what
+    # $GetRestartCount and $OnFailureLog take after the last request.
     # In a terminal the attempts redraw one progress line; otherwise each failed attempt is a line of its own.
     param (
         [Parameter(Mandatory, Position = 0)]
         [string]$ApiUrl,
-        # The URL the messages show, when $ApiUrl is not the one to open (Get-ProbeUrl).
+        # The URL the messages name, when $ApiUrl is not the one to open (Get-ProbeUrl). The reason a request failed can still
+        # name the address it called.
         [string]$DisplayUrl = $ApiUrl,
         [ValidateRange(1, [int]::MaxValue)]
         [int]$TimeoutMinutes = 15,

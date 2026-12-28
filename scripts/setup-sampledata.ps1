@@ -17,7 +17,7 @@ else {
     $sdInstallUrl = "$ApiUrl/api/platform/sampledata/import?url=$SampleDataSrc"
 }
 $headers = @{ Authorization = "Bearer $Token" }
-# The call that starts the import may answer slowly, and must not be repeated: it gets more time than the others.
+# The call that starts the import may answer slowly, so it gets more time than the others.
 $installOptions = Get-PlatformCallOptions -TimeoutSeconds 300
 $callOptions = Get-PlatformCallOptions
 

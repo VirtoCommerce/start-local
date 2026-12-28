@@ -57,8 +57,9 @@ try {
     $token = Get-AuthToken -AppAuthUrl "$platformUrl/connect/token" -Username 'admin' -Password $adminPassword
     Assert-Smoke (-not [string]::IsNullOrWhiteSpace($token)) 'a token is issued for admin with ADMIN_PASSWORD'
 
+    $callOptions = Get-PlatformCallOptions
     # The diagnostics list only what is installed; /api/platform/modules would also load the external modules catalog.
-    $systemInfo = Invoke-RestMethod -Uri "$platformUrl/api/platform/diagnostics/systeminfo" -Headers @{ Authorization = "Bearer $token" } -SkipCertificateCheck
+    $systemInfo = Invoke-RestMethod -Uri "$platformUrl/api/platform/diagnostics/systeminfo" -Headers @{ Authorization = "Bearer $token" } @callOptions
     $installedModules = @($systemInfo.installedModules).Count
     Assert-Smoke ($installedModules -gt 0) "$installedModules modules are installed"
     $installedIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($systemInfo.installedModules | ForEach-Object { $_.id }), [System.StringComparer]::OrdinalIgnoreCase)
@@ -67,7 +68,7 @@ try {
     $missingIds = @($builtIds | Where-Object { -not $installedIds.Contains($_) })
     Assert-Smoke ($builtIds.Count -gt 0 -and $missingIds.Count -eq 0) "the $($builtIds.Count) modules of the image are installed (missing: $($missingIds -join ', '))"
     # No @() around the call: Invoke-RestMethod emits the JSON array as one object, and @() would make it a one-element array.
-    $failedModules = Invoke-RestMethod -Uri "$platformUrl/api/platform/diagnostics/errors" -SkipCertificateCheck
+    $failedModules = Invoke-RestMethod -Uri "$platformUrl/api/platform/diagnostics/errors" @callOptions
     $failedIds = @($failedModules | Where-Object { $_ } | ForEach-Object { $_.id })
     Assert-Smoke ($failedIds.Count -eq 0) "no module failed to load ($($failedIds -join ', '))"
 

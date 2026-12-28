@@ -192,7 +192,7 @@ Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.
 | `ADMIN_PASSWORD` | applied by non-interactive runs (see [Initial Configuration](#initial-configuration)) |
 | `PLATFORM_SOURCE_PATH`, `MODULE_SOURCE_PATHS` | run from source (see below); empty means Docker |
 | `SKIP_PLATFORM` | `true`: no platform runs at all, in Docker or from source; you run it yourself |
-| `PGSQL_VERSION`, `MYSQL_VERSION`, `MSSQL_VERSION`, `STACK_VERSION`, `MAILPIT_VERSION` | image versions; `STACK_VERSION` is the Elasticsearch and Kibana version |
+| `PGSQL_VERSION`, `MYSQL_VERSION`, `MSSQL_VERSION`, `STACK_VERSION`, `MAILPIT_VERSION` | image versions; `STACK_VERSION` is the Elasticsearch and Kibana version; keep Mailpit at `v1.31.1` or later, since an older one ignores the host name check that protects its messages |
 | `PGSQL_PORT`, `MYSQL_PORT`, `MSSQL_PORT`, `ES_PORT`, `KIBANA_PORT`, `REDIS_PORT`, `MAILPIT_PORT` (web UI), `MAILPIT_SMTP_PORT`, `PLATFORM_PORT`, `FRONTEND_PORT` | published ports; the port of every part in use must be set, because `start.ps1` refuses an empty one (Docker would publish it on a random port) |
 | `ES_MEM_LIMIT` | Elasticsearch memory limit; it sizes the heap itself |
 | `STACK_ROLE` | empty: a standalone stack (own servers, the default); `services`: the servers only; `platform`: a platform that uses a services stack (see [Shared services](#-shared-services)) |
@@ -222,7 +222,7 @@ Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.
 
 The platform sends every notification (registration and e-mail verification, password reset, invitations, order notifications, MFA codes) to [Mailpit](https://github.com/axllent/mailpit), a test mailbox that accepts all messages and never delivers them to real recipients.
 
-- **Web UI:** http://localhost:8025 (`MAILPIT_PORT`). It has no login, so it answers only as `localhost` or `127.0.0.1`, never under another host name.
+- **Web UI:** http://localhost:8025 (`MAILPIT_PORT`). It has no login, so the web UI and the REST API answer only as `localhost` or an IP address. Any other host name gets a 403, `http://mailpit:8025` from another container included.
 - **SMTP:** `mailpit:1025` inside Docker, `localhost:1025` (`MAILPIT_SMTP_PORT`) from your machine. `start.ps1` gives both the Docker platform and a platform run from source the right address (the `Notifications:*` settings). The login and password are placeholders: Mailpit accepts any.
 - **Storage:** the latest 5000 messages are kept in the `<prefix>_mailpitdata` volume and survive `stop.ps1`. A full `remove.ps1` deletes them.
 - **Turning it off or on:** `-skipMailpit` leaves it out, and the platform then uses its own mail settings. A folder installed before Mailpit was added does not get it by itself: after you update the folder with the installer, run `./start.ps1 -skipMailpit:$false`.
