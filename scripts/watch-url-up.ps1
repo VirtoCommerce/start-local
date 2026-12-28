@@ -29,7 +29,6 @@ function Watch-Url-Up {
     )
 
     $printLogAttempt = 3
-    $restartContainerAttempt = 9
     $maxCrashes = 4 # The container restarts after a crash and may recover, for example when the database was not ready yet
     $crashes = 0
 
@@ -68,10 +67,8 @@ function Watch-Url-Up {
                 Write-Host "Current $ContainerId container log is:"
                 $logs | Out-Host
             }
-            if ($attempt % $restartContainerAttempt -eq 0) {
-                Write-Host "`e[31mForce to restart container $ContainerId"
-                docker restart $ContainerId | Out-Host
-            }
+            # Do not restart the container here: it may be running migrations, and MySQL cannot roll back a half-applied one.
+            # After a crash Docker restarts it (restart: unless-stopped).
             if ($maxRepeat -gt $attempt) {
                 Start-Sleep -s $RetrySeconds
             }

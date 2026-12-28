@@ -41,6 +41,7 @@ $projectVolumes = @(
     "virto_mysql_data",
     "virto_mssql_data",
     "virto_cms-content-data",
+    "virto_assets-data",
     "virto_modules-data",
     "virto_esdata01",
     "virto_redisdata",
@@ -76,6 +77,13 @@ if ($LASTEXITCODE -ne 0) {
     # exit 1
 } else {
     Write-Host "... Frontend Docker image removed" -ForegroundColor Green
+}
+
+# update-VC-solution.ps1 keeps the replaced images under these tags for a rollback
+$updateImages = docker images --filter "reference=vc-platform:*update-*" --filter "reference=vc-frontend:*update-*" --format "{{.Repository}}:{{.Tag}}"
+if ($updateImages) {
+    Write-Host "Removing images kept by previous updates..." -ForegroundColor Yellow
+    docker rmi $updateImages
 }
 
 Write-Host "Removing solution folder..." -ForegroundColor Yellow
