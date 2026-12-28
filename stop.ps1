@@ -34,7 +34,7 @@ try {
         # S10: a stale registration (its folder is gone) is reported, then ignored. One whose file can't be read is not
         # proven gone, and its stack may run on these servers: refused, as is a registered stack that runs.
         $stacksError = Get-RegisteredStacksGuardError -Registrations $registrations -Check Running -Override './stop.ps1 -ignoreStacks' -NothingDone 'Nothing was stopped.' `
-            -Consequence "Stopping removes the servers' containers, and those stacks keep running without their database, search index and cache until this stack starts again (the data stays, and the shared network stays while a stack is attached; start puts the servers back on it). Stop each stack first (./stop.ps1 in its folder), or run ./stop.ps1 -ignoreStacks to stop the servers anyway."
+            -Consequence "Stopping removes the servers' containers, and those stacks keep running without their database, search index, cache and test mailbox until this stack starts again (the data stays, and the shared network stays while a stack is attached; start puts the servers back on it). Stop each stack first (./stop.ps1 in its folder), or run ./stop.ps1 -ignoreStacks to stop the servers anyway."
         if ($stacksError) {
             Write-ScriptError $stacksError
             exit 1

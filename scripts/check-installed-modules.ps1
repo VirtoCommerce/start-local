@@ -16,12 +16,13 @@ $ErrorActionPreference = "Stop"
 $systemInfoUrl = "$ApiUrl/api/platform/diagnostics/systeminfo"
 $errorsUrl = "$ApiUrl/api/platform/diagnostics/errors"
 
+$callOptions = Get-PlatformCallOptions
 $requestUrl = $systemInfoUrl
 try {
-    $systemInfo = Invoke-RestMethod $systemInfoUrl -Method Get -Headers @{ Authorization = "Bearer $Token" } -SkipCertificateCheck -MaximumRetryCount 5 -RetryIntervalSec 5
+    $systemInfo = Invoke-RestMethod $systemInfoUrl -Method Get -Headers @{ Authorization = "Bearer $Token" } @callOptions -MaximumRetryCount 5 -RetryIntervalSec 5
     $requestUrl = $errorsUrl
     # Anonymous. The platform gives the error details in the Development environment only, a generic text otherwise.
-    $failedModules = Invoke-RestMethod $errorsUrl -Method Get -SkipCertificateCheck -MaximumRetryCount 5 -RetryIntervalSec 5
+    $failedModules = Invoke-RestMethod $errorsUrl -Method Get @callOptions -MaximumRetryCount 5 -RetryIntervalSec 5
 }
 catch {
     Write-OutputStep "Error: Failed to check modules status at $requestUrl" -Style Error

@@ -159,15 +159,18 @@ function Get-PlatformSettings {
 
     # Without Mailpit the platform keeps its own mail settings (D11).
     if ($features.Mailpit) {
-        $settings['Notifications:Gateway'] = 'Smtp'
-        $settings['Notifications:DefaultSender'] = 'noreply@virtolocal.test'
-        $settings['Notifications:Smtp:SmtpServer'] = if ($hostSide) { 'localhost' } else { 'mailpit' }
-        $settings['Notifications:Smtp:Port'] = if ($hostSide) {
-            Get-EnvSettingValue -EnvValues $EnvValues -Key 'MAILPIT_SMTP_PORT' -Default (Get-PortDefault 'MAILPIT_SMTP_PORT')
+        if ($hostSide) {
+            $smtpServer = 'localhost'
+            $smtpPort = Get-EnvSettingValue -EnvValues $EnvValues -Key 'MAILPIT_SMTP_PORT' -Default (Get-PortDefault 'MAILPIT_SMTP_PORT')
         }
         else {
-            [string](Get-PortEntry -Key 'MAILPIT_SMTP_PORT').ContainerPort
+            $smtpServer = 'mailpit'
+            $smtpPort = [string](Get-PortEntry -Key 'MAILPIT_SMTP_PORT').ContainerPort
         }
+        $settings['Notifications:Gateway'] = 'Smtp'
+        $settings['Notifications:DefaultSender'] = 'noreply@virtolocal.test'
+        $settings['Notifications:Smtp:SmtpServer'] = $smtpServer
+        $settings['Notifications:Smtp:Port'] = $smtpPort
         # Placeholders: the platform always signs in, and Mailpit accepts any login.
         $settings['Notifications:Smtp:Login'] = 'virtolocal'
         $settings['Notifications:Smtp:Password'] = 'virtolocal'

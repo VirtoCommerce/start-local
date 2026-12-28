@@ -17,10 +17,13 @@ else {
     $sdInstallUrl = "$ApiUrl/api/platform/sampledata/import?url=$SampleDataSrc"
 }
 $headers = @{ Authorization = "Bearer $Token" }
+# The call that starts the import may answer slowly, and must not be repeated: it gets more time than the others.
+$installOptions = Get-PlatformCallOptions -TimeoutSeconds 300
+$callOptions = Get-PlatformCallOptions
 
 try {
     # Sent once: it starts an import, so a retry after a slow reply could start a second one.
-    $installResult = Invoke-RestMethod -Uri $sdInstallUrl -ContentType "application/json" -Method Post -Headers $headers -SkipCertificateCheck
+    $installResult = Invoke-RestMethod -Uri $sdInstallUrl -ContentType "application/json" -Method Post -Headers $headers @installOptions
 }
 catch {
     Write-OutputStep "Error: Failed to start sample data installation at $sdInstallUrl" -Style Error
@@ -46,7 +49,7 @@ $maxCycles = 180   # 180 * 3s sleep ≈ 9 minutes
 do {
     Start-Sleep -s 3
     try {
-        $state = Invoke-RestMethod "$sdStateUrl" -Body $NotificationStateJson -Method Post -ContentType "application/json" -Headers $headers -SkipCertificateCheck
+        $state = Invoke-RestMethod "$sdStateUrl" -Body $NotificationStateJson -Method Post -ContentType "application/json" -Headers $headers @callOptions
     }
     catch {
         Write-OutputStep "Error: Failed to query sample data installation state at $sdStateUrl" -Style Error

@@ -267,7 +267,6 @@ Describe 'SourceMode' -Tag 'Unit' {
             Mock Get-DockerDaemonError { $null }
             Mock Get-ComposeVersion { '2.40.3' }
             Mock Get-ProjectPublishedPorts { [int[]]@() }
-            Mock Test-PortInUse { $false }
             Mock Get-PortBindError { }
             Mock Test-FileSharing { $true }
 

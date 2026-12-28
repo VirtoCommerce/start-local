@@ -44,10 +44,10 @@ filter Select-NativeStderr {
 }
 
 function Invoke-NativeWithin {
-    # Runs a native command in the current folder and returns [pscustomobject]@{ ExitCode; Output; ErrorOutput } (the lines
-    # of each stream). Returns $null when it has not ended after -TimeoutSeconds, and is then stopped, or cannot be started:
-    # for a question whose answer the caller can do without. Docker can stop answering while a container restarts
-    # (VCST-7414).
+    # Runs a native command in the current folder and returns [pscustomobject]@{ ExitCode; Output; ErrorOutput; Problem }
+    # (Output and ErrorOutput are the lines of each stream). When it cannot be started, or it and its output have not ended
+    # after -TimeoutSeconds (it is then stopped), Problem says so, ExitCode is $null and there are no lines. For a question
+    # whose answer the caller can do without: Docker can stop answering while a container restarts (VCST-7414).
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -56,7 +56,14 @@ function Invoke-NativeWithin {
         [ValidateRange(1, 3600)][int]$TimeoutSeconds = 20
     )
 
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($Command)
+    $noAnswer = { param($problem) [pscustomobject]@{ ExitCode = $null; Output = [string[]]@(); ErrorOutput = [string[]]@(); Problem = $problem } }
+
+    # By its full path: for a bare name, .NET runs a file from the folder the script was started in before one on PATH.
+    $executable = Get-Command $Command -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+    if (-not $executable) {
+        return & $noAnswer "could not be started: there is no '$Command' on PATH"
+    }
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($executable.Source)
     foreach ($argument in $Arguments) {
         $startInfo.ArgumentList.Add($argument)
     }
@@ -68,26 +75,55 @@ function Invoke-NativeWithin {
         $process = [System.Diagnostics.Process]::Start($startInfo)
     }
     catch [System.ComponentModel.Win32Exception] {
-        return $null
+        return & $noAnswer "could not be started: $($_.Exception.Message)"
     }
     try {
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
         # Read while it runs: a full pipe would block the command.
         $output = $process.StandardOutput.ReadToEndAsync()
         $errorOutput = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            $process.Kill($true)
-            return $null
+        $ended = $process.WaitForExit($TimeoutSeconds * 1000)
+        # The output ends only when every process that inherited it has ended, which can be later (Docker runs its plugins
+        # as processes of their own): the same time limit covers both.
+        $remaining = [int][Math]::Max(0, $TimeoutSeconds * 1000 - $watch.ElapsedMilliseconds)
+        if (-not $ended -or -not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($output, $errorOutput), $remaining)) {
+            try {
+                $process.Kill($true)
+            }
+            catch [System.AggregateException], [System.ComponentModel.Win32Exception] {
+                Write-Verbose "Could not stop all of '$Command': $($_.Exception.Message)"
+            }
+            return & $noAnswer "did not answer within $TimeoutSeconds s"
         }
         $toLines = { param($text) , [string[]]@($text -split '\r?\n' | Where-Object { $_ }) }
         [pscustomobject]@{
             ExitCode    = $process.ExitCode
             Output      = & $toLines $output.GetAwaiter().GetResult()
             ErrorOutput = & $toLines $errorOutput.GetAwaiter().GetResult()
+            Problem     = $null
         }
     }
     finally {
         $process.Dispose()
     }
+}
+
+function Get-NativeProblem {
+    # Why a result of Invoke-NativeWithin holds no answer, as "'<Description>' <reason>"; $null when the command succeeded.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Description,
+        [Parameter(Mandatory, Position = 1)][pscustomobject]$Result
+    )
+
+    if ($Result.Problem) {
+        return "'$Description' $($Result.Problem)"
+    }
+    if ($Result.ExitCode -ne 0) {
+        return "'$Description' failed: $(ConvertTo-NativeMessage $Result.ErrorOutput "exit code $($Result.ExitCode)")"
+    }
+    $null
 }
 
 function ConvertTo-CommandLine {

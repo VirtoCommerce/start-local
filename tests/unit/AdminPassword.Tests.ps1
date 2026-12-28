@@ -1,5 +1,11 @@
 BeforeAll {
     . "$PSScriptRoot/../../scripts/_init.ps1"
+
+    # What Get-ServiceRestartCount returns: a count, or the reason there is none.
+    function script:New-RestartCount {
+        param([AllowNull()][object]$RestartCount, [string]$Problem)
+        [pscustomobject]@{ RestartCount = $RestartCount; Problem = $Problem }
+    }
 }
 
 Describe 'AdminPassword' -Tag 'Unit' {
@@ -179,11 +185,84 @@ Describe 'AdminPassword' -Tag 'Unit' {
             $script:restarts = 0
             $script:logCalls = 0
 
-            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -OnFailureLog { $script:logCalls++ } -GetRestartCount { ($script:restarts++) } | Should -BeFalse
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -OnFailureLog { $script:logCalls++ } -GetRestartCount { New-RestartCount ($script:restarts++) } | Should -BeFalse
 
             Should -Invoke Invoke-WebRequest -Times 4 -Exactly
             # On the third failed check, as always, and on giving up.
             $script:logCalls | Should -Be 2
+        }
+
+        It 'shows the log once when it gives up on a check that shows the log anyway' {
+            Mock Invoke-WebRequest { throw 'connection refused' }
+            # The count when the wait starts, then one per failed check: the fourth new restart is on the sixth check.
+            $script:counts = [System.Collections.Generic.Queue[int]]::new([int[]]@(0, 0, 0, 1, 2, 3, 4))
+            $script:logCalls = 0
+
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -OnFailureLog { $script:logCalls++ } -GetRestartCount { New-RestartCount $script:counts.Dequeue() } | Should -BeFalse
+
+            Should -Invoke Invoke-WebRequest -Times 6 -Exactly
+            # On the third and on the sixth check.
+            $script:logCalls | Should -Be 2
+        }
+
+        It 'says once that it cannot see crashes, with the reason' {
+            Mock Invoke-WebRequest { throw 'connection refused' }
+
+            $script:printed = [System.Collections.Generic.List[string]]::new()
+            Mock Write-Host { $script:printed.Add("$Object") }
+
+            $null = Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 1 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { New-RestartCount $null "'docker compose ps' failed: permission denied" }
+
+            @($script:printed | Where-Object { $_ -like '*permission denied*' }) | Should -HaveCount 1
+            $script:printed -join "`n" | Should -BeLike '*cannot see whether*keeps crashing*permission denied*'
+        }
+
+        It 'ends at the time limit when requests hang, and gives the last one only the time that is left' {
+            $script:clock = 0
+            Mock Get-Date { [datetime]::UnixEpoch.AddSeconds($script:clock) }
+            Mock Start-Sleep { $script:clock += $Seconds + $Milliseconds / 1000 }
+            Mock Invoke-WebRequest { $script:clock += $ConnectionTimeoutSeconds; throw 'timed out' }
+
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 1 -RetrySeconds 15 -WaitSeconds 0 -RequestTimeoutSeconds 30 | Should -BeFalse
+
+            # 0 to 30 s, a pause to 45 s, and the 15 s left.
+            Should -Invoke Invoke-WebRequest -Times 2 -Exactly
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $ConnectionTimeoutSeconds -eq 15 -and $OperationTimeoutSeconds -eq 15 }
+            $script:clock | Should -Be 60
+        }
+
+        It 'checks at least once, even when the first wait takes all the time' {
+            $script:clock = 0
+            Mock Get-Date { [datetime]::UnixEpoch.AddSeconds($script:clock) }
+            Mock Start-Sleep { $script:clock += $Seconds + $Milliseconds / 1000 }
+            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200 } }
+
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 1 -RetrySeconds 15 -WaitSeconds 90 | Should -BeTrue
+        }
+
+        It 'never asks a proxy' {
+            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200 } }
+
+            Watch-Url-Up -ApiUrl 'http://127.0.0.1:8090' -WaitSeconds 0 | Should -BeTrue
+
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $NoProxy }
+        }
+
+        It 'shows -DisplayUrl, not the address it calls, when <Case>' -ForEach @(
+            @{ Case = 'the platform answers'; Reply = { [pscustomobject]@{ StatusCode = 200 } }; Crashes = $false }
+            @{ Case = 'the platform never answers'; Reply = { throw 'connection refused' }; Crashes = $false }
+            @{ Case = 'the container keeps crashing'; Reply = { throw 'connection refused' }; Crashes = $true }
+        ) {
+            Mock Invoke-WebRequest $Reply
+            # The context's mock of Write-Host would hide the messages.
+            $script:printed = [System.Collections.Generic.List[string]]::new()
+            Mock Write-Host { $script:printed.Add("$Object") }
+            $script:restarts = 0
+
+            $null = Watch-Url-Up -ApiUrl 'http://127.0.0.1:8090' -DisplayUrl 'http://localhost:8090' -TimeoutMinutes 2 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { New-RestartCount $(if ($Crashes) { ($script:restarts++) } else { 0 }) }
+
+            $script:printed -join "`n" | Should -BeLike '*http://localhost:8090*http://localhost:8090*'
+            $script:printed -join "`n" | Should -Not -BeLike '*127.0.0.1*'
         }
 
         It 'keeps waiting for a container that restarted before, or a few times, and then answers' {
@@ -196,7 +275,7 @@ Describe 'AdminPassword' -Tag 'Unit' {
             # The count when the wait starts, then one per failed check: nine earlier restarts, three more, then steady.
             $script:counts = [System.Collections.Generic.Queue[int]]::new([int[]]@(9, 10, 10, 11, 12, 12, 12, 12))
 
-            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { $script:counts.Dequeue() } | Should -BeTrue
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { New-RestartCount $script:counts.Dequeue() } | Should -BeTrue
         }
 
         It 'counts the restarts it can see when some counts are unknown: <Case>' -ForEach @(
@@ -206,7 +285,7 @@ Describe 'AdminPassword' -Tag 'Unit' {
             Mock Invoke-WebRequest { throw 'connection refused' }
             $script:counts = [System.Collections.Generic.Queue[object]]::new([object[]]$Counts)
 
-            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { $script:counts.Dequeue() } | Should -BeFalse
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { New-RestartCount $script:counts.Dequeue() } | Should -BeFalse
 
             Should -Invoke Invoke-WebRequest -Times 5 -Exactly
         }
@@ -214,7 +293,7 @@ Describe 'AdminPassword' -Tag 'Unit' {
         It 'waits as before when Docker cannot tell the restart count' {
             Mock Invoke-WebRequest { throw 'connection refused' }
 
-            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 2 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { $null } | Should -BeFalse
+            Watch-Url-Up -ApiUrl 'http://localhost:8090' -TimeoutMinutes 2 -RetrySeconds 15 -WaitSeconds 0 -GetRestartCount { New-RestartCount $null 'no answer' } | Should -BeFalse
 
             Should -Invoke Invoke-WebRequest -Times 8 -Exactly
         }

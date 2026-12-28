@@ -350,21 +350,24 @@ try {
     $platformReady = $false
     # A services stack has no platform ('none'), and a skipped one is the user's.
     if ($platformMode -in 'docker', 'source') {
-        $platformLogTail = if ($platformMode -eq 'source') {
-            { foreach ($logFile in $sourceLogFiles) { Get-Content -LiteralPath $logFile -Tail 50 -ErrorAction Ignore } }
+        if ($platformMode -eq 'source') {
+            $platformLog = $sourceLogFiles -join ', '
+            $platformLogTail = { foreach ($logFile in $sourceLogFiles) { Get-Content -LiteralPath $logFile -Tail 50 -ErrorAction Ignore } }
+            # No container to count restarts of.
+            $restartCounter = $null
         }
         else {
-            { Get-ServiceLogTail vc-platform-web }
+            $platformLog = 'docker compose logs vc-platform-web'
+            $platformLogTail = { Get-ServiceLogTail vc-platform-web }
+            $restartCounter = { Get-ServiceRestartCount vc-platform-web }
         }
-        # A platform run from source has no container to count restarts of.
-        $restartCounter = if ($platformMode -eq 'docker') { { Get-ServiceRestartCount vc-platform-web } }
         # Every call to the platform uses this address, which is on this machine whatever the role (S19).
         $probeUrl = Get-ProbeUrl -Url $platformUrl -EnvValues $stackValues
         Open-OutputGroup 'Waiting for the platform'
-        $platformReady = Watch-Url-Up -ApiUrl $probeUrl -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 15 -OnFailureLog $platformLogTail -GetRestartCount $restartCounter
+        $platformReady = Watch-Url-Up -ApiUrl $probeUrl -DisplayUrl $platformUrl -TimeoutMinutes 15 -RetrySeconds 15 -WaitSeconds 15 -OnFailureLog $platformLogTail -GetRestartCount $restartCounter
         Close-OutputGroup -Failed:(-not $platformReady)
         if (-not $platformReady) {
-            Write-Warning "The platform at $platformUrl did not become ready, so the modules check, the sample data and the admin password are skipped. The services keep running; see the platform log."
+            Write-Warning "The platform at $platformUrl did not become ready, so the modules check, the sample data and the admin password are skipped. The services keep running; see the platform log: $platformLog"
             $failures.Add('the platform did not become ready')
         }
     }

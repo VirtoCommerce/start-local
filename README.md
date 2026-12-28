@@ -222,7 +222,7 @@ Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.
 
 The platform sends every notification (registration and e-mail verification, password reset, invitations, order notifications, MFA codes) to [Mailpit](https://github.com/axllent/mailpit), a test mailbox that accepts all messages and never delivers them to real recipients.
 
-- **Web UI:** http://localhost:8025 (`MAILPIT_PORT`).
+- **Web UI:** http://localhost:8025 (`MAILPIT_PORT`). It has no login, so it answers only as `localhost` or `127.0.0.1`, never under another host name.
 - **SMTP:** `mailpit:1025` inside Docker, `localhost:1025` (`MAILPIT_SMTP_PORT`) from your machine. `start.ps1` gives both the Docker platform and a platform run from source the right address (the `Notifications:*` settings). The login and password are placeholders: Mailpit accepts any.
 - **Storage:** the latest 5000 messages are kept in the `<prefix>_mailpitdata` volume and survive `stop.ps1`. A full `remove.ps1` deletes them.
 - **Turning it off or on:** `-skipMailpit` leaves it out, and the platform then uses its own mail settings. A folder installed before Mailpit was added does not get it by itself: after you update the folder with the installer, run `./start.ps1 -skipMailpit:$false`.
@@ -460,7 +460,7 @@ On the services stack, the guards name the registered stacks, and `-ignoreStacks
 
 | Command in the services folder | Refuses while | `-ignoreStacks` |
 |---|---|---|
-| `./stop.ps1` | a registered stack's containers are running | stops the servers anyway: those stacks keep running without their database, search index and cache until `./start.ps1` runs here again (their data stays) |
+| `./stop.ps1` | a registered stack's containers are running | stops the servers anyway: those stacks keep running without their database, search index, cache and test mailbox until `./start.ps1` runs here again (their data stays) |
 | `./remove.ps1 -keepData` | a registered stack's containers are running (like `stop`); registered stacks alone do not stop it | removes the servers' containers anyway. `.env`, `stacks/` and any platform folder inside the services folder are kept |
 | `./remove.ps1` (full) | the registry lists any stack, running or not: a stopped stack's database still lives on these servers | removes the services stack, with every database on it. Any platform folder inside the services folder is kept; its own `./remove.ps1` then warns that its data went with the services stack, and removes it |
 

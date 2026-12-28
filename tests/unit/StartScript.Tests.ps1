@@ -308,6 +308,15 @@ Describe 'start.ps1' -Tag 'Unit' {
             }
         }
 
+        It 'calls the platform without a proxy, and with a time limit: 30 seconds, 5 minutes for the call that starts the sample data' {
+            $run = Invoke-StartScript (New-TestSolutionFolder) -InstallSampleData
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { -not $NoProxy }
+            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { "$Uri" -like '*/sampledata/autoinstall' -and $ConnectionTimeoutSeconds -eq 300 -and $OperationTimeoutSeconds -eq 300 }
+            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { "$Uri" -notlike '*/sampledata/autoinstall' -and ($ConnectionTimeoutSeconds -ne 30 -or $OperationTimeoutSeconds -ne 30) }
+        }
+
         It 'warns, skips the platform checks and exits 1 when the platform does not become ready' {
             $folder = New-TestSolutionFolder
             Mock Watch-Url-Up { $false }
@@ -316,7 +325,7 @@ Describe 'start.ps1' -Tag 'Unit' {
 
             $run.ExitCode | Should -Be 1
             $run.Output | Should -BeLike '*The non-interactive run failed:*'
-            $run.Output | Should -BeLike '*did not become ready*'
+            $run.Output | Should -BeLike '*did not become ready*see the platform log: docker compose logs vc-platform-web*'
             Should -Invoke Get-AuthToken -Times 0
             Should -Invoke Invoke-RestMethod -Times 0
         }
@@ -450,6 +459,16 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.ExitCode | Should -Be 0 -Because $run.Output
             $run.Output | Should -BeLike '*┌ Checking installed modules*Modules installed: 1*└ Completed*'
         }
+
+        It 'counts no container restarts, and names its log files when it does not become ready' {
+            $folder = New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml' -Values @{ PLATFORM_SOURCE_PATH = (New-PrebuiltPlatformFolder) }
+            Mock Watch-Url-Up { $false }
+
+            $run = Invoke-StartScript $folder
+
+            $run.Output | Should -BeLike '*did not become ready*see the platform log: *platform*.log*'
+            Should -Invoke Watch-Url-Up -Times 1 -Exactly -ParameterFilter { -not $GetRestartCount }
+        }
     }
 
     Context 'SKIP_PLATFORM=true' {
@@ -556,7 +575,7 @@ Describe 'start.ps1 in a platform stack' -Tag 'Unit' {
         $registrations[0].project | Should -BeExactly 'tenant'
         $registrations[0].folder | Should -BeExactly $stacks.PlatformFolder
         $run.Output | Should -BeLike '*Platform       https://tenant.dev.internal:8091*'
-        Should -Invoke Watch-Url-Up -Times 1 -Exactly -ParameterFilter { $ApiUrl -ceq 'https://127.0.0.1:8091' -and $GetRestartCount }
+        Should -Invoke Watch-Url-Up -Times 1 -Exactly -ParameterFilter { $ApiUrl -ceq 'https://127.0.0.1:8091' -and $DisplayUrl -ceq 'https://localhost:8091' -and $GetRestartCount }
         Should -Invoke Test-DevCertificateCoversHostname -Times 1 -Exactly -ParameterFilter { $Hostname -ceq 'tenant.dev.internal' -and $CertificatePath -ceq (Join-Path $stacks.PlatformFolder 'backend/certs/localhost.pem') }
     }
 
@@ -1016,7 +1035,7 @@ Describe 'stop.ps1 in a stack role' -Tag 'Unit' {
             $run = Invoke-StopScript $stacks.ServicesFolder
 
             $run.ExitCode | Should -Be 1
-            $run.Output | Should -BeLike "*tenant ($tenantFolder)*-ignoreStacks*"
+            $run.Output | Should -BeLike "*tenant ($tenantFolder)*without their database, search index, cache and test mailbox*-ignoreStacks*"
             @($global:StartScriptCalls) | Should -HaveCount 0
             Should -Invoke Get-RunningStackProjects -Times 1 -Exactly -ParameterFilter { @($Registrations | ForEach-Object { $_.project }) -ccontains 'tenant' }
         }

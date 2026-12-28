@@ -30,7 +30,6 @@ Describe 'Errors that keep their cause' -Tag 'Unit' {
             Mock Test-DockerCommand { $true }
             Mock Get-DockerDaemonError { $null }
             Mock Get-ProjectPublishedPorts { [int[]]@() }
-            Mock Test-PortInUse { $false }
             Mock Get-PortBindError { }
             $values = [ordered]@{ COMPOSE_FILE = 'docker-compose.yml;docker-compose/postgres.yml;docker-compose/platform.yml'; RELEASE_CHANNEL = 'stable'; PGSQL_PORT = '5432'; PLATFORM_PORT = '8090' }
 

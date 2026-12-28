@@ -180,34 +180,43 @@ Describe 'The container of a service' -Tag 'Unit' {
             Mock Invoke-NativeWithin { [pscustomobject]@{ ExitCode = 0; Output = @('abc123'); ErrorOutput = @('a warning') } } -ParameterFilter { $Arguments[0] -ceq 'compose' }
             Mock Invoke-NativeWithin { [pscustomobject]@{ ExitCode = 0; Output = @('4'); ErrorOutput = @() } } -ParameterFilter { $Arguments[0] -ceq 'inspect' }
 
-            Get-ServiceRestartCount 'vc-platform-web' | Should -Be 4
+            $restarts = Get-ServiceRestartCount 'vc-platform-web'
+
+            $restarts.RestartCount | Should -Be 4
+            $restarts.Problem | Should -BeNullOrEmpty
 
             Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'compose ps --all --quiet vc-platform-web' }
             Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'inspect --format {{.RestartCount}} abc123' }
         }
 
-        It 'is nothing when <Case>' -ForEach @(
-            @{ Case = 'Docker does not answer in time'; Reply = { $null } }
-            @{ Case = 'Compose fails'; Reply = { [pscustomobject]@{ ExitCode = 1; Output = @(); ErrorOutput = @('no') } } }
-            @{ Case = 'there is no container'; Reply = { [pscustomobject]@{ ExitCode = 0; Output = @(); ErrorOutput = @() } } }
+        It 'has no count, and the reason, when <Case>' -ForEach @(
+            @{ Case = 'Docker does not answer in time'; Reply = { [pscustomobject]@{ ExitCode = $null; Output = @(); ErrorOutput = @(); Problem = 'did not answer within 20 s' } }; Expected = "'docker compose ps' did not answer within 20 s" }
+            @{ Case = 'Docker cannot be started'; Reply = { [pscustomobject]@{ ExitCode = $null; Output = @(); ErrorOutput = @(); Problem = 'could not be started: no such file' } }; Expected = "'docker compose ps' could not be started: no such file" }
+            @{ Case = 'Compose fails'; Reply = { [pscustomobject]@{ ExitCode = 1; Output = @(); ErrorOutput = @('permission denied') } }; Expected = "'docker compose ps' failed: permission denied" }
+            @{ Case = 'there is no container'; Reply = { [pscustomobject]@{ ExitCode = 0; Output = @(); ErrorOutput = @() } }; Expected = 'vc-platform-web has no container' }
         ) {
             Mock Invoke-NativeWithin $Reply
 
-            Get-ServiceRestartCount 'vc-platform-web' | Should -BeNullOrEmpty
+            $restarts = Get-ServiceRestartCount 'vc-platform-web'
+
+            $restarts.RestartCount | Should -BeNullOrEmpty
+            $restarts.Problem | Should -BeExactly $Expected
         }
     }
 
     Context 'Get-ServiceRestartCount, when docker inspect gives no count' {
-        It 'is nothing, not 0, when <Case>' -ForEach @(
-            @{ Case = 'inspect does not answer in time'; Reply = { $null } }
-            @{ Case = 'inspect fails'; Reply = { [pscustomobject]@{ ExitCode = 1; Output = @(); ErrorOutput = @('no') } } }
-            @{ Case = 'inspect prints no number'; Reply = { [pscustomobject]@{ ExitCode = 0; Output = @('<no value>'); ErrorOutput = @() } } }
+        It 'has no count, not 0, and the reason, when <Case>' -ForEach @(
+            @{ Case = 'inspect does not answer in time'; Reply = { [pscustomobject]@{ ExitCode = $null; Output = @(); ErrorOutput = @(); Problem = 'did not answer within 20 s' } }; Expected = "'docker inspect' did not answer within 20 s" }
+            @{ Case = 'inspect fails'; Reply = { [pscustomobject]@{ ExitCode = 1; Output = @(); ErrorOutput = @('no such object') } }; Expected = "'docker inspect' failed: no such object" }
+            @{ Case = 'inspect prints no number'; Reply = { [pscustomobject]@{ ExitCode = 0; Output = @('<no value>'); ErrorOutput = @() } }; Expected = "'docker inspect' gave no restart count" }
         ) {
             Mock Invoke-NativeWithin { [pscustomobject]@{ ExitCode = 0; Output = @('abc123'); ErrorOutput = @() } } -ParameterFilter { $Arguments[0] -ceq 'compose' }
             Mock Invoke-NativeWithin $Reply -ParameterFilter { $Arguments[0] -ceq 'inspect' }
 
-            Get-ServiceRestartCount 'vc-platform-web' | Should -BeNullOrEmpty
+            $restarts = Get-ServiceRestartCount 'vc-platform-web'
 
+            $null -eq $restarts.RestartCount | Should -BeTrue
+            $restarts.Problem | Should -BeExactly $Expected
             Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { $Arguments[0] -ceq 'inspect' }
         }
     }
@@ -221,10 +230,10 @@ Describe 'The container of a service' -Tag 'Unit' {
             Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'compose logs --tail 50 vc-platform-web' }
         }
 
-        It 'says so when Docker does not answer in time' {
-            Mock Invoke-NativeWithin { }
+        It 'says why there is no log: <Problem>' -ForEach @(@{ Problem = 'did not answer within 20 s' }, @{ Problem = 'could not be started: no such file' }) {
+            Mock Invoke-NativeWithin { [pscustomobject]@{ ExitCode = $null; Output = @(); ErrorOutput = @(); Problem = $Problem } }
 
-            Get-ServiceLogTail 'vc-platform-web' | Should -BeLike '*docker compose logs*did not answer*'
+            Get-ServiceLogTail 'vc-platform-web' | Should -BeExactly "'docker compose logs vc-platform-web' $Problem"
         }
     }
 }

@@ -46,6 +46,14 @@ Describe 'API replies' -Tag 'Unit' {
             Should -Invoke Invoke-WebRequest -Times 0 -ParameterFilter { -not $SkipCertificateCheck }
         }
 
+        It 'signs in without a proxy, and waits 30 seconds at most' {
+            Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = $script:TokenReply } }
+
+            $null = Get-AuthToken 'http://127.0.0.1:8090/connect/token' 'admin' 'store'
+
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $NoProxy -and $ConnectionTimeoutSeconds -eq 30 -and $OperationTimeoutSeconds -eq 30 }
+        }
+
         It 'returns null for a refused password (Invoke-WebRequest throws on the 400 invalid_grant reply)' {
             Mock Invoke-WebRequest { throw (New-BadRequestError) }
 

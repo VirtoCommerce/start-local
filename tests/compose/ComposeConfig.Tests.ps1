@@ -441,6 +441,8 @@ Describe 'Compose: Mailpit' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             # The platform always signs in, over plain SMTP: without these two, no e-mail arrives.
             $mailpit.environment.MP_SMTP_AUTH_ACCEPT_ANY | Should -BeExactly 'true'
             $mailpit.environment.MP_SMTP_AUTH_ALLOW_INSECURE | Should -BeExactly 'true'
+            # Without it, a web page could read the messages through DNS rebinding.
+            $mailpit.environment.MP_ALLOWED_HOSTS | Should -BeExactly 'localhost'
         }
         finally {
             Remove-Item -LiteralPath (Split-Path $folder -Parent) -Recurse -Force -ErrorAction SilentlyContinue

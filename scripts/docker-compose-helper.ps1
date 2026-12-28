@@ -50,27 +50,34 @@ function Invoke-DockerCompose {
 
 function Get-ServiceRestartCount {
     # How often Docker has restarted the service's container because it ended (its restart policy), counted from the
-    # container's last start by hand. $null when Docker cannot tell or does not answer in time. Run it in the solution folder.
+    # container's last start by hand, as [pscustomobject]@{ RestartCount; Problem }. When Docker cannot tell, RestartCount is
+    # $null and Problem is the reason. Run it in the solution folder.
     [CmdletBinding()]
-    [OutputType([int])]
+    [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory, Position = 0)][string]$Service
     )
 
     $listed = Invoke-NativeWithin docker 'compose', 'ps', '--all', '--quiet', $Service
-    if (-not $listed -or $listed.ExitCode -ne 0 -or $listed.Output.Count -eq 0) {
-        return $null
+    $problem = Get-NativeProblem 'docker compose ps' $listed
+    if (-not $problem -and $listed.Output.Count -eq 0) {
+        $problem = "$Service has no container"
     }
+    if ($problem) {
+        return [pscustomobject]@{ RestartCount = $null; Problem = $problem }
+    }
+
     $inspected = Invoke-NativeWithin docker 'inspect', '--format', '{{.RestartCount}}', $listed.Output[0]
+    $problem = Get-NativeProblem 'docker inspect' $inspected
     $count = 0
-    if (-not $inspected -or $inspected.ExitCode -ne 0 -or -not [int]::TryParse("$($inspected.Output)", [ref]$count)) {
-        return $null
+    if (-not $problem -and -not [int]::TryParse("$($inspected.Output)", [ref]$count)) {
+        $problem = "'docker inspect' gave no restart count"
     }
-    $count
+    [pscustomobject]@{ RestartCount = $(if (-not $problem) { $count }); Problem = $problem }
 }
 
 function Get-ServiceLogTail {
-    # The last lines of the service's log, or one line that says Docker did not answer. Run it in the solution folder.
+    # The last lines of the service's log, or one line that says why Docker gave no answer. Run it in the solution folder.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
@@ -78,8 +85,8 @@ function Get-ServiceLogTail {
     )
 
     $log = Invoke-NativeWithin docker 'compose', 'logs', '--tail', '50', $Service
-    if (-not $log) {
-        return "'docker compose logs $Service' did not answer in time."
+    if ($log.Problem) {
+        return "'docker compose logs $Service' $($log.Problem)"
     }
     @($log.Output) + @($log.ErrorOutput)
 }

@@ -63,7 +63,7 @@ try {
             @{
                 Check       = 'Running'
                 Override    = './remove.ps1 -keepData -ignoreStacks'
-                Consequence = "Removing the containers takes the servers away from them, and those stacks keep running without their database, search index and cache until this stack starts again (the data stays). Stop each stack first (./stop.ps1 in its folder), or run ./remove.ps1 -keepData -ignoreStacks to remove the servers' containers anyway."
+                Consequence = "Removing the containers takes the servers away from them, and those stacks keep running without their database, search index, cache and test mailbox until this stack starts again (the data stays). Stop each stack first (./stop.ps1 in its folder), or run ./remove.ps1 -keepData -ignoreStacks to remove the servers' containers anyway."
             }
         }
         else {

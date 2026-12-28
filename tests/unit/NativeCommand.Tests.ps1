@@ -88,17 +88,50 @@ Describe 'Invoke-NativeWithin' -Tag 'Unit' {
         $result.ExitCode | Should -Be 3
         $result.Output | Should -Be @((Get-Item -LiteralPath $TestDrive).FullName)
         $result.ErrorOutput | Should -Be @('why')
+        $result.Problem | Should -BeNullOrEmpty
     }
 
-    It 'stops a command that does not end in time, and returns nothing' {
+    It 'stops a command that does not end in time, and says so' {
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
 
-        Invoke-NativeWithin pwsh '-NoProfile', '-Command', 'Start-Sleep -Seconds 60' -TimeoutSeconds 1 | Should -BeNullOrEmpty
+        $result = Invoke-NativeWithin pwsh '-NoProfile', '-Command', 'Start-Sleep -Seconds 60' -TimeoutSeconds 1
 
         $watch.Elapsed.TotalSeconds | Should -BeLessThan 30
+        $result.Problem | Should -BeExactly 'did not answer within 1 s'
+        $result.ExitCode | Should -BeNullOrEmpty
     }
 
-    It 'returns nothing for a command that cannot be started' {
-        Invoke-NativeWithin 'no-such-command-start-local' '--version' | Should -BeNullOrEmpty
+    It 'keeps the time limit when the command ends but a process it started holds the output open' -Skip:$IsWindows {
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+
+        $result = Invoke-NativeWithin sh '-c', 'sleep 15 & echo hi' -TimeoutSeconds 1
+
+        $watch.Elapsed.TotalSeconds | Should -BeLessThan 10
+        $result.Problem | Should -BeExactly 'did not answer within 1 s'
+    }
+
+    It 'gives the reason a command cannot be started' {
+        $result = Invoke-NativeWithin 'no-such-command-start-local' '--version'
+
+        $result.Problem | Should -BeLike 'could not be started: *no-such-command-start-local*'
+        $result.ExitCode | Should -BeNullOrEmpty
+    }
+
+    # .NET looks in the current directory of the process before PATH, on every system.
+    It 'does not run a file of that name from the folder the script was started in' -Skip:$IsWindows {
+        $planted = Join-Path $TestDrive 'planted-command-start-local'
+        Set-Content -LiteralPath $planted -Value "#!/bin/sh`necho planted"
+        chmod +x $planted
+        $previous = [System.Environment]::CurrentDirectory
+        [System.Environment]::CurrentDirectory = (Get-Item -LiteralPath $TestDrive).FullName
+        try {
+            $result = Invoke-NativeWithin 'planted-command-start-local' '--version'
+        }
+        finally {
+            [System.Environment]::CurrentDirectory = $previous
+        }
+
+        $result.Output | Should -BeNullOrEmpty
+        $result.Problem | Should -BeLike 'could not be started: *'
     }
 }

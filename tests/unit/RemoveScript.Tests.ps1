@@ -716,7 +716,7 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
             $run = Invoke-RoleRemove $stacks.ServicesFolder @('keepData')
 
             Assert-NothingRemoved $run $stacks.Root $before
-            $run.Output | Should -BeLike "*run on this services stack's servers: tenant ($($stacks.PlatformFolder))*./stop.ps1*-keepData -ignoreStacks*"
+            $run.Output | Should -BeLike "*run on this services stack's servers: tenant ($($stacks.PlatformFolder))*without their database, search index, cache and test mailbox*./stop.ps1*-keepData -ignoreStacks*"
         }
 
         It '-keepData -ignoreStacks removes the containers although a registered stack runs, and asks Docker nothing' {

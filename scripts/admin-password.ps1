@@ -48,8 +48,9 @@ function Set-AdminPassword {
 
     $resetUrl = "$ApiUrl/api/platform/security/users/admin/resetpassword"
     $resetBody = @{ newPassword = $NewPassword; forcePasswordChangeOnNextSignIn = $false } | ConvertTo-Json
+    $callOptions = Get-PlatformCallOptions
     try {
-        $result = Invoke-RestMethod -Uri $resetUrl -Method Post -ContentType 'application/json' -Body $resetBody -Headers @{ Authorization = "Bearer $Token" } -SkipCertificateCheck
+        $result = Invoke-RestMethod -Uri $resetUrl -Method Post -ContentType 'application/json' -Body $resetBody -Headers @{ Authorization = "Bearer $Token" } @callOptions
     }
     catch {
         Write-Warning "Failed to reset the admin password at ${resetUrl}: $($_.Exception.Message)"

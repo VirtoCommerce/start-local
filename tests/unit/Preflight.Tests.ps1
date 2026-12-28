@@ -128,24 +128,8 @@ Describe 'Preflight' -Tag 'Unit' {
         }
     }
 
-    Context 'Test-PortInUse' {
-        It 'sees a listener on the port, and a free port as free' {
-            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-            $listener.Start()
-            try {
-                $busyPort = $listener.LocalEndpoint.Port
-                Test-PortInUse -Port $busyPort | Should -BeTrue
-            }
-            finally {
-                $listener.Stop()
-            }
-            Test-PortInUse -Port $busyPort | Should -BeFalse
-        }
-    }
-
-    # The ports the listener list does not show (VCST-7414). Only Windows has them, so the function binds nothing elsewhere.
     Context 'Get-PortBindError' {
-        It 'is AddressAlreadyInUse for a port in use, and nothing for a free one' -Skip:(-not $IsWindows) {
+        It 'is AddressAlreadyInUse for a port in use, and nothing for a free one' {
             $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
             $listener.Start()
             try {
@@ -158,8 +142,9 @@ Describe 'Preflight' -Tag 'Unit' {
             Get-PortBindError -Port $busyPort | Should -BeNullOrEmpty
         }
 
+        # Only Windows has ports that the listener list does not show (VCST-7414).
         It 'binds nothing on another system, where a port below 1024 is refused to a user but not to Docker' -Skip:$IsWindows {
-            Get-PortBindError -Port 80 | Should -BeNullOrEmpty
+            Get-PortBindError -Port 80 | Should -Not -Be 'AccessDenied'
         }
     }
 
@@ -554,7 +539,6 @@ Describe 'Preflight' -Tag 'Unit' {
             Mock Get-DockerDaemonError { $null }
             Mock Get-ComposeVersion { '2.40.3' }
             Mock Get-ProjectPublishedPorts { [int[]]@() }
-            Mock Test-PortInUse { $false }
             Mock Get-PortBindError { }
         }
 
@@ -691,16 +675,6 @@ Describe 'Preflight' -Tag 'Unit' {
         }
 
         It 'reports a busy port with its .env key' {
-            Mock Test-PortInUse { $Port -eq 8090 }
-
-            $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true
-
-            @($errors).Count | Should -Be 1
-            $errors[0] | Should -Match '8090'
-            $errors[0] | Should -Match 'PLATFORM_PORT'
-        }
-
-        It 'reports a port that only binding it finds taken (Docker Desktop holds it), as a busy one' {
             Mock Get-PortBindError { if ($Port -eq 8090) { 'AddressAlreadyInUse' } }
 
             $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true
@@ -720,7 +694,7 @@ Describe 'Preflight' -Tag 'Unit' {
 
         It 'does not flag the ports the stack publishes itself (a re-run on a running stack)' {
             Mock Get-ProjectPublishedPorts { [int[]]@(5432, 8090) }
-            Mock Test-PortInUse { $Port -in 5432, 8090 }
+            Mock Get-PortBindError { if ($Port -in 5432, 8090) { 'AddressAlreadyInUse' } }
 
             $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $false
 
@@ -729,7 +703,7 @@ Describe 'Preflight' -Tag 'Unit' {
 
         It 'reports Compose''s own error, not busy ports, when Compose cannot read the project' {
             Mock Get-ProjectPublishedPorts { throw [System.InvalidOperationException]::new("'docker compose ps' failed: required variable DB_PASSWORD is missing a value") }
-            Mock Test-PortInUse { $Port -in 5432, 8090 }
+            Mock Get-PortBindError { if ($Port -in 5432, 8090) { 'AddressAlreadyInUse' } }
 
             $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true
 
@@ -740,9 +714,9 @@ Describe 'Preflight' -Tag 'Unit' {
         It 'checks only the ports of the listed services' {
             Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true | Out-Null
 
-            Should -Invoke Test-PortInUse -Times 1 -ParameterFilter { $Port -eq 5432 }
-            Should -Invoke Test-PortInUse -Times 1 -ParameterFilter { $Port -eq 8090 }
-            Should -Invoke Test-PortInUse -Times 0 -ParameterFilter { $Port -eq 6379 }
+            Should -Invoke Get-PortBindError -Times 1 -ParameterFilter { $Port -eq 5432 }
+            Should -Invoke Get-PortBindError -Times 1 -ParameterFilter { $Port -eq 8090 }
+            Should -Invoke Get-PortBindError -Times 0 -ParameterFilter { $Port -eq 6379 }
         }
 
         It 'names the required .env keys that are empty in a non-interactive run (start needs COMPOSE_FILE only)' {
@@ -773,7 +747,6 @@ Describe 'Preflight' -Tag 'Unit' {
         BeforeEach {
             # Neither the version nor the daemon check is mocked: both run the real docker file.
             Mock Get-ProjectPublishedPorts { [int[]]@() }
-            Mock Test-PortInUse { $false }
             Mock Get-PortBindError { }
         }
 
@@ -838,7 +811,6 @@ Describe 'Preflight' -Tag 'Unit' {
             Mock Get-DockerDaemonError { $null }
             Mock Get-ComposeVersion { '2.40.3' }
             Mock Get-ProjectPublishedPorts { [int[]]@() }
-            Mock Test-PortInUse { $false }
             Mock Get-PortBindError { }
             Mock Get-StackPreflightErrors { [string[]]@() }
             Mock Get-MissingSolutionImages { [string[]]@() }
@@ -888,8 +860,8 @@ Describe 'Preflight' -Tag 'Unit' {
             @($errors).Count | Should -Be 0
             $expected = @('-p', 'tenant', '--project-directory', $stack.ServicesFolder, '--env-file', (Join-Path $stack.ServicesFolder '.env'), '--env-file', (Join-Path $stack.Folder '.env'))
             Should -Invoke Get-ProjectPublishedPorts -Times 1 -ParameterFilter { ($ProjectArguments -join '|') -ceq ($expected -join '|') }
-            Should -Invoke Test-PortInUse -Times 0 -ParameterFilter { $Port -eq 5432 }
-            Should -Invoke Test-PortInUse -Times 1 -ParameterFilter { $Port -eq 8091 }
+            Should -Invoke Get-PortBindError -Times 0 -ParameterFilter { $Port -eq 5432 }
+            Should -Invoke Get-PortBindError -Times 1 -ParameterFilter { $Port -eq 8091 }
         }
 
         It 'takes the project name from .env when the caller passes none' {
@@ -908,7 +880,7 @@ Describe 'Preflight' -Tag 'Unit' {
 
         It 'adds the stack''s errors after the port checks' {
             Mock Get-StackPreflightErrors { [string[]]@('stack problem') }
-            Mock Test-PortInUse { $Port -eq 8090 }
+            Mock Get-PortBindError { if ($Port -eq 8090) { 'AddressAlreadyInUse' } }
 
             $errors = Invoke-Preflight -EnvValues (New-PreflightEnv) -ComposeFiles (New-PreflightFiles) -NonInteractive $true -ProjectName 'sl' -SolutionFolder $TestDrive
 
@@ -976,7 +948,6 @@ Describe 'Source platform preflight' -Tag 'Unit' {
         Mock Get-DockerDaemonError { $null }
         Mock Get-ComposeVersion { '2.40.3' }
         Mock Get-ProjectPublishedPorts { [int[]]@() }
-        Mock Test-PortInUse { $false }
         Mock Get-PortBindError { }
         Mock Test-FileSharing { $true }
         Mock Get-RunningSourcePlatform { $null }
@@ -1032,7 +1003,7 @@ Describe 'Source platform preflight' -Tag 'Unit' {
     It 'does not flag the port of the source platform that this folder started itself' {
         $path = New-SourcePlatformFolder -Built
         Mock Get-RunningSourcePlatform { [System.Diagnostics.Process]::GetCurrentProcess() }
-        Mock Test-PortInUse { $Port -eq 8090 }
+        Mock Get-PortBindError { if ($Port -eq 8090) { 'AddressAlreadyInUse' } }
 
         $errors = Invoke-Preflight -EnvValues (New-SourceEnv $path) -ComposeFiles $script:sourceStack -NonInteractive $true
 
@@ -1041,7 +1012,7 @@ Describe 'Source platform preflight' -Tag 'Unit' {
 
     It 'still flags the port when no source platform of this folder runs' {
         $path = New-SourcePlatformFolder -Built
-        Mock Test-PortInUse { $Port -eq 8090 }
+        Mock Get-PortBindError { if ($Port -eq 8090) { 'AddressAlreadyInUse' } }
 
         $errors = Invoke-Preflight -EnvValues (New-SourceEnv $path) -ComposeFiles $script:sourceStack -NonInteractive $true
 

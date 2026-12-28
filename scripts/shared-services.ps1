@@ -488,9 +488,9 @@ function Get-PlatformRoleErrors {
         $needs = [System.Collections.Generic.List[string]]::new()
         $needs.Add('vc-db')
         $serverChecks = @(
-            @{ Feature = 'Elasticsearch'; Service = 'es'; Switch = '-skipElasticsearch'; Name = 'Elasticsearch' }
-            @{ Feature = 'Redis'; Service = 'redis'; Switch = '-skipRedis'; Name = 'Redis' }
-            @{ Feature = 'Mailpit'; Service = 'mailpit'; Switch = '-skipMailpit'; Name = 'Mailpit' }
+            @{ Feature = 'Elasticsearch'; Service = 'es'; Switch = '-skipElasticsearch' }
+            @{ Feature = 'Redis'; Service = 'redis'; Switch = '-skipRedis' }
+            @{ Feature = 'Mailpit'; Service = 'mailpit'; Switch = '-skipMailpit' }
         )
         foreach ($check in $serverChecks) {
             if (-not $features.($check.Feature)) {
@@ -500,7 +500,7 @@ function Get-PlatformRoleErrors {
                 $needs.Add($check.Service)
             }
             else {
-                $errors.Add("This stack uses $($check.Name), which the services stack in '$($info.Folder)' does not run. Pass $($check.Switch), or add $($check.Name) to the services stack.")
+                $errors.Add("This stack uses $($check.Feature), which the services stack in '$($info.Folder)' does not run. Pass $($check.Switch), or add $($check.Feature) to the services stack.")
             }
         }
         # 3. The servers it uses are up and healthy.

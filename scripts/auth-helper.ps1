@@ -13,8 +13,9 @@ function Get-AuthToken {
     # No retries: callers wait for the platform first (start.ps1 runs Watch-Url-Up before any sign-in), and a refused
     # (400) sign-in must not be repeated, or the platform lockout could block the admin before the next candidate.
     $body = @{ username = $Username; password = $Password; grant_type = 'password' }
+    $callOptions = Get-PlatformCallOptions
     try {
-        $response = Invoke-WebRequest -Uri $AppAuthUrl -Method Post -ContentType 'application/x-www-form-urlencoded' -Body $body -SkipCertificateCheck
+        $response = Invoke-WebRequest -Uri $AppAuthUrl -Method Post -ContentType 'application/x-www-form-urlencoded' -Body $body @callOptions
         $statusCode = [int]$response.StatusCode
         $replyText = [string]$response.Content
     }

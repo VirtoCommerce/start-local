@@ -2,28 +2,21 @@
 #
 # Each check returns a message that names its fix; Invoke-Preflight collects them and the caller prints them.
 
-function Test-PortInUse {
-    # True when a TCP listener on this machine already uses the port.
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param(
-        [Parameter(Mandatory, Position = 0)][int]$Port
-    )
-
-    $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-    @($listeners | Where-Object { $_.Port -eq $Port }).Count -gt 0
-}
-
 function Get-PortBindError {
-    # Windows only: why a port cannot be bound, for what the listener list does not show (VCST-7414): AddressAlreadyInUse for
-    # a port Docker Desktop holds, AccessDenied for one in a range that Hyper-V or WinNAT reserves. $null when it can be
-    # bound, for any other error, and on other systems.
+    # Why a port cannot be bound: AddressAlreadyInUse when a TCP listener on this machine uses it. On Windows the port is also
+    # bound for a moment, for what the listener list does not show (VCST-7414): AddressAlreadyInUse for a port Docker Desktop
+    # holds, AccessDenied for one in a range that Hyper-V or WinNAT reserves. $null when it can be bound, and for any other
+    # error.
     [CmdletBinding()]
     [OutputType([string])]
     param(
         [Parameter(Mandatory, Position = 0)][int]$Port
     )
 
+    $usedPorts = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port
+    if ($usedPorts -contains $Port) {
+        return 'AddressAlreadyInUse'
+    }
     if (-not $IsWindows) {
         return $null
     }
@@ -305,16 +298,11 @@ function Get-ServiceUrls {
     $scheme = if ($features.Https) { 'https' } else { 'http' }
 
     # Every stack but a services stack has a platform: in Docker, from source, or run by the user (skipped), always on
-    # PLATFORM_PORT.
-    $listed = @{
-        Platform      = (Get-StackRole -EnvValues $EnvValues) -cne 'services'
-        Storefront    = $features.Frontend
-        Elasticsearch = $features.Elasticsearch -and -not $features.Shared
-        Kibana        = $features.Kibana -and -not $features.Shared
-        Mailpit       = $features.Mailpit -and -not $features.Shared
-    }
+    # PLATFORM_PORT. The others are listed by the file that publishes them, which a platform stack does not list.
+    $hasPlatform = (Get-StackRole -EnvValues $EnvValues) -cne 'services'
     $urls = foreach ($entry in @($script:PortCatalog | Where-Object { $_.Name })) {
-        if ($listed[$entry.Name]) {
+        $isListed = if ($entry.Name -eq 'Platform') { $hasPlatform } else { $ComposeFiles -ccontains $entry.File }
+        if ($isListed) {
             $port = Get-EnvSettingValue -EnvValues $EnvValues -Key $entry.Key -Default (Get-PortDefault $entry.Key -Https $features.Https)
             $entryScheme = if ($entry.HttpOnly) { 'http' } else { $scheme }
             [pscustomobject]@{ Name = $entry.Name; Url = "${entryScheme}://localhost:$port" }
@@ -338,6 +326,26 @@ function Get-ProbeUrl {
         return $Url
     }
     $Url -replace '^(https?://)localhost(?=[:/]|$)', '${1}127.0.0.1'
+}
+
+function Get-PlatformCallOptions {
+    # The options of every call to the platform on this machine, to splat into Invoke-WebRequest or Invoke-RestMethod.
+    # - Its certificate is the development one.
+    # - No proxy: PowerShell uses the system's, which may exempt localhost but not 127.0.0.1 (Get-ProbeUrl).
+    # - A time limit, for the answer to start and for each pause while it is read: without one, a call waits forever when
+    #   the container stops while it is being served (VCST-7414).
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [ValidateRange(1, [int]::MaxValue)][int]$TimeoutSeconds = 30
+    )
+
+    @{
+        SkipCertificateCheck     = $true
+        NoProxy                  = $true
+        ConnectionTimeoutSeconds = $TimeoutSeconds
+        OperationTimeoutSeconds  = $TimeoutSeconds
+    }
 }
 
 function Get-MissingSolutionImages {
@@ -524,16 +532,15 @@ function Invoke-Preflight {
         $errors.Add($_.Exception.Message)
         $requiredPorts = @()
     }
-    foreach ($required in $requiredPorts) {
-        if (-not $projectReadable) {
-            continue
-        }
-        $bindError = if (Test-PortInUse -Port $required.Port) { 'AddressAlreadyInUse' } else { Get-PortBindError -Port $required.Port }
-        if ($bindError -eq 'AccessDenied') {
-            $errors.Add("Port $($required.Port) ($($required.Key)) is reserved by Windows. Set another $($required.Key) in .env, outside the ranges that 'netsh int ipv4 show excludedportrange protocol=tcp' lists.")
-        }
-        elseif ($bindError) {
-            $errors.Add("Port $($required.Port) ($($required.Key)) is already in use. Stop the program that uses it, or set another $($required.Key) in .env.")
+    if ($projectReadable) {
+        foreach ($required in $requiredPorts) {
+            $bindError = Get-PortBindError -Port $required.Port
+            if ($bindError -eq 'AccessDenied') {
+                $errors.Add("Port $($required.Port) ($($required.Key)) is reserved by Windows. Set another $($required.Key) in .env, outside the ranges that 'netsh int ipv4 show excludedportrange protocol=tcp' lists.")
+            }
+            elseif ($bindError) {
+                $errors.Add("Port $($required.Port) ($($required.Key)) is already in use. Stop the program that uses it, or set another $($required.Key) in .env.")
+            }
         }
     }
 

@@ -15,6 +15,9 @@ services:
       # The platform always signs in, over plain SMTP: accept any login without TLS.
       - MP_SMTP_AUTH_ACCEPT_ANY=true
       - MP_SMTP_AUTH_ALLOW_INSECURE=true
+      # Answer only for localhost and IP addresses. A web page could otherwise point its own host name at 127.0.0.1 (DNS
+      # rebinding) and read the messages from the browser (D11).
+      - MP_ALLOWED_HOSTS=localhost
     volumes:
       - mailpitdata:/data
     networks:
