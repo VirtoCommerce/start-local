@@ -10,6 +10,15 @@ By default a folder is a **standalone** stack: its own database server, Elastics
 
 A `platform` stack uses the services stack's database server always, and Elasticsearch, Redis and Mailpit unless you pass `-skipElasticsearch`, `-skipRedis` or `-skipMailpit` (it never uses Kibana). Start refuses a stack that uses a server its services stack does not run, and tells apart a services folder that does not exist, one that is not a services stack (no `.env` with `STACK_ROLE=services`) and one never started, with the fix for each.
 
+**It saves memory.** Most of an idle stack's memory goes to its servers, Elasticsearch above all. For three platforms, without Kibana:
+
+| | Idle memory |
+|---|---|
+| three standalone stacks | about 4.2 GiB |
+| three platform stacks on one services stack | about 2.1 GiB |
+
+These totals are calculated from the idle memory of the single containers, not measured with three platforms running. Kibana adds about 0.9 GB to each stack that has it, so sharing one saves that too.
+
 ## Setting up a services stack and two platform stacks
 
 1. The services folder: create `services/.env` holding `STACK_ROLE=services`, then `./install.ps1 -targetFolder services -dbProvider postgres`. The installer builds nothing for this role and offers to start the servers.

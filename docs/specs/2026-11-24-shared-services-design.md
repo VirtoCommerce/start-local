@@ -256,3 +256,8 @@ The original text above is unchanged. These changes came out of the review of th
 - **S17: a services stack that is still starting.** start of a platform stack waits while Docker still checks a server it uses, instead of refusing it, and before it takes the registry lock (P15). Docker ends that state itself: healthy, or unhealthy, which the preflight refuses. A server that keeps restarting is not waited for.
 - **S18:** a standalone Mailpit container or its volume counts as a leftover of the folder's own servers.
 - **S19 (supersedes "Start's readiness probe stays on `localhost`").** The probe and start's other calls to the platform use `127.0.0.1`, or `localhost` with an IPv6 `BIND_ADDRESS`. They still do not depend on the hosts line.
+
+### 2026-12-29 (Compose calls before the registration)
+
+- **P15, S9: an empty `REDIS_DATABASE`.** The index that start picks still reaches `.env` only with the registration, but `platform-shared-redis.yml` requires the key, and Compose reads the project from disk. So the first start of a platform stack with Redis stopped at the preflight's `docker compose ps`, and `stop` and `remove` could not take that stack down. These three calls now get the value through the process environment (`Get-StackComposeEnvironment`): the picked index, else `0`, which neither `ps` nor `down` uses. Every other Compose call of start runs after the registration, or in the services folder.
+- **S12: the modules volume of a platform stack** exists only when the admin UI decides about its modules (D13 of the [decision log](2026-10-15-redesign-decisions.md)). A full remove deletes it by name in both modes, since a stack that switched to `package` still has it.

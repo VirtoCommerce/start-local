@@ -14,6 +14,7 @@ Parameters that persist are saved to `.env` (or to `COMPOSE_FILE`), so later run
 | `-releaseChannel`, `-customPackagesJson`, `-customFrontendUrl` | ✓ | ✓ | | | `RELEASE_CHANNEL`, `CUSTOM_PACKAGES_JSON`, `CUSTOM_FRONTEND_URL` |
 | `-allowInsecureHttp` | ✓ | | ✓ | | `COMPOSE_FILE` (no `.https` overlays) |
 | `-skipPlatform`, `-skipFrontend`, `-skipElasticsearch`, `-skipKibana`, `-skipRedis`, `-skipMailpit` | ✓ | | ✓ | | `COMPOSE_FILE`; `-skipPlatform` sets `SKIP_PLATFORM` |
+| `-modulesManagedBy admin\|package` (see [Who decides about the modules](#who-decides-about-the-modules)) | ✓ | ✓ | ✓ | | `COMPOSE_FILE` |
 | `-installSampleData` | ✓ | ✓ | ✓ | | per run |
 | `-nonInteractive` (also automatic when stdin is redirected or `CI=true`) | ✓ | ✓ | ✓ | ✓ | per run |
 | `-start` (start after the build without asking) | | ✓ | | | per run |
@@ -21,7 +22,7 @@ Parameters that persist are saved to `.env` (or to `COMPOSE_FILE`), so later run
 | `-elasticsearchVersion` (obsolete) | ✓ | | | | set `STACK_VERSION` in `.env` |
 | `-vcSolutionVersion` (obsolete) | ✓ | ✓ | | | use `-releaseChannel` |
 
-Undo a persisted switch with `-<switch>:$false`. A new folder has every part but Kibana: `-skipKibana:$false`, on the installer or on `start.ps1`, adds it (about 0.6 GB to download and 0.5 GB of memory). A folder that has Kibana keeps it.
+Undo a persisted switch with `-<switch>:$false`. A new folder has every part but Kibana: `-skipKibana:$false`, on the installer or on `start.ps1`, adds it (about 0.6 GB to download and 0.9 GB of memory). A folder that has Kibana keeps it.
 
 `stop.ps1` and `remove.ps1` also take `-ignoreStacks`, for a services stack that platform stacks still use (see [Shared services](shared-services.md)).
 
@@ -55,8 +56,6 @@ The first build installs the channel's modules: the recommended ones for `stable
 
 Why the set is kept: the installed modules created the database's tables and migrated them, and migrations only go forward. A module dropped from the set leaves its data behind with no code that uses it, and an older version of a module may not run on tables a newer one migrated. So a build that would install an older platform or module version than the last one stops before it changes anything. For the same reason, `./remove.ps1 -keepData` keeps `vc-package.json` together with the volumes: the kept database belongs to that module set.
 
-A module that you install or update from the admin UI stays too: the modules are on the volume `<prefix>_platform-modules`, which survives `stop.ps1` and a rebuild. The modules of the image follow the image. A module that you updated from the admin UI keeps your version until a build has the same or a newer one. A module that you uninstall in the admin UI comes back at the next start when it belongs to the image. `vc-package.json` does not list the modules you added, so `build.ps1` does not update them: update them in the admin UI.
-
 To start from the recommended modules, start from a clean folder: a full `./remove.ps1` (which deletes the volumes), then install again.
 
 > [!WARNING]
@@ -66,6 +65,48 @@ To start from the recommended modules, start from a clean folder: a full `./remo
 ./install.ps1 -releaseChannel custom -customPackagesJson ./my-packages.json
 ./build.ps1 -releaseChannel custom -customPackagesJson https://example.com/my-bundle/package.json -customFrontendUrl https://example.com/my-frontend.zip
 ```
+
+## Who decides about the modules
+
+The platform in Docker gets its modules from two places: the **package** that `build.ps1` installs, and the **admin UI** (**Modules**). `-modulesManagedBy` says which one wins:
+
+| | `admin` | `package` |
+|---|---|---|
+| Default for | `stable`, `stable:<N>`, `edge` | `custom`, where you wrote the module list |
+| Installed or updated in the admin UI | stays, over `stop.ps1` and a rebuild; an update stays until a build has the same or a newer version | lost with the container (`stop.ps1`, a rebuild) |
+| Uninstalled in the admin UI | stays out, over a rebuild too | comes back with the next container: `./stop.ps1`, then `./start.ps1` |
+| Added to or removed from the package | applied by `./build.ps1`, except to a module that you updated or uninstalled in the admin UI | applied by `./build.ps1` |
+| Where the modules are | the volume `<prefix>_platform-modules` | the platform's image, no volume |
+
+**The package** is the file you edit to add, remove or pin a module:
+- On `custom` it is your own manifest, the one `CUSTOM_PACKAGES_JSON` names. Do not edit `vc-package.json` there: every build overwrites it with your manifest.
+- On `stable` and `edge` it is `vc-package.json` in the folder. `./build.ps1` also moves the platform and all other modules to the newest versions of the channel.
+
+`build.ps1` does not update a module that only the admin UI installed. Update it there.
+
+**The default** is set once, when the folder gets its first release channel. Changing the channel later keeps the mode, and `build.ps1` prints one line that names the other one. A folder installed with 2.0 before the modes existed keeps `admin`.
+
+**Switching** works in both directions: `./start.ps1 -modulesManagedBy package`, or `admin`.
+- To `package`: every module gets the version of the package. `start.ps1` warns about each module that goes back to an older version, because the database was migrated to the newer one, and names the modules that are not used any more. The volume stays.
+- To `admin`: what the admin UI had installed, updated and uninstalled before is back as it was, and the package applies to everything else.
+
+## Remove a module
+
+Find your case. `start.ps1` reports a module that you uninstalled in the admin UI and goes on; it still stops at one that is missing for another reason or fails to load.
+
+| The module | With `admin` | With `package` |
+|---|---|---|
+| came with the build | uninstall it in the admin UI, or remove it from the package and run `./build.ps1` | remove it from the package and run `./build.ps1` |
+| came with the build, and you updated it in the admin UI | uninstall it in the admin UI; removing it from the package is not enough | remove it from the package and run `./build.ps1` |
+| was installed in the admin UI | uninstall it in the admin UI | `./stop.ps1`, then `./start.ps1` |
+| runs from source | take its folder out of `MODULE_SOURCE_PATHS` and run `./start.ps1` | the same |
+
+- **Database tables stay.** No way of removing a module deletes its tables or its data.
+- **Other modules may need it.** The admin UI refuses to uninstall a module that another one depends on. After a removal from the package, `start.ps1` names the modules that no longer load.
+- **To get one back** that you uninstalled in the admin UI, install it there again. The same helps after an update in the admin UI that failed halfway: the platform deletes the old version first, so the module then counts as uninstalled.
+
+> [!WARNING]
+> **Do not uninstall a module that runs from source in the admin UI.** The platform deletes the module's folder, and that folder is your checkout: uncommitted work in the `*.Web` folder is lost.
 
 ## Sample data
 
