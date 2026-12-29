@@ -233,7 +233,7 @@ function Get-PackageSwitchReport {
         return & $report
     }
     if (-not $Package) {
-        return & $notCompared 'there is no usable vc-package.json in the folder. To have one, run ./build.ps1.'
+        return & $notCompared 'there is no usable vc-package.json in the folder. To have one, delete the broken file, if there is one, and run ./build.ps1.'
     }
 
     $installed = [ordered]@{}

@@ -65,7 +65,8 @@ try {
         Write-Warning $warning
     }
     $missingKeys = Request-RequiredEnvKeys -Document $document -NonInteractive $isNonInteractive -BaseDirectory $callerDirectory -ForStart
-    Update-ModulesMode -Document $document -Bound $PSBoundParameters
+    # D13. A list without a mode is a checkout's, as in build.ps1: without a build, its user wrote .env beforehand.
+    Update-ModulesMode -Document $document -Bound $PSBoundParameters -IsPrepared:(-not (Test-Path -LiteralPath (Get-PackageManifestPath -SolutionFolder $solutionPath) -PathType Leaf))
     if (-not $isNonInteractive -and $missingKeys.Count -gt 0) {
         # A non-interactive run reports its missing keys in the preflight, first and alone: they are the cause.
         Write-ScriptError "set $($missingKeys -join ', ') in $envPath."
@@ -307,7 +308,7 @@ try {
         $packageManifest = Read-PackageManifest $manifestPath
     }
     catch [System.FormatException] {
-        Write-Warning "$($_.Exception.Message) The modules are not compared with it. To have it written again, run ./build.ps1."
+        Write-Warning "$($_.Exception.Message) The modules are not compared with it."
         $manifestPath = ''
     }
     # D13: who decides about the modules of the Docker platform. '' when the question does not come up: there is none, or a
@@ -549,8 +550,15 @@ try {
             }
         }
 
-        if ($sampleDataExitCode -eq 2) {
-            # The script no longer follows the import (setup-sampledata.ps1).
+        # The state of an import that was cut off stays Processing for good, so a run that did not ask for sample data must not
+        # fail on it again and again. The password is tried alone: the token above may come from the seeded one.
+        $isPasswordInForce = $sampleDataExitCode -eq 3 -and -not $installSampleData -and $adminPassword -and
+            (Get-AuthToken -AppAuthUrl "$probeUrl/connect/token" -Username 'admin' -Password $adminPassword -Monitor $monitor)
+        if ($isPasswordInForce) {
+            Write-Warning 'The platform accepts ADMIN_PASSWORD already, so it is not applied again. If a sample data import does run, it sets the password back: run start again once it has ended.'
+        }
+        elseif ($sampleDataExitCode -in 2, 3) {
+            # The script does not follow the import to its end (setup-sampledata.ps1).
             $passwordText = if ($isNonInteractive) { ' ADMIN_PASSWORD is not applied, because the import would overwrite it.' }
             Write-Warning "The sample data import may still be running.$passwordText Once it has ended, run start again."
             $failures.Add('the sample data import may still be running')

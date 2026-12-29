@@ -417,6 +417,22 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -Not -BeLike '*Applied ADMIN_PASSWORD*'
         }
 
+        # The state of an import that was cut off stays Processing for good, so every later start of a running platform gets here.
+        It 'only warns about an import it cannot see when the platform accepts ADMIN_PASSWORD already, unless the run asked for one (<Asked>)' -ForEach @(
+            @{ Asked = $false; ExitCode = 0 }, @{ Asked = $true; ExitCode = 1 }
+        ) {
+            Mock Get-SampleDataState { 'Processing' }
+            Mock Get-AuthToken { if ($Password -ceq 's3cret') { 'tok' } }
+            Mock Invoke-PlatformApi { } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
+
+            $run = Invoke-StartScript (New-TestSolutionFolder -Values @{ ADMIN_PASSWORD = 's3cret' }) -InstallSampleData:$Asked
+
+            $run.ExitCode | Should -Be $ExitCode -Because $run.Output
+            $run.Output | Should -BeLike '*may still be running*'
+            $run.Output | Should -Not -BeLike '*Applied ADMIN_PASSWORD*'
+            Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/resetpassword' }
+        }
+
         It 'applies the admin password and succeeds when an import of an earlier run was cut off, and this run started the platform' {
             $global:StartScriptPolls = 0
             Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = [datetimeoffset]::UtcNow.ToString('o'); Problem = $null } }
@@ -685,13 +701,18 @@ Describe 'start.ps1' -Tag 'Unit' {
                 Should -Invoke Get-UninstalledModuleIds -Times 0
             }
 
-            It '<Mode>: starts with a broken vc-package.json, and names the file' -ForEach @(@{ Mode = 'admin' }, @{ Mode = 'package' }) {
-                $folder = New-ModeFolder $Mode -Manifest '{ "PlatformVersion": '
+            It '<Mode>: starts with a broken vc-package.json (<Text>), names the file and says how to get it written again' -ForEach @(
+                @{ Mode = 'admin'; Text = '{ "PlatformVersion": ' }, @{ Mode = 'package'; Text = '{ "PlatformVersion": ' }, @{ Mode = 'admin'; Text = '{}' }, @{ Mode = 'package'; Text = '{}' }
+            ) {
+                $folder = New-ModeFolder $Mode -Manifest $Text
 
                 $run = Invoke-StartScript $folder
 
                 $run.ExitCode | Should -Be 0 -Because $run.Output
-                $run.Output | Should -BeLike "*vc-package.json*not valid JSON*"
+                $run.Output | Should -BeLike "*$(Join-Path $folder 'vc-package.json')*delete it and run ./build.ps1*"
+                if ($Mode -ceq 'package') {
+                    Should -Invoke Get-PackageSwitchReport -Times 1 -Exactly -ParameterFilter { $null -eq $Package }
+                }
                 $run.Output | Should -Not -BeLike '*No package manifest*'
             }
         }

@@ -119,6 +119,25 @@ Describe 'ReleaseChannel' -Tag 'Unit' {
             { Read-PackageManifest $path } | Should -Throw -ExceptionType ([System.FormatException]) -ExpectedMessage "*$path*"
         }
 
+        # A file that a killed build or a full disk left behind must not pass for a package without modules.
+        It 'refuses a file that is no package manifest, and says how to get one: <Text>' -ForEach @(
+            @{ Text = '' }, @{ Text = 'null' }, @{ Text = '[]' }, @{ Text = '"x"' }, @{ Text = '{}' }, @{ Text = '{ "PlatformVersion": ' }
+        ) {
+            $path = Join-Path $TestDrive 'no-manifest.json'
+            Set-Content -LiteralPath $path -Value $Text -NoNewline
+
+            { Read-PackageManifest $path } | Should -Throw -ExceptionType ([System.FormatException]) -ExpectedMessage "*$path*delete it and run ./build.ps1*"
+        }
+
+        It 'takes a package without modules, or without a platform version, as it is: <Text>' -ForEach @(
+            @{ Text = '{ "PlatformVersion": "3.1.0", "Sources": [] }' }, @{ Text = '{ "Sources": [] }' }, @{ Text = '{ "PlatformVersion": "3.1.0" }' }
+        ) {
+            $path = Join-Path $TestDrive 'no-modules.json'
+            Set-Content -LiteralPath $path -Value $Text
+
+            (Read-PackageManifest $path).Modules.Count | Should -Be 0
+        }
+
         It 'names every lower platform or module version, and ignores added, removed and unparsable ones' {
             $before = Read-PackageManifest (New-PackageManifest -Platform '3.1076.0' -Modules @{ 'Vendor.A' = '3.10.0'; 'Vendor.B' = '3.2.0'; 'Vendor.Gone' = '1.0.0'; 'Vendor.Odd' = 'latest' })
             $after = Read-PackageManifest (New-PackageManifest -Platform '3.1039.2' -Modules @{ 'Vendor.A' = '3.9.0'; 'Vendor.B' = '3.3.0'; 'Vendor.New' = '1.0.0'; 'Vendor.Odd' = '1.0.0' })

@@ -109,13 +109,14 @@ Describe 'setup-sampledata.ps1' -Tag 'Unit' {
     }
 
     # The platform shows an import only to the user who started it, so nothing to see does not mean that it ended.
-    It 'says that a running import it cannot see may still be running, and how to go on when it was cut off' {
+    # An exit code of its own: the platform answers, so start may go on where its password is in force already.
+    It 'exits 3 for a running import it cannot see: it may still be running, and how to go on when it was cut off' {
         $global:SampleDataState = 'Processing'
         Mock Invoke-PlatformApi { [pscustomobject]@{ notifyEvents = @() } } -ParameterFilter { $Uri -like '*/pushnotifications' }
 
         $run = Invoke-SampleData @{ Monitor = (New-PlatformMonitor -ApiUrl 'https://localhost:8090' -GiveUpSeconds 5) }
 
-        $run.ExitCode | Should -Be 2
+        $run.ExitCode | Should -Be 3
         $run.Output | Should -Match 'may still be running'
         $run.Output | Should -Match 'stop\.ps1.*start\.ps1'
         Should -Invoke Start-Sleep -Times 5 -Exactly

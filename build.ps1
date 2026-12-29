@@ -171,7 +171,8 @@ try {
             # The manifest describes the image start compares the installed modules with: a build that fails puts the previous
             # one back. A later build, on any channel, must not go back to older versions: stable and edge update the
             # manifest to the channel, and custom replaces it with a copy of CUSTOM_PACKAGES_JSON.
-            $previousManifest = if (Test-Path -LiteralPath $manifestPath -PathType Leaf) { [System.IO.File]::ReadAllBytes($manifestPath) }
+            $previousPackage = Read-PackageManifest $manifestPath
+            $previousManifest = if ($previousPackage) { [System.IO.File]::ReadAllBytes($manifestPath) }
             $update = $channel.Kind -ne 'custom' -and $null -ne $previousManifest
             $built = $false
 
@@ -194,8 +195,8 @@ try {
                 }
                 # The last build can be ahead of this one (an edge or custom build ahead of the stable bundle), and the
                 # database is then migrated forward.
-                if ($null -ne $previousManifest) {
-                    $downgrades = @(Get-PackageManifestDowngrades -Before (ConvertFrom-PackageManifestJson ([System.Text.Encoding]::UTF8.GetString($previousManifest))) -After (Read-PackageManifest $manifestPath))
+                if ($previousPackage) {
+                    $downgrades = @(Get-PackageManifestDowngrades -Before $previousPackage -After (Read-PackageManifest $manifestPath))
                     if ($downgrades.Count -gt 0) {
                         throw [System.InvalidOperationException]::new("$($channel.Normalized) would go back to older versions: $($downgrades -join ', '). Nothing was installed: the image, the modules and $manifestPath stay as they were. The database may not run on older versions; to build them anyway, delete $manifestPath and run ./build.ps1 again.")
                     }

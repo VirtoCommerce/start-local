@@ -139,7 +139,8 @@ function Get-PackageManifestPath {
 
 function Read-PackageManifest {
     # A vc-package.json as @{ PlatformVersion; Modules } (Modules: id -> version, over every source), or $null when the
-    # file does not exist. Throws FormatException, naming the file, when it is not valid JSON.
+    # file does not exist. Throws FormatException, naming the file and the way out, when it is no package manifest: an empty
+    # one, which a killed build can leave behind, must not pass for a package without modules.
     [CmdletBinding()]
     [OutputType([psobject])]
     param([Parameter(Mandatory, Position = 0)][string]$Path)
@@ -147,23 +148,15 @@ function Read-PackageManifest {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         return $null
     }
-    ConvertFrom-PackageManifestJson ([System.IO.File]::ReadAllText($Path)) -Path $Path
-}
-
-function ConvertFrom-PackageManifestJson {
-    # The text of a vc-package.json as Read-PackageManifest returns it. -Path is the file, for the error.
-    [CmdletBinding()]
-    [OutputType([psobject])]
-    param(
-        [Parameter(Mandatory, Position = 0)][AllowEmptyString()][string]$Json,
-        [string]$Path = 'vc-package.json'
-    )
-
+    $wayOut = 'Repair it, or delete it and run ./build.ps1 to have it written again.'
     try {
-        $manifest = $Json | ConvertFrom-Json -ErrorAction Stop
+        $manifest = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop
     }
     catch [System.ArgumentException] {
-        throw [System.FormatException]::new("$Path is not valid JSON: $($_.Exception.Message)", $_.Exception)
+        throw [System.FormatException]::new("$Path is not valid JSON: $($_.Exception.Message) $wayOut", $_.Exception)
+    }
+    if ($manifest -isnot [System.Management.Automation.PSCustomObject] -or ($null -eq $manifest.PlatformVersion -and $null -eq $manifest.Sources)) {
+        throw [System.FormatException]::new("$Path is not a package manifest: it names neither a platform version nor sources of modules. $wayOut")
     }
     $modules = [ordered]@{}
     foreach ($module in @($manifest.Sources | ForEach-Object { $_.Modules }) | Where-Object { $_.Id } | Sort-Object Id) {

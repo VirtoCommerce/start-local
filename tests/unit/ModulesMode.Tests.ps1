@@ -387,6 +387,16 @@ Describe 'the modules mode at start' -Tag 'Unit' {
         Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly 'admin'
     }
 
+    # A checkout whose user wrote .env by hand, with the platform from source or skipped, so start comes before a build.
+    It 'follows the channel of a prepared .env in a folder that was never built (<Channel>)' -ForEach @(@{ Channel = 'custom'; Mode = 'package' }, @{ Channel = 'stable'; Mode = 'admin' }) {
+        $folder = New-EarlierFolder $Channel
+        Remove-Item -LiteralPath (Join-Path $folder 'vc-package.json')
+
+        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive *>&1
+
+        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly $Mode
+    }
+
     It 'follows the channel in a folder that has not decided yet (<Channel>)' -ForEach @(@{ Channel = 'custom'; Mode = 'package' }, @{ Channel = 'stable'; Mode = 'admin' }) {
         $folder = New-EarlierFolder $Channel
         $envPath = Join-Path $folder '.env'

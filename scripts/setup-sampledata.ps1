@@ -15,8 +15,9 @@ Param(
 
 # Installs the sample data and waits until the import ends, by the platform's own word: its state, and the push notification
 # the admin UI shows. There is no time limit while the import makes progress.
-# Exit codes: 0 done (or nothing to install); 1 failed; 2 no longer followed, so the import may still be running. The caller
-# must not set the admin password then: the import's Users section would overwrite it.
+# Exit codes: 0 done (or nothing to install); 1 failed; 2 no longer followed, so the import may still be running; 3 the
+# platform says that an import runs, but shows none, so it may be another user's or cut off long ago. The caller must not set
+# the admin password after 2 or 3: the import's Users section would overwrite it.
 
 $ErrorActionPreference = "Stop"
 
@@ -124,7 +125,7 @@ while ($true) {
     if ($missingPolls -ge 5 -and -not $IsPlatformNew -and -not $isOwnImport) {
         Write-OutputStep 'Error: The platform says that a sample data import runs, but shows no progress of it. Another user started it, or the platform restarted while it ran, which ends it for good.' -Style Error
         Write-OutputStep "$mayBeRunning If nobody imports sample data now, run ./stop.ps1, then ./start.ps1." -Style Error
-        exit 2
+        exit 3
     }
     if ($missingPolls -ge 5) {
         Write-OutputStep 'Error: The sample data import was interrupted: the platform restarted while it ran, and does not continue it. The sample data is incomplete, and the platform imports it only into a database that never had it, so a full import needs a new database.' -Style Error

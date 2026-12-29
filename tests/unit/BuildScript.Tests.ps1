@@ -139,6 +139,25 @@ Describe 'build.ps1' -Tag 'Unit' -Skip:$IsWindows {
                 Join-Path $folder 'start.json' | Should -Not -Exist
             }
 
+            # Before vc-build, which would stop at the file with a message of its own.
+            It 'stops at a broken manifest of the last build, says what to do, and builds once that is done (<Text>)' -ForEach @(@{ Text = '' }, @{ Text = '{ "PlatformVersion": ' }) {
+                $folder = New-BuildFolder
+                $manifestPath = Join-Path $folder 'vc-package.json'
+                Set-Content -LiteralPath $manifestPath -Value $Text -NoNewline
+                $script:VcBuildLog = New-ManifestVcBuild (Get-ManifestText '3.1039.2' '3.1.0')
+
+                $run = Invoke-BuildScript $folder
+
+                $run.ExitCode | Should -Be 1
+                $run.Output | Should -BeLike "*$manifestPath*delete it and run ./build.ps1*"
+                @(Get-FakeCommandCalls $script:VcBuildLog) | Should -HaveCount 0
+                [System.IO.File]::ReadAllText($manifestPath) | Should -BeExactly $Text
+
+                Remove-Item -LiteralPath $manifestPath
+                $run = Invoke-BuildScript $folder
+                $run.ExitCode | Should -Be 0 -Because $run.Output
+            }
+
             Context 'custom' {
                 BeforeEach {
                     $script:CustomSource = Join-Path $TestDrive "my-packages-$([guid]::NewGuid().ToString('N')).json"
