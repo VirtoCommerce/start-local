@@ -100,7 +100,8 @@ Describe 'check-installed-modules.ps1' -Tag 'Unit' {
             -ExpectedModuleIds 'VirtoCommerce.Core', 'VirtoCommerce.Catalog', 'VirtoCommerce.Cart' -UninstalledModuleIds 'virtocommerce.cart', 'Not.Expected' 6>&1 | Out-String
 
         $LASTEXITCODE | Should -Be 0 -Because $output
-        $output | Should -Match 'Uninstalled in the admin UI, so left out: VirtoCommerce.Cart\.'
+        # The two causes look the same on the volume: the platform removes the old version before it installs the new one.
+        $output | Should -Match 'VirtoCommerce.Cart.*uninstalled in the admin UI, or an update there failed'
         $output | Should -BeLike '*remove it from my.json (CUSTOM_PACKAGES_JSON) and run ./build.ps1*'
         $output | Should -Match 'Modules installed: 2 \(2 expected\)'
         $output | Should -Not -Match 'Not.Expected'
@@ -121,7 +122,7 @@ Describe 'check-installed-modules.ps1' -Tag 'Unit' {
             -ExpectedModuleIds 'VirtoCommerce.Core', 'VirtoCommerce.Search' -UninstalledModuleIds 'VirtoCommerce.Search' 6>&1 | Out-String
 
         $LASTEXITCODE | Should -Be 1
-        $output | Should -Match '(?s)left out: VirtoCommerce.Search.*Module VirtoCommerce.Catalog has errors'
+        $output | Should -Match '(?s)Not in the platform: VirtoCommerce.Search.*Module VirtoCommerce.Catalog has errors'
     }
 
     It 'passes when every expected module is installed, and counts them' {

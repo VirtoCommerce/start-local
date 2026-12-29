@@ -348,6 +348,17 @@ Describe 'the modules mode at build' -Tag 'Unit' -Skip:$IsWindows {
         Get-FolderMode $folder | Should -BeExactly 'package'
     }
 
+    # The mode changes nothing there, and an uninstall in the admin UI deletes the folder: no line may call it harmless.
+    It 'says nothing about the modes with a whole modules folder in MODULE_SOURCE_PATHS' {
+        $modules = Join-Path $TestDrive "modules-$([guid]::NewGuid().ToString('N'))"
+        $null = New-Item -ItemType Directory -Path $modules
+        $folder = New-EarlierFolder 'custom' @{ MODULE_SOURCE_PATHS = $modules }
+
+        $output = Invoke-ModeBuild $folder @{ modulesManagedBy = 'package' }
+
+        $output | Should -Not -BeLike '*lost with the container*'
+    }
+
     It 'says nothing about the modes on stable with the default' {
         $folder = New-EarlierFolder 'stable'
 
@@ -358,86 +369,136 @@ Describe 'the modules mode at build' -Tag 'Unit' -Skip:$IsWindows {
 Describe 'Get-PackageSourceName' -Tag 'Unit' {
     It 'names the file the user edits: <Label>' -ForEach @(
         @{ Label = 'custom'; Values = @{ RELEASE_CHANNEL = 'custom'; CUSTOM_PACKAGES_JSON = '/home/me/my.json' }; Expected = '/home/me/my.json (CUSTOM_PACKAGES_JSON)' }
+        @{ Label = 'custom from a URL, which may hold a token'; Values = @{ RELEASE_CHANNEL = 'custom'; CUSTOM_PACKAGES_JSON = 'https://me:secret@example.com/key/my.json?sig=secret' }; Expected = 'your package manifest (CUSTOM_PACKAGES_JSON)' }
         @{ Label = 'stable'; Values = @{ RELEASE_CHANNEL = 'stable'; CUSTOM_PACKAGES_JSON = '/home/me/my.json' }; Expected = 'vc-package.json' }
     ) {
         Get-PackageSourceName -EnvValues $Values | Should -BeExactly $Expected
     }
 }
 
-Describe 'the modules mode at start' -Tag 'Unit' {
-    BeforeEach {
-        # start stops at the preflight; what it would write is already in the list the preflight gets.
-        Mock Invoke-Preflight { $global:ModesPreflightFiles = $ComposeFiles; , [string[]]@('stop here') }
-        Mock Get-DockerEngineWarning { }
-    }
-    AfterAll { Remove-Variable -Name ModesPreflightFiles -Scope Global -ErrorAction Ignore }
-
-    It 'switches a saved mode with -modulesManagedBy (<From> to <To>)' -ForEach @(@{ From = 'admin'; To = 'package' }, @{ From = 'package'; To = 'admin' }) {
-        $files = Update-ComposeFileList -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -HasSourceModules $false
-        $folder = New-TestSolutionFolder -ComposeFiles (Set-ComposeModulesMode $files $From)
-
-        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive *>&1
-        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly $From
-
-        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive -modulesManagedBy $To *>&1
-        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly $To
-    }
-
-    It 'keeps admin in an earlier 2.0 folder on custom, with its modules volume' {
-        $folder = New-EarlierFolder 'custom'
-
-        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive *>&1
-
-        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly 'admin'
-        $global:ModesPreflightFiles | Should -Contain $script:SyncFile
-    }
-}
-
-Describe 'the module lists read from the volume' -Tag 'Unit' {
+Describe 'what start reads from the modules volume' -Tag 'Unit' {
     BeforeAll {
+        # What Invoke-NativeWithin returns.
         function script:New-NativeAnswer {
-            param([string[]]$Output = @(), [int]$ExitCode = 0, [string[]]$ErrorOutput = @(), [string]$Problem)
-            [pscustomobject]@{ ExitCode = $ExitCode; Output = $Output; ErrorOutput = $ErrorOutput; Problem = $(if ($Problem) { $Problem }) }
+            param([string[]]$Output = @(), [Nullable[int]]$ExitCode = 0, [string[]]$ErrorOutput = @(), [string]$Problem)
+            [pscustomobject]@{ ExitCode = $(if (-not $Problem) { $ExitCode }); Output = $Output; ErrorOutput = $ErrorOutput; Problem = $(if ($Problem) { $Problem }) }
         }
-        $script:PackagePath = Join-Path $TestDrive 'package.json'
-        Set-Content -LiteralPath $script:PackagePath -Value '{ "PlatformVersion": "3.1.0", "Sources": [ { "Name": "x", "Modules": [ { "Id": "Cart", "Version": "3.2.0" }, { "Id": "Orders", "Version": "3.2.0" }, { "Id": "Quote", "Version": "3.2.0" } ] } ] }'
-        $script:SwitchArguments = @{ VolumeName = 'acme_platform-modules'; Image = 'vc-platform:acme-latest'; PackageManifestPath = $script:PackagePath; PackageSource = 'my.json (CUSTOM_PACKAGES_JSON)' }
+        $script:Package = [pscustomobject]@{ PlatformVersion = '3.1.0'; Modules = [ordered]@{ Cart = '3.2.0'; Orders = '3.2.0'; Quote = '3.2.0' } }
+        $script:SwitchArguments = @{ VolumeName = 'acme_platform-modules'; Image = 'vc-platform:acme-latest'; EnvValues = @{ RELEASE_CHANNEL = 'custom'; CUSTOM_PACKAGES_JSON = '/my.json' } }
     }
 
-    It 'gives the ids the platform container reports, and warns when it gives no answer' {
-        Mock Invoke-NativeWithin { New-NativeAnswer 'Cart', 'Orders' }
-        Get-UninstalledModuleIds | Should -Be 'Cart', 'Orders'
+    Context 'Get-UninstalledModuleIds' {
+        It 'asks the platform container, and tells none from unknown' {
+            Mock Invoke-NativeWithin { New-NativeAnswer 'Cart', 'Orders' }
+            (Get-UninstalledModuleIds) | Should -Be 'Cart', 'Orders'
+            Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter {
+                $Command -ceq 'docker' -and ($Arguments[0..5] -join ' ') -ceq 'compose exec -T vc-platform-web bash -c' -and $Arguments[6] -ceq $script:UninstalledModulesShell
+            }
 
-        Mock Invoke-NativeWithin { New-NativeAnswer -Problem 'did not answer within 20 s' }
-        Get-UninstalledModuleIds -WarningVariable warnings -WarningAction SilentlyContinue | Should -BeNullOrEmpty
-        "$warnings" | Should -BeLike '*did not answer*'
+            Mock Invoke-NativeWithin { New-NativeAnswer }
+            $none = Get-UninstalledModuleIds
+            ($null -eq $none) | Should -BeFalse
+            $none | Should -HaveCount 0
+
+            Mock Invoke-NativeWithin { New-NativeAnswer -Problem 'did not answer within 20 s' }
+            $unknown = Get-UninstalledModuleIds -WarningVariable warnings -WarningAction SilentlyContinue
+            ($null -eq $unknown) | Should -BeTrue
+            "$warnings" | Should -BeLike '*did not answer*'
+        }
     }
 
-    It 'warns about each older version and each unused module when the package takes over' {
-        Mock Invoke-NativeWithin { New-NativeAnswer } -ParameterFilter { $Arguments[0] -ceq 'volume' }
-        Mock Invoke-NativeWithin { New-NativeAnswer 'Cart 3.10.0', 'Orders 3.1.0', 'Quote 3.2.0', 'Extra 1.0.0', 'Mine 2.0.0' } -ParameterFilter { $Arguments[0] -ceq 'run' }
+    Context 'Get-PackageSwitchReport' {
+        BeforeEach {
+            Mock Invoke-NativeWithin { New-NativeAnswer } -ParameterFilter { $Arguments[0] -ceq 'volume' }
+        }
 
-        $warnings = @(Get-PackageSwitchWarnings @script:SwitchArguments -SourceModuleIds 'Mine')
+        It 'names each older version, each one it cannot compare, and each unused module' {
+            Mock Invoke-NativeWithin { New-NativeAnswer 'Cart 3.10.0', 'Orders 3.1.0', 'Quote 3.2.0.4', 'Extra 1.0.0', 'Mine 2.0.0' } -ParameterFilter { $Arguments[0] -ceq 'run' }
 
-        $warnings | Should -HaveCount 2
-        $warnings[0] | Should -BeLike '*Cart 3.10.0 -> 3.2.0.*my.json (CUSTOM_PACKAGES_JSON)*'
-        $warnings[0] | Should -Not -BeLike '*Orders*'
-        $warnings[1] | Should -BeLike '*: Extra.*my.json (CUSTOM_PACKAGES_JSON)*-modulesManagedBy admin*'
-        Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { $Arguments -contains 'acme_platform-modules:/platform-modules' -and $Arguments -contains 'vc-platform:acme-latest' }
+            $report = Get-PackageSwitchReport @script:SwitchArguments -Package $script:Package -SourceModuleIds 'Mine'
+
+            $report.IsCompared | Should -BeTrue
+            $report.Warnings | Should -HaveCount 3
+            $report.Warnings[0] | Should -BeLike '*Cart 3.10.0 -> 3.2.0.*set them in /my.json (CUSTOM_PACKAGES_JSON) and run ./build.ps1*'
+            $report.Warnings[0] | Should -Not -BeLike '*Orders*'
+            $report.Warnings[1] | Should -BeLike '*Quote 3.2.0.4 -> 3.2.0*'
+            $report.Warnings[2] | Should -BeLike '*: Extra.*/my.json (CUSTOM_PACKAGES_JSON)*-modulesManagedBy admin*'
+            # Read-only, and no volume or network of its own.
+            Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter {
+                ($Arguments[0..8] -join ' ') -ceq 'run --rm --network none -v acme_platform-modules:/platform-modules:ro --entrypoint bash vc-platform:acme-latest' -and $Arguments[9] -ceq '-c' -and $Arguments[10] -ceq $script:VolumeVersionsShell
+            }
+        }
+
+        # vc-build update sets the versions in vc-package.json to the channel's, so a version cannot be pinned there.
+        It 'does not advise to set a version in vc-package.json on <Channel>' -ForEach @(@{ Channel = 'stable' }, @{ Channel = 'stable:16' }, @{ Channel = 'edge' }) {
+            Mock Invoke-NativeWithin { New-NativeAnswer 'Cart 3.10.0' } -ParameterFilter { $Arguments[0] -ceq 'run' }
+
+            $report = Get-PackageSwitchReport -VolumeName 'v' -Image 'i' -EnvValues @{ RELEASE_CHANNEL = $Channel } -Package $script:Package
+
+            $report.Warnings[0] | Should -BeLike '*-modulesManagedBy admin*custom*'
+            $report.Warnings[0] | Should -Not -BeLike '*set them in*'
+        }
+
+        It 'reports nothing more once it was reported, and nothing without a volume, which it does not create' {
+            Mock Invoke-NativeWithin { New-NativeAnswer } -ParameterFilter { $Arguments[0] -ceq 'run' }
+            $report = Get-PackageSwitchReport @script:SwitchArguments -Package $script:Package
+            $report.Warnings | Should -HaveCount 0
+            $report.IsCompared | Should -BeFalse
+
+            Mock Invoke-NativeWithin { New-NativeAnswer -ExitCode 1 -ErrorOutput 'Error response from daemon: get acme_platform-modules: no such volume' } -ParameterFilter { $Arguments[0] -ceq 'volume' }
+            Mock Invoke-NativeWithin { throw 'not expected' } -ParameterFilter { $Arguments[0] -ceq 'run' }
+            (Get-PackageSwitchReport @script:SwitchArguments -Package $script:Package).Warnings | Should -HaveCount 0
+        }
+
+        It 'says that it could not compare, and does not count it as reported: <Label>' -ForEach @(
+            @{ Label = 'Docker does not answer'; Volume = @{ Problem = 'did not answer within 20 s' }; Run = @{}; HasPackage = $true; Expected = '*did not answer*' }
+            @{ Label = 'the volume cannot be read'; Volume = @{}; Run = @{ ExitCode = 125; ErrorOutput = 'daemon says no' }; HasPackage = $true; Expected = '*daemon says no*' }
+            @{ Label = 'there is no vc-package.json'; Volume = @{}; Run = @{ Output = 'Cart 3.10.0' }; HasPackage = $false; Expected = '*vc-package.json*' }
+        ) {
+            Mock Invoke-NativeWithin { New-NativeAnswer @Volume } -ParameterFilter { $Arguments[0] -ceq 'volume' }
+            Mock Invoke-NativeWithin { New-NativeAnswer @Run } -ParameterFilter { $Arguments[0] -ceq 'run' }
+
+            $report = Get-PackageSwitchReport @script:SwitchArguments -Package $(if ($HasPackage) { $script:Package })
+
+            $report.Warnings | Should -HaveCount 1
+            $report.Warnings[0] | Should -BeLike '*could not compare*'
+            $report.Warnings[0] | Should -BeLike $Expected
+            $report.IsCompared | Should -BeFalse
+        }
     }
 
-    It 'does not ask, nor create a volume, when there is none' {
-        Mock Invoke-NativeWithin { New-NativeAnswer -ExitCode 1 -ErrorOutput 'no such volume' }
+    Context 'Get-ModulesSyncResult' {
+        BeforeEach {
+            Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; Status = 'exited'; StartedAt = '2026-12-29T12:00:00Z'; Problem = $null } }
+            Mock Invoke-NativeWithin { New-NativeAnswer 'Kept Cart 3.10.0 from the admin UI: the image has 3.2.0' } -ParameterFilter { $Arguments -contains 'logs' }
+        }
 
-        Get-PackageSwitchWarnings @script:SwitchArguments | Should -BeNullOrEmpty
+        It 'gives the lines of the last run only, and whether it failed (exit code <Code>)' -ForEach @(@{ Code = '0'; Failed = $false }, @{ Code = '1'; Failed = $true }) {
+            Mock Invoke-NativeWithin { New-NativeAnswer $Code } -ParameterFilter { $Arguments[0] -ceq 'inspect' }
 
-        Should -Invoke Invoke-NativeWithin -Times 0 -ParameterFilter { $Arguments[0] -ceq 'run' }
+            $result = Get-ModulesSyncResult
+
+            $result.Failed | Should -Be $Failed
+            $result.Lines | Should -Be 'Kept Cart 3.10.0 from the admin UI: the image has 3.2.0'
+            Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'compose logs --no-log-prefix --since 2026-12-29T12:00:00Z modules-sync' }
+        }
+
+        It 'has nothing to say when there is no such container' {
+            Mock Get-ServiceState { [pscustomobject]@{ Id = $null; Status = $null; StartedAt = $null; Problem = 'modules-sync has no container' } }
+
+            $result = Get-ModulesSyncResult
+
+            $result.Failed | Should -BeFalse
+            $result.Lines | Should -HaveCount 0
+        }
     }
 
-    It 'says so when the versions could not be compared' {
-        Mock Invoke-NativeWithin { New-NativeAnswer } -ParameterFilter { $Arguments[0] -ceq 'volume' }
-        Mock Invoke-NativeWithin { New-NativeAnswer -ExitCode 125 -ErrorOutput 'daemon says no' } -ParameterFilter { $Arguments[0] -ceq 'run' }
+    It 'hands bash no carriage return, also from a Windows checkout with CRLF' {
+        $copy = Join-Path $TestDrive 'modules-mode.ps1'
+        [System.IO.File]::WriteAllText($copy, ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../scripts/modules-mode.ps1')) -replace "`r?`n", "`r`n"))
+        . $copy
 
-        Get-PackageSwitchWarnings @script:SwitchArguments | Should -BeLike '*could not compare*daemon says no*'
+        $script:UninstalledModulesShell | Should -Not -Match "`r"
+        $script:VolumeVersionsShell | Should -Not -Match "`r"
     }
 }

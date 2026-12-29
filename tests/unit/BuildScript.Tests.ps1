@@ -174,6 +174,17 @@ Describe 'build.ps1' -Tag 'Unit' -Skip:$IsWindows {
                     Get-Content -LiteralPath $script:CustomManifestPath -Raw | Should -BeExactly $previous
                 }
 
+                It 'never prints the URL of the manifest, which may hold a token' {
+                    $folder = New-BuildFolder -Values @{ RELEASE_CHANNEL = 'custom'; CUSTOM_PACKAGES_JSON = 'https://example.com/topsecret/my.json?sig=topsecret' }
+                    Mock Invoke-WebRequest { throw "no answer from $Uri" }
+
+                    $run = Invoke-BuildScript $folder
+
+                    $run.ExitCode | Should -Be 1
+                    $run.Output | Should -BeLike '*CUSTOM_PACKAGES_JSON*no answer from*'
+                    $run.Output | Should -Not -BeLike '*topsecret*'
+                }
+
                 It 'keeps the last build''s manifest when CUSTOM_PACKAGES_JSON is not valid JSON' {
                     $previous = Get-ManifestText '3.1076.0'
                     Set-Content -LiteralPath $script:CustomManifestPath -Value $previous -NoNewline

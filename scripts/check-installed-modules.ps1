@@ -48,9 +48,9 @@ if ($installedModules.Count -eq 0) {
 $installedIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($installedModules | ForEach-Object { $_.id }), [System.StringComparer]::OrdinalIgnoreCase)
 $leftOutIds = @($ExpectedModuleIds | Where-Object { $UninstalledModuleIds -contains $_ -and -not $installedIds.Contains($_) } | Sort-Object -Unique)
 if ($leftOutIds.Count -gt 0) {
-    # Before the errors: a module that needs one of these fails to load. A failed update from the admin UI ends here too, since
-    # the platform removes the old version first.
-    Write-OutputStep "Uninstalled in the admin UI, so left out: $($leftOutIds -join ', '). To get one back, install it in the admin UI. To keep it out of the next builds too, remove it from $PackageSource and run ./build.ps1."
+    # Before the errors: a module that needs one of these fails to load. The two causes look the same on the volume, since the
+    # platform removes the old version of a module before it installs the new one.
+    Write-OutputStep "Not in the platform: $($leftOutIds -join ', '). They were uninstalled in the admin UI, or an update there failed halfway. To get one back, install it in the admin UI. To keep it out of the next builds too, remove it from $PackageSource and run ./build.ps1." -Style Warning
 }
 
 $failedModules = @($failedModules | Where-Object { $_ })

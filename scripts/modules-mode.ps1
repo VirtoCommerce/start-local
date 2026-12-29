@@ -82,18 +82,27 @@ function Update-ModulesMode {
     }
 }
 
+function Test-CustomChannel {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$EnvValues)
+
+    $channel = ConvertTo-ReleaseChannel -Value ([string]$EnvValues['RELEASE_CHANNEL'])
+    [bool]($channel -and $channel.Kind -eq 'custom')
+}
+
 function Get-PackageSourceName {
     # The file in which the user lists the platform's modules. On the custom channel it is their own manifest: build.ps1
-    # overwrites vc-package.json with it.
+    # overwrites vc-package.json with it. A URL is not shown: it may hold a token.
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory)][System.Collections.IDictionary]$EnvValues)
 
-    $channel = ConvertTo-ReleaseChannel -Value ([string]$EnvValues['RELEASE_CHANNEL'])
-    if ($channel -and $channel.Kind -eq 'custom') {
-        return "$($EnvValues['CUSTOM_PACKAGES_JSON']) (CUSTOM_PACKAGES_JSON)"
+    if (-not (Test-CustomChannel -EnvValues $EnvValues)) {
+        return 'vc-package.json'
     }
-    'vc-package.json'
+    $source = ([string]$EnvValues['CUSTOM_PACKAGES_JSON']).Trim()
+    if ($source -match '^https?://') { 'your package manifest (CUSTOM_PACKAGES_JSON)' } else { "$source (CUSTOM_PACKAGES_JSON)" }
 }
 
 function Get-ModulesModeNote {
@@ -124,16 +133,37 @@ function Get-ModulesModeNote {
     $null
 }
 
-# The modules in the record of modules-sync whose folder is gone or empty: the test of the sync itself. Run in the platform
-# container; a modules folder of MODULE_SOURCE_PATHS covers the volume and its record.
-$script:UninstalledModulesShell = @'
-cd /opt/virtocommerce/platform/modules && [ -f .start-local-image ] || exit 0
-tail -n +2 .start-local-image | while read -r name version; do [ -n "$(ls -A "$name" 2>/dev/null)" ] || echo "$name"; done
-'@
+# The two scripts below run in Linux containers. A Windows checkout can have CRLF line ends, which bash does not take.
+
+# The modules in the record of modules-sync whose folder is gone or empty: the test of the sync itself.
+$script:UninstalledModulesShell = (@'
+set -eo pipefail
+cd MODULES
+[ -f .start-local-image ] || exit 0
+tail -n +2 .start-local-image | while read -r name version; do
+  files=
+  if [ -d "$name" ]; then files=$(ls -A "$name"); fi
+  [ -n "$files" ] || echo "$name"
+done
+'@).Replace('MODULES', $script:PlatformModulesTarget).Replace("`r", '')
+
+# "<id> <version>" of every module on the volume, until Set-PackageSwitchReported.
+$script:VolumeVersionsShell = (@'
+set -eo pipefail
+cd /platform-modules
+[ ! -f .start-local-package ] || exit 0
+shopt -s nullglob
+for manifest in */module.manifest; do
+  number=$(sed -n '/<version>/{s:.*<version>\([^<]*\)<.*:\1:p;q}' "$manifest")
+  tag=$(sed -n '/<version-tag>/{s:.*<version-tag>\([^<]*\)<.*:\1:p;q}' "$manifest")
+  echo "${manifest%%/*} $number${tag:+-$tag}"
+done
+'@).Replace("`r", '')
 
 function Get-UninstalledModuleIds {
     # The modules of the image that the admin UI uninstalled, as the running Docker platform sees them (admin mode). A
-    # module's folder is named by its id. None, with a warning, when Docker gives no answer. Run it in the solution folder.
+    # module's folder is named by its id. $null, with a warning, when Docker gives no answer: unknown is not none. Run it in
+    # the solution folder.
     [CmdletBinding()]
     [OutputType([string[]])]
     param()
@@ -142,60 +172,118 @@ function Get-UninstalledModuleIds {
     $problem = Get-NativeProblem 'docker compose exec' $listed
     if ($problem) {
         Write-Warning "Could not read which modules were uninstalled in the admin UI: $problem"
-        return
+        return $null
     }
-    $listed.Output
+    , [string[]]@($listed.Output)
 }
 
-# "<id> <version>" of every module on the volume, once: modules-sync removes the file it leaves behind when it runs again.
-$script:VolumeVersionsShell = @'
-cd /platform-modules && [ ! -f .start-local-package ] || exit 0
-shopt -s nullglob
-for manifest in */module.manifest; do
-  number=$(sed -n '/<version>/{s:.*<version>\([^<]*\)<.*:\1:p;q}' "$manifest")
-  tag=$(sed -n '/<version-tag>/{s:.*<version-tag>\([^<]*\)<.*:\1:p;q}' "$manifest")
-  echo "${manifest%%/*} $number${tag:+-$tag}"
-done
-touch .start-local-package
-'@
-
-function Get-PackageSwitchWarnings {
-    # What the first start in package mode changes for a stack that the admin UI managed: the modules that go back to an older
-    # version, and the ones that are not used any more. The versions of the package win (D13), so these are warnings. Nothing
-    # when there is no modules volume. -SourceModuleIds: the *.Web folders mounted over the image's modules.
+function Get-ModulesSyncResult {
+    # What the last run of modules-sync printed, and whether it failed: [pscustomobject]@{ Lines; Failed }. Docker keeps the
+    # output of earlier runs of the container too. No lines when Docker does not say. Run it in the solution folder.
     [CmdletBinding()]
-    [OutputType([string[]])]
+    [OutputType([pscustomobject])]
+    param()
+
+    $state = Get-ServiceState 'modules-sync'
+    if ($state.Problem) {
+        return [pscustomobject]@{ Lines = [string[]]@(); Failed = $false }
+    }
+    $exit = Invoke-NativeWithin docker 'inspect', '--format', '{{.State.ExitCode}}', $state.Id
+    $log = Invoke-NativeWithin docker 'compose', 'logs', '--no-log-prefix', '--since', $state.StartedAt, 'modules-sync'
+    [pscustomobject]@{
+        Lines  = [string[]]@(@($log.Output) + @($log.ErrorOutput) | Where-Object { $_ })
+        Failed = $state.Status -ceq 'exited' -and -not $exit.Problem -and "$($exit.Output)".Trim() -cne '0'
+    }
+}
+
+function Get-PackageSwitchReport {
+    # What the first start in package mode changes for a stack that the admin UI managed, as [pscustomobject]@{ Warnings;
+    # IsCompared }: the modules that go back to an older version, the ones whose versions cannot be compared, and the ones that
+    # are not used any more. The versions of the package win (D13), so these are warnings. IsCompared: the versions were read
+    # and compared, so Set-PackageSwitchReported may follow once the warnings are printed. No warning when there is no modules
+    # volume, or when an earlier start has reported. -Package is Read-PackageManifest's, $null when there is none.
+    # -SourceModuleIds: the *.Web folders mounted over the image's modules.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory)][string]$VolumeName,
         [Parameter(Mandatory)][string]$Image,
-        [Parameter(Mandatory)][string]$PackageManifestPath,
-        [Parameter(Mandatory)][string]$PackageSource,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$EnvValues,
+        [AllowNull()][psobject]$Package,
         [string[]]$SourceModuleIds = @()
     )
 
-    $package = Read-PackageManifest $PackageManifestPath
+    $report = { param([string[]]$Warnings = @(), [bool]$IsCompared = $false) [pscustomobject]@{ Warnings = [string[]]@($Warnings); IsCompared = $IsCompared } }
+    $notCompared = { param([string]$Why) & $report "start could not compare the modules that the admin UI managed with the package, so it does not say which ones go back to an older version: $Why" }
+
     # Asked first: `docker run -v` would create a volume that does not exist.
-    if (-not $package -or (Get-NativeProblem 'docker volume inspect' (Invoke-NativeWithin docker 'volume', 'inspect', $VolumeName))) {
-        return
+    $problem = Get-NativeProblem 'docker volume inspect' (Invoke-NativeWithin docker 'volume', 'inspect', $VolumeName)
+    if ($problem -like '*no such volume*') {
+        return & $report
     }
-    $listed = Invoke-NativeWithin docker 'run', '--rm', '--network', 'none', '-v', "${VolumeName}:/platform-modules", '--entrypoint', 'bash', $Image, '-c', $script:VolumeVersionsShell -TimeoutSeconds 60
+    if ($problem) {
+        return & $notCompared $problem
+    }
+    $listed = Invoke-NativeWithin docker 'run', '--rm', '--network', 'none', '-v', "${VolumeName}:/platform-modules:ro", '--entrypoint', 'bash', $Image, '-c', $script:VolumeVersionsShell -TimeoutSeconds 60
     $problem = Get-NativeProblem 'docker run' $listed
     if ($problem) {
-        return "start could not compare the modules that the admin UI managed with the package, so it does not say which ones go back to an older version: $problem"
+        return & $notCompared $problem
     }
+    if (@($listed.Output).Count -eq 0) {
+        return & $report
+    }
+    if (-not $Package) {
+        return & $notCompared 'there is no usable vc-package.json in the folder. To have one, run ./build.ps1.'
+    }
+
     $installed = [ordered]@{}
+    $unused = [System.Collections.Generic.List[string]]::new()
+    $unknown = [System.Collections.Generic.List[string]]::new()
     foreach ($line in $listed.Output) {
         $id, $version = $line -split ' ', 2
-        if ($SourceModuleIds -notcontains $id) {
-            $installed[$id] = $version
+        if ($SourceModuleIds -contains $id) {
+            continue
+        }
+        if (-not $Package.Modules.Contains($id)) {
+            $unused.Add($id)
+            continue
+        }
+        $installed[$id] = $version
+        $packaged = $Package.Modules[$id]
+        $parsed = $null
+        if ($version -cne $packaged -and @($version, $packaged | Where-Object { -not [System.Management.Automation.SemanticVersion]::TryParse($_, [ref]$parsed) }).Count -gt 0) {
+            $unknown.Add("$id $version -> $packaged")
         }
     }
-    $downgrades = @(Get-PackageManifestDowngrades -Before ([pscustomobject]@{ PlatformVersion = $package.PlatformVersion; Modules = $installed }) -After $package)
-    if ($downgrades.Count -gt 0) {
-        "These modules go back to the older versions of the package: $($downgrades -join ', '). The database was migrated to the newer versions, and the older ones may not run on it. To keep the newer ones, set them in $PackageSource and run ./build.ps1."
-    }
-    $unused = @($installed.Keys | Where-Object { -not $package.Modules.Contains($_) })
-    if ($unused.Count -gt 0) {
-        "The package does not list these modules, so the platform does not use them any more: $($unused -join ', '). To use them, add them to $PackageSource and run ./build.ps1, or go back with ./start.ps1 -modulesManagedBy admin."
-    }
+
+    $source = Get-PackageSourceName -EnvValues $EnvValues
+    # `vc-build update` sets the versions in vc-package.json to the channel's, so only a manifest of the user's own keeps one.
+    $keep = if (Test-CustomChannel -EnvValues $EnvValues) { "set them in $source and run ./build.ps1" } else { 'let the admin UI decide again (./start.ps1 -modulesManagedBy admin), or build from a package manifest of your own (the custom channel)' }
+    # The platform's version is not the volume's business: the same one on both sides compares equal.
+    $before = [pscustomobject]@{ PlatformVersion = $Package.PlatformVersion; Modules = $installed }
+    $downgrades = @(Get-PackageManifestDowngrades -Before $before -After $Package)
+    $warnings = @(
+        if ($downgrades.Count -gt 0) {
+            "These modules go back to the older versions of the package: $($downgrades -join ', '). The database was migrated to the newer versions, and the older ones may not run on it. To keep the newer ones, $keep."
+        }
+        if ($unknown.Count -gt 0) {
+            "start cannot tell whether these modules go back to an older version: $($unknown -join ', ')."
+        }
+        if ($unused.Count -gt 0) {
+            "The package does not list these modules, so the platform does not use them any more: $($unused -join ', '). To use them, add them to $source and run ./build.ps1, or go back with ./start.ps1 -modulesManagedBy admin."
+        }
+    )
+    & $report $warnings $true
+}
+
+function Set-PackageSwitchReported {
+    # Notes on the volume that the switch was reported, so that later starts do not repeat it. modules-sync removes the note
+    # when the admin UI decides again. When it cannot be written, the next start reports once more.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$VolumeName,
+        [Parameter(Mandatory)][string]$Image
+    )
+
+    $null = Invoke-NativeWithin docker 'run', '--rm', '--network', 'none', '-v', "${VolumeName}:/platform-modules", '--entrypoint', 'touch', $Image, '/platform-modules/.start-local-package' -TimeoutSeconds 60
 }

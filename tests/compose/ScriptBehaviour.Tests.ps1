@@ -552,9 +552,12 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
         Get-UninstalledFromVolume | Should -BeNullOrEmpty
     }
 
-    It 'lists the versions for the switch to the package once, and again after the admin UI has decided in between' {
+    It 'lists the versions for the switch to the package until they are reported, and again after the admin UI has decided in between' {
         Set-TestModule $volume 'Cart' '3.10.0' 'alpha.5' -Content 'admin'
         Get-VersionsForSwitch | Should -Be 'Cart 3.10.0-alpha.5', 'Orders 3.1.0'
+        Get-VersionsForSwitch | Should -Be 'Cart 3.10.0-alpha.5', 'Orders 3.1.0'
+        # What Set-PackageSwitchReported does.
+        $null = New-Item -ItemType File -Path (Join-Path $volume '.start-local-package')
         Get-VersionsForSwitch | Should -BeNullOrEmpty
 
         Invoke-ModuleSync | Should -Be 'Cart 3.10.0 admin', 'Orders 3.1.0 first'

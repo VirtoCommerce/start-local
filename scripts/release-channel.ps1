@@ -139,7 +139,7 @@ function Get-PackageManifestPath {
 
 function Read-PackageManifest {
     # A vc-package.json as @{ PlatformVersion; Modules } (Modules: id -> version, over every source), or $null when the
-    # file does not exist.
+    # file does not exist. Throws FormatException, naming the file, when it is not valid JSON.
     [CmdletBinding()]
     [OutputType([psobject])]
     param([Parameter(Mandatory, Position = 0)][string]$Path)
@@ -147,16 +147,24 @@ function Read-PackageManifest {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         return $null
     }
-    ConvertFrom-PackageManifestJson (Get-Content -LiteralPath $Path -Raw)
+    ConvertFrom-PackageManifestJson ([System.IO.File]::ReadAllText($Path)) -Path $Path
 }
 
 function ConvertFrom-PackageManifestJson {
-    # The text of a vc-package.json as Read-PackageManifest returns it.
+    # The text of a vc-package.json as Read-PackageManifest returns it. -Path is the file, for the error.
     [CmdletBinding()]
     [OutputType([psobject])]
-    param([Parameter(Mandatory, Position = 0)][string]$Json)
+    param(
+        [Parameter(Mandatory, Position = 0)][AllowEmptyString()][string]$Json,
+        [string]$Path = 'vc-package.json'
+    )
 
-    $manifest = $Json | ConvertFrom-Json
+    try {
+        $manifest = $Json | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch [System.ArgumentException] {
+        throw [System.FormatException]::new("$Path is not valid JSON: $($_.Exception.Message)", $_.Exception)
+    }
     $modules = [ordered]@{}
     foreach ($module in @($manifest.Sources | ForEach-Object { $_.Modules }) | Where-Object { $_.Id } | Sort-Object Id) {
         $modules[[string]$module.Id] = [string]$module.Version

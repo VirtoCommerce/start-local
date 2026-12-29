@@ -112,6 +112,13 @@ Describe 'ReleaseChannel' -Tag 'Unit' {
             Read-PackageManifest (Join-Path $TestDrive 'nowhere.json') | Should -BeNullOrEmpty
         }
 
+        It 'names the file when it is not valid JSON' {
+            $path = Join-Path $TestDrive 'broken.json'
+            Set-Content -LiteralPath $path -Value '{ "PlatformVersion": '
+
+            { Read-PackageManifest $path } | Should -Throw -ExceptionType ([System.FormatException]) -ExpectedMessage "*$path*"
+        }
+
         It 'names every lower platform or module version, and ignores added, removed and unparsable ones' {
             $before = Read-PackageManifest (New-PackageManifest -Platform '3.1076.0' -Modules @{ 'Vendor.A' = '3.10.0'; 'Vendor.B' = '3.2.0'; 'Vendor.Gone' = '1.0.0'; 'Vendor.Odd' = 'latest' })
             $after = Read-PackageManifest (New-PackageManifest -Platform '3.1039.2' -Modules @{ 'Vendor.A' = '3.9.0'; 'Vendor.B' = '3.3.0'; 'Vendor.New' = '1.0.0'; 'Vendor.Odd' = '1.0.0' })

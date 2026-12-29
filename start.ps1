@@ -298,18 +298,32 @@ try {
         Close-OutputGroup
     }
 
-    # D13: with the package in charge, its versions win over what the admin UI had installed on the modules volume.
-    $modulesMode = Get-ModulesMode $composeFiles
-    if ($platformMode -eq 'docker' -and $modulesMode -ceq 'package' -and $moduleClassification.Kind -ne 'modulesfolder') {
-        $switchArguments = @{
-            VolumeName          = "$(Get-VolumePrefix -Document $document -SolutionFolder $solutionPath)_platform-modules"
-            Image               = (Get-SolutionImageNames $projectName)[0]
-            PackageManifestPath = Get-PackageManifestPath -SolutionFolder $solutionPath
-            PackageSource       = Get-PackageSourceName -EnvValues $envValues
-            SourceModuleIds     = @($moduleClassification.Entries | ForEach-Object { $_.ModuleId } | Where-Object { $_ })
+    # The image's modules are the ones of the package manifest vc-build installed them from. A broken one is not worth
+    # stopping for: it only means that nothing can be compared with it.
+    $manifestPath = Get-PackageManifestPath -SolutionFolder $solutionPath
+    $packageManifest = $null
+    try {
+        $packageManifest = Read-PackageManifest $manifestPath
+    }
+    catch [System.FormatException] {
+        Write-Warning "$($_.Exception.Message) The modules are not compared with it. To have it written again, run ./build.ps1."
+        $manifestPath = ''
+    }
+    # D13: who decides about the modules of the Docker platform. '' when the question does not come up: there is none, or a
+    # modules folder of MODULE_SOURCE_PATHS takes the place of the image's modules and of the volume.
+    $modulesMode = if ($platformMode -eq 'docker' -and $moduleClassification.Kind -ne 'modulesfolder') { Get-ModulesMode $composeFiles } else { '' }
+    if ($modulesMode -ceq 'package') {
+        # Its versions win over what the admin UI had installed on the modules volume.
+        $modulesVolume = @{
+            VolumeName = Get-ModulesVolumeName -Prefix (Get-VolumePrefix -Document $document -SolutionFolder $solutionPath)
+            Image      = (Get-SolutionImageNames $projectName)[0]
         }
-        foreach ($switchWarning in Get-PackageSwitchWarnings @switchArguments) {
+        $switchReport = Get-PackageSwitchReport @modulesVolume -EnvValues $envValues -Package $packageManifest -SourceModuleIds @($moduleClassification.Entries | ForEach-Object { $_.ModuleId })
+        foreach ($switchWarning in $switchReport.Warnings) {
             Write-Warning $switchWarning
+        }
+        if ($switchReport.IsCompared) {
+            Set-PackageSwitchReported @modulesVolume
         }
     }
 
@@ -328,6 +342,12 @@ try {
         if ($composeExitCode -ne 0) {
             Write-NativeOutput $composeOutput
             Write-ScriptError "docker compose $($Arguments[0]) failed with exit code $composeExitCode."
+            # The platform waits for modules-sync, and Compose only says that it failed.
+            $syncResult = if ($modulesMode -ceq 'admin' -and $Arguments[0] -ceq 'up') { Get-ModulesSyncResult }
+            if ($syncResult -and $syncResult.Failed) {
+                Write-NativeOutput $syncResult.Lines
+                Write-ScriptError 'modules-sync, which brings the modules volume up to the image, failed with the messages above. To see them again: docker compose logs modules-sync'
+            }
             exit 1
         }
     }
@@ -335,6 +355,12 @@ try {
         Open-OutputGroup 'Starting the Docker services'
         $firstServices = @(if ($hasLaterStorefront) { Get-ComposeServiceNames | Where-Object { $_ -cne 'vc-frontend' } })
         & $invokeCompose (@('up', '-d', '--remove-orphans') + $firstServices)
+        if ($modulesMode -ceq 'admin') {
+            # Before the wait: a platform that needs a module left out here may not start.
+            foreach ($syncLine in (Get-ModulesSyncResult).Lines | Where-Object { $_ -cmatch '^(Kept|Removed|Left out|Skipped) ' }) {
+                Write-OutputStep $syncLine
+            }
+        }
     }
     # up -d leaves a running container alone when only a file in its volume changed: restart the ones that serve the
     # development certificate, so they load the new one.
@@ -455,24 +481,28 @@ try {
             exit 1
         }
     }
-    if ($platformReady -and $adminToken) {
+    if ($adminToken) {
         Open-OutputGroup 'Checking installed modules'
         $modulesCheckArguments = @{ ApiUrl = $probeUrl; Token = $adminToken; Monitor = $monitor }
-        # The image's modules are the ones of the package manifest vc-build installed them from.
-        $manifestPath = Get-PackageManifestPath -SolutionFolder $solutionPath
         $expectedModuleIds = Get-ExpectedModuleIds -PackageManifestPath $manifestPath -PlatformMode $platformMode -Classification $moduleClassification -ContentRoot $platformContentRoot
         if ($null -ne $expectedModuleIds) {
             $modulesCheckArguments['ExpectedModuleIds'] = $expectedModuleIds
             $modulesCheckArguments['PackageSource'] = Get-PackageSourceName -EnvValues $envValues
-            if ($platformMode -eq 'docker' -and $modulesMode -ceq 'admin') {
-                $modulesCheckArguments['UninstalledModuleIds'] = [string[]]@(Get-UninstalledModuleIds)
+            if ($modulesMode -ceq 'admin') {
+                $uninstalledModuleIds = Get-UninstalledModuleIds
+                if ($null -eq $uninstalledModuleIds) {
+                    $modulesCheckArguments['MissingAdvice'] = 'They may have been uninstalled in the admin UI: Docker did not tell (see the warning above). Run ./start.ps1 again.'
+                }
+                else {
+                    $modulesCheckArguments['UninstalledModuleIds'] = $uninstalledModuleIds
+                }
             }
-            elseif ($platformMode -eq 'docker') {
+            elseif ($modulesMode -ceq 'package') {
                 # start alone keeps a running container, and with it what the admin UI removed in it.
                 $modulesCheckArguments['MissingAdvice'] = 'Run ./stop.ps1, then ./start.ps1 to get the modules of the image back.'
             }
         }
-        else {
+        elseif ($manifestPath) {
             Write-OutputStep "No package manifest of the platform image's build ($manifestPath), so the modules are not compared with the installed ones. To have them compared, run ./build.ps1." -Style Warning
         }
         $global:LASTEXITCODE = 0

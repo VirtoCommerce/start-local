@@ -22,8 +22,10 @@ BeforeAll {
         Mock Invoke-DockerCompose { 'vc-db', 'vc-platform-web', 'vc-frontend'; $global:LASTEXITCODE = 0 } -ParameterFilter { $args -contains '--services' }
         Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = '2026-12-28T12:00:00Z'; Problem = $null } }
         Mock Get-DockerEngineWarning { }
-        Mock Get-UninstalledModuleIds { }
-        Mock Get-PackageSwitchWarnings { }
+        Mock Get-UninstalledModuleIds { , [string[]]@() }
+        Mock Get-PackageSwitchReport { [pscustomobject]@{ Warnings = [string[]]@(); IsCompared = $false } }
+        Mock Set-PackageSwitchReported { }
+        Mock Get-ModulesSyncResult { [pscustomobject]@{ Lines = [string[]]@(); Failed = $false } }
         Mock Wait-StartingServers { }
         Mock Watch-Url-Up { $global:StartScriptCalls.Add('platform ready'); $true }
         Mock Start-Sleep { }
@@ -550,29 +552,103 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike $Output
         }
 
-        It 'passes over a module that the admin UI uninstalled, and names the manifest of the custom channel' {
-            $folder = New-TestSolutionFolder -Values @{ RELEASE_CHANNEL = 'custom'; CUSTOM_PACKAGES_JSON = '/home/me/my.json' }
-            Set-Content -LiteralPath (Join-Path $folder 'vc-package.json') -Value '{ "PlatformVersion": "3.1039.2", "Sources": [ { "Name": "x", "Modules": [ { "Id": "Module1", "Version": "3.1.0" }, { "Id": "Module9", "Version": "3.1.0" } ] } ] }'
-            Mock Get-UninstalledModuleIds { 'Module9' }
+        Context 'by who decides about the modules' {
+            BeforeAll {
+                function script:New-ModeFolder {
+                    param([string]$Mode, [hashtable]$Values = @{}, [string]$Manifest = '{ "PlatformVersion": "3.1039.2", "Sources": [ { "Name": "x", "Modules": [ { "Id": "Module1", "Version": "3.1.0" }, { "Id": "Module9", "Version": "3.1.0" } ] } ] }')
+                    $files = Set-ComposeModulesMode (Update-ComposeFileList -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -HasSourceModules $false) $Mode
+                    $folder = New-TestSolutionFolder -ComposeFiles $files -Values $Values
+                    Set-Content -LiteralPath (Join-Path $folder 'vc-package.json') -Value $Manifest
+                    $folder
+                }
+            }
 
-            $run = Invoke-StartScript $folder
+            It 'admin: passes over a module that the admin UI uninstalled, and names the manifest of the custom channel' {
+                $folder = New-ModeFolder admin @{ RELEASE_CHANNEL = 'custom'; CUSTOM_PACKAGES_JSON = '/home/me/my.json' }
+                Mock Get-UninstalledModuleIds { , [string[]]@('Module9') }
 
-            $run.ExitCode | Should -Be 0 -Because $run.Output
-            $run.Output | Should -BeLike '*left out: Module9.*remove it from /home/me/my.json (CUSTOM_PACKAGES_JSON)*'
-            Should -Invoke Get-PackageSwitchWarnings -Times 0
-        }
+                $run = Invoke-StartScript $folder
 
-        It 'asks for no uninstalled module when the package decides, and says how to get a missing one back' {
-            $files = Set-ComposeModulesMode (Update-ComposeFileList -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -HasSourceModules $false) package
-            $folder = New-TestSolutionFolder -ComposeFiles $files
-            Set-Content -LiteralPath (Join-Path $folder 'vc-package.json') -Value '{ "PlatformVersion": "3.1039.2", "Sources": [ { "Name": "x", "Modules": [ { "Id": "Module9", "Version": "3.1.0" } ] } ] }'
-            Mock Get-PackageSwitchWarnings { 'an older version' }
+                $run.ExitCode | Should -Be 0 -Because $run.Output
+                $run.Output | Should -BeLike '*Not in the platform: Module9.*remove it from /home/me/my.json (CUSTOM_PACKAGES_JSON)*'
+                Should -Invoke Get-PackageSwitchReport -Times 0
+            }
 
-            $run = Invoke-StartScript $folder
+            It 'admin: says that Docker did not tell when a module is missing and the uninstalled ones are unknown' {
+                Mock Get-UninstalledModuleIds { $null }
 
-            $run.ExitCode | Should -Be 1
-            $run.Output | Should -BeLike '*an older version*┌ Starting the Docker services*not installed: Module9. Run ./stop.ps1, then ./start.ps1*'
-            Should -Invoke Get-UninstalledModuleIds -Times 0
+                $run = Invoke-StartScript (New-ModeFolder admin)
+
+                $run.ExitCode | Should -Be 1
+                $run.Output | Should -BeLike '*not installed: Module9.*may have been uninstalled in the admin UI*'
+            }
+
+            It 'admin: prints what the sync kept, removed or left out' {
+                Mock Get-ModulesSyncResult { [pscustomobject]@{ Lines = [string[]]@('Kept Cart 3.10.0 from the admin UI: the image has 3.2.0', 'The modules follow the image'); Failed = $false } }
+
+                $run = Invoke-StartScript (New-ModeFolder admin)
+
+                $run.Output | Should -BeLike '*Kept Cart 3.10.0 from the admin UI*'
+                $run.Output | Should -Not -BeLike '*The modules follow the image*'
+            }
+
+            It 'admin: shows why the sync failed when it stops up' {
+                Mock Invoke-DockerCompose { 'service "modules-sync" didn''t complete successfully'; $global:LASTEXITCODE = 1 } -ParameterFilter { $args -contains 'up' }
+                Mock Get-ModulesSyncResult { [pscustomobject]@{ Lines = [string[]]@('cp: No space left on device'); Failed = $true } }
+
+                $run = Invoke-StartScript (New-ModeFolder admin)
+
+                $run.ExitCode | Should -Be 1
+                $run.Output | Should -BeLike '*No space left on device*docker compose logs modules-sync*'
+            }
+
+            It 'package: compares with the volume of this stack before up, prints the warnings and then records them; says how to get a missing module back' {
+                $web = New-ModuleFolder 'Mine.Web' 'Vendor.Mine'
+                $folder = New-ModeFolder package @{ VOLUME_PREFIX = 'virto'; COMPOSE_PROJECT_NAME = 'acme'; MODULE_SOURCE_PATHS = $web }
+                Mock Get-PackageSwitchReport { [pscustomobject]@{ Warnings = [string[]]@('an older version'); IsCompared = $true } }
+                Mock Set-PackageSwitchReported { $global:StartScriptCalls.Add('reported') }
+
+                $run = Invoke-StartScript $folder
+
+                $run.ExitCode | Should -Be 1
+                $run.Output | Should -BeLike '*an older version*┌ Starting the Docker services*not installed: Module9*Run ./stop.ps1, then ./start.ps1*'
+                Should -Invoke Get-PackageSwitchReport -Times 1 -Exactly -ParameterFilter {
+                    $VolumeName -ceq 'virto_platform-modules' -and $Image -ceq 'vc-platform:acme-latest' -and $SourceModuleIds -contains 'Vendor.Mine' -and $Package.Modules['Module9'] -ceq '3.1.0'
+                }
+                Should -Invoke Set-PackageSwitchReported -Times 1 -Exactly -ParameterFilter { $VolumeName -ceq 'virto_platform-modules' }
+                $global:StartScriptCalls[0] | Should -BeExactly 'reported'
+                Should -Invoke Get-UninstalledModuleIds -Times 0
+            }
+
+            It 'package: does not record a comparison that failed' {
+                Mock Get-PackageSwitchReport { [pscustomobject]@{ Warnings = [string[]]@('start could not compare'); IsCompared = $false } }
+
+                (Invoke-StartScript (New-ModeFolder package)).Output | Should -BeLike '*could not compare*'
+
+                Should -Invoke Set-PackageSwitchReported -Times 0
+            }
+
+            # The folder replaces the modules of the image and the volume alike.
+            It '<Mode>: neither compares, asks, nor advises to restart with a whole modules folder' -ForEach @(@{ Mode = 'admin' }, @{ Mode = 'package' }) {
+                $modules = Split-Path -Parent (New-ModuleFolder 'Module9' 'Module9')
+
+                $run = Invoke-StartScript (New-ModeFolder $Mode @{ MODULE_SOURCE_PATHS = $modules })
+
+                $run.ExitCode | Should -Be 1
+                $run.Output | Should -BeLike '*not installed: Module9*'
+                $run.Output | Should -Not -BeLike '*modules of the image back*'
+                Should -Invoke Get-PackageSwitchReport -Times 0
+                Should -Invoke Get-UninstalledModuleIds -Times 0
+            }
+
+            It '<Mode>: starts with a broken vc-package.json, and names the file' -ForEach @(@{ Mode = 'admin' }, @{ Mode = 'package' }) {
+                $folder = New-ModeFolder $Mode -Manifest '{ "PlatformVersion": '
+
+                $run = Invoke-StartScript $folder
+
+                $run.ExitCode | Should -Be 0 -Because $run.Output
+                $run.Output | Should -BeLike "*vc-package.json*not valid JSON*"
+            }
         }
 
         It 'says how to get the comparison when the build left no list of its modules' {

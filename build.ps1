@@ -31,12 +31,13 @@ function Install-CustomPackageManifest {
     )
 
     if ($Source -match '^https?://') {
-        Write-Host "Downloading custom package manifest from $Source..." -ForegroundColor Yellow
+        # Neither the message nor an error shows the URL: it may hold a token.
+        Write-Host 'Downloading the package manifest from the URL in CUSTOM_PACKAGES_JSON...' -ForegroundColor Yellow
         try {
             Invoke-WebRequest -Uri $Source -OutFile $DestinationPath -ErrorAction Stop
         }
         catch {
-            throw [System.InvalidOperationException]::new("failed to download custom package manifest from '$Source': $($_.Exception.Message)", $_.Exception)
+            throw [System.InvalidOperationException]::new("failed to download the package manifest from the URL in CUSTOM_PACKAGES_JSON: $($_.Exception.Message.Replace($Source, '<URL>'))")
         }
     }
     else {
@@ -156,9 +157,13 @@ try {
             $backendDir = Join-Path $solutionPath 'backend'
             $publishDir = Join-Path $backendDir 'publish'
             $manifestPath = Get-PackageManifestPath -SolutionFolder $solutionPath
-            $modulesNote = Get-ModulesModeNote -Document $document -IsChosen:$PSBoundParameters.ContainsKey('modulesManagedBy')
-            if ($modulesNote) {
-                Write-Host $modulesNote -ForegroundColor Yellow
+            $moduleSources = Get-ModuleSourceKind -Paths (Split-ModuleSourcePaths (Get-EnvValue -Document $document -Key 'MODULE_SOURCE_PATHS'))
+            if ($moduleSources.Kind -ne 'modulesfolder') {
+                # A whole modules folder takes the place of the image's modules and of the volume, so the mode changes nothing there.
+                $modulesNote = Get-ModulesModeNote -Document $document -IsChosen:$PSBoundParameters.ContainsKey('modulesManagedBy')
+                if ($modulesNote) {
+                    Write-Host $modulesNote -ForegroundColor Yellow
+                }
             }
             if (-not (Get-Command vc-build -CommandType Application, ExternalScript -ErrorAction Ignore)) {
                 throw [System.InvalidOperationException]::new("'vc-build' is not on PATH. Install it with: dotnet tool install -g VirtoCommerce.GlobalTool")
@@ -176,7 +181,6 @@ try {
                 }
                 Write-Host "Building backend ($($channel.Normalized))..." -ForegroundColor Yellow
                 # A modules folder in MODULE_SOURCE_PATHS is bind-mounted over the image's modules, so vc-build installs into it (SPEC §7.3).
-                $moduleSources = Get-ModuleSourceKind -Paths (Split-ModuleSourcePaths (Get-EnvValue -Document $document -Key 'MODULE_SOURCE_PATHS'))
                 $discoveryPath = Join-Path $publishDir 'modules'
                 if ($moduleSources.Kind -eq 'modulesfolder') {
                     $discoveryPath = $moduleSources.Entries[0].Path

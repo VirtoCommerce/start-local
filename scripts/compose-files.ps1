@@ -658,6 +658,15 @@ function Get-SolutionVolumeNames {
     , [string[]]@($suffixes | ForEach-Object { "${Prefix}_$_" })
 }
 
+function Get-ModulesVolumeName {
+    # The volume of platform-modules-sync.yml.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Prefix)
+
+    "${Prefix}_platform-modules"
+}
+
 function Get-SolutionImageNames {
     [CmdletBinding()]
     [OutputType([string[]])]
