@@ -310,7 +310,10 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
             $values = Read-InstallEnv $fixture.PlatformFolder
-            foreach ($key in Get-ServicesOwnedKeys) {
+            # Assigned first: the function returns its array wrapped, and piped or looped over directly it is one item.
+            $ownedKeys = Get-ServicesOwnedKeys
+            $ownedKeys.Count | Should -BeGreaterThan 10
+            foreach ($key in $ownedKeys) {
                 $values.Contains($key) | Should -BeFalse -Because "$key belongs to the services stack"
             }
             $values['COMPOSE_PROJECT_NAME'] | Should -BeExactly 'platform'
@@ -333,7 +336,10 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
             Should -Invoke Read-Host -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Database provider*' }
             $values = Read-InstallEnv $fixture.PlatformFolder
             (Get-ComposeFileList $values['COMPOSE_FILE']) | Should -Contain 'docker-compose/shared-postgres.yml'
-            foreach ($key in Get-ServicesOwnedKeys) {
+            # Assigned first: the function returns its array wrapped, and piped or looped over directly it is one item.
+            $ownedKeys = Get-ServicesOwnedKeys
+            $ownedKeys.Count | Should -BeGreaterThan 10
+            foreach ($key in $ownedKeys) {
                 $values.Contains($key) | Should -BeFalse -Because "$key belongs to the services stack"
             }
         }
@@ -532,6 +538,17 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
 
             Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like 'Build and start*' }
             Should -Invoke Invoke-SolutionBuild -Times 1 -Exactly -ParameterFilter { $Start }
+        }
+
+        It 'builds a migrated folder without asking, and leaves the question whether to start to build.ps1' {
+            $null = New-Item -ItemType Directory -Path $folder
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../fixtures/env/layout1-postgres.env') -Destination (Join-Path $folder '.env')
+            Mock Read-Host { '' }
+
+            $null = Invoke-Install -Folder $folder -NonInteractive $false
+
+            Should -Invoke Read-Host -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Build and start*' }
+            Should -Invoke Invoke-SolutionBuild -Times 1 -Exactly -ParameterFilter { -not $Start }
         }
 
         It 'asks a new user no more questions than 1.x did (6)' {

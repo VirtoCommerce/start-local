@@ -152,6 +152,8 @@ Describe 'Compose contract: remove.ps1 deletes the volumes the compose files dec
         foreach ($provider in 'postgres', 'mysql', 'sqlserver') {
             [string[]]$composeFiles = Get-DefaultComposeFiles -Provider $provider -Https $true
             $composeFiles += Get-ComposeFileName 'es-limited.yml'
+            # A new list is undecided, which has no modules volume.
+            [string[]]$composeFiles = Set-ComposeModulesMode $composeFiles admin
             [string[]]$composeFiles = Update-ComposeFileList -ComposeFiles $composeFiles -HasSourceModules $false
             $folder = New-ComposeFixtureFolder -ComposeFiles $composeFiles -EnvOverrides @{ VOLUME_PREFIX = 'slvol' }
             try {

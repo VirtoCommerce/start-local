@@ -57,7 +57,7 @@ The line `Modules installed` counts one module more than before.
 1. In `src/Acme.Firstmodule.Web/Controllers/Api/FirstmoduleController.cs`, change `Hello world!` to `Hello from my module!`.
 2. Build, and restart the platform:
    ```pwsh
-   dotnet build src/Acme.Firstmodule.Web -p:NuGetAudit=false
+   dotnet build src/Acme.Firstmodule.Web -p:NuGetAudit=false   # in the vc-module-first-module folder
    ```
    ```pwsh
    docker compose restart vc-platform-web   # in the VirtoLocal folder

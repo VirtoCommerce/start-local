@@ -73,28 +73,30 @@ The platform in Docker gets its modules from two places: the **package** that `b
 | | `admin` | `package` |
 |---|---|---|
 | Default for | `stable`, `stable:<N>`, `edge` | `custom`, where you wrote the module list |
-| Installed or updated in the admin UI | stays, over `stop.ps1` and a rebuild; an update stays until a build has the same or a newer version | lost with the container (`stop.ps1`, a rebuild) |
+| Installed or updated in the admin UI | stays, over `stop.ps1` and a rebuild, until a `./build.ps1` has the same or a newer version; an older version that you chose there is replaced by the next build | lost with the container (`stop.ps1`, a rebuild) |
 | Uninstalled in the admin UI | stays out, over a rebuild too | comes back with the next container: `./stop.ps1`, then `./start.ps1` |
 | Added to or removed from the package | applied by `./build.ps1`, except to a module that you updated or uninstalled in the admin UI | applied by `./build.ps1` |
 | Where the modules are | the volume `<prefix>_platform-modules` | the platform's image, no volume |
 
-**The package** is the file you edit to add, remove or pin a module:
-- On `custom` it is your own manifest, the one `CUSTOM_PACKAGES_JSON` names. Do not edit `vc-package.json` there: every build overwrites it with your manifest.
-- On `stable` and `edge` it is `vc-package.json` in the folder. `./build.ps1` also moves the platform and all other modules to the newest versions of the channel.
+**The package** is the file you edit to add or remove a module:
+- On `custom` it is your own manifest, the one `CUSTOM_PACKAGES_JSON` names. It also sets the versions. Do not edit `vc-package.json` there: every build overwrites it with your manifest.
+- On `stable`, `stable:<N>` and `edge` it is `vc-package.json` in the folder. It only says which modules are installed: every `./build.ps1` moves the platform and all of them to the versions of the channel, so a version that you write there does not last. To keep a module at a version of your own, use `custom`.
 
 `build.ps1` does not update a module that only the admin UI installed. Update it there.
 
+After a build, `start.ps1` prints the modules that it kept, removed or left out because of the admin UI.
+
 The modes are about the platform in Docker. With a platform from source, or with a whole `modules` folder in `MODULE_SOURCE_PATHS`, that folder holds the modules, and the mode changes nothing.
 
-**The default** is set once, when the folder gets its first release channel. Changing the channel later keeps the mode, and `build.ps1` prints one line that names the other one. A folder installed with 2.0 before the modes existed keeps `admin`.
+**The default** is set once, when the folder gets its first release channel. A choice of yours is kept while the platform is skipped or runs from source. Changing the channel later keeps the mode, and `build.ps1` prints one line that names the other one. A folder installed with 2.0 before the modes existed keeps `admin`.
 
 **Switching** works in both directions: `./start.ps1 -modulesManagedBy package`, or `admin`.
-- To `package`: every module gets the version of the package. `start.ps1` warns about each module that goes back to an older version, because the database was migrated to the newer one, and names the modules that are not used any more. The volume stays.
+- To `package`: every module gets the version of the package. `start.ps1` warns about each module that goes back to an older version, because the database was migrated to the newer one, and names the modules that are not used any more. When it cannot compare the versions, it says so and tries again at the next start. The volume stays.
 - To `admin`: what the admin UI had installed, updated and uninstalled before is back as it was, and the package applies to everything else.
 
 ## Remove a module
 
-Find your case. `start.ps1` reports a module that you uninstalled in the admin UI and goes on; it still stops at one that is missing for another reason or fails to load.
+Find your case. With `admin`, `start.ps1` reports a module that you uninstalled in the admin UI and goes on. With `package`, it stops and tells you to run `./stop.ps1`, then `./start.ps1`, which brings the module back. In both modes it stops at a module that is missing for another reason or fails to load.
 
 | The module | With `admin` | With `package` |
 |---|---|---|
@@ -106,8 +108,7 @@ Find your case. `start.ps1` reports a module that you uninstalled in the admin U
 - **Database tables stay.** No way of removing a module deletes its tables or its data.
 - **Other modules may need it.** The admin UI refuses to uninstall a module that another one depends on. After a removal from the package, `start.ps1` names the modules that no longer load.
 - **To get one back** that you uninstalled in the admin UI, install it there again. The same helps after an update in the admin UI that failed halfway: the platform deletes the old version first, so the module then counts as uninstalled.
-
-- **The admin UI needs a job engine.** It installs, updates and uninstalls modules only when `VirtoCommerce.BackgroundJobs` is installed. The bundles of `stable` have it; add it to a manifest of your own.
+- **The admin UI needs a job engine.** It installs, updates and uninstalls modules only when `VirtoCommerce.BackgroundJobs` is installed; otherwise its message says so. The bundle of `stable` has it. Add it to a manifest of your own.
 
 **The platform no longer starts after an uninstall.** With `package`, `./stop.ps1` and `./start.ps1` bring the module back. With `admin`, the admin UI that would install it again is down too. Start from the modules of the package: run `./stop.ps1`, `docker volume rm <prefix>_platform-modules` and `./start.ps1`. The database stays; what you installed, updated or uninstalled in the admin UI has to be done again.
 
@@ -212,7 +213,9 @@ The groups go from what you choose most often to what the scripts maintain. In e
 
 `COMPOSE_FILE` lists the stack: the database, the platform, Elasticsearch, Kibana, Redis, Mailpit, the storefront, plus small link files that wire two parts together and `.https` overlays. Pick parts with the `-skip*` switches and `-dbProvider`; do not hand-edit the link files and overlays, because every script run adds the missing ones and removes the ones that no longer apply. Your own override files stay listed after the built-in files, so you can add them by hand.
 
-`docker-compose/es-limited.yml` is the one opt-in file: add it to `COMPOSE_FILE` to run Elasticsearch single-node, without memory locking (for hosts that cap kernel resource limits, such as cloud VMs and CI). It is safe over existing data.
+`docker-compose/modules-admin.yml`, `modules-package.yml` and `modules-undecided.yml` save [who decides about the modules](#who-decides-about-the-modules): change that with `-modulesManagedBy`, not by hand.
+
+`docker-compose/es-limited.yml` is the one file to add by hand: add it to `COMPOSE_FILE` to run Elasticsearch single-node, without memory locking (for hosts that cap kernel resource limits, such as cloud VMs and CI). It is safe over existing data.
 
 ## 📧 Test e-mails (Mailpit)
 

@@ -278,7 +278,10 @@ Describe 'StackRole' -Tag 'Unit' {
             $null = Update-EnvForRole -Document $script:Document -SolutionFolder $script:PlatformFolder -Template $script:Template
 
             $table = Get-EnvTable -Document $script:Document
-            foreach ($key in Get-ServicesOwnedKeys) {
+            # Assigned first: the function returns its array wrapped, and piped or looped over directly it is one item.
+            $ownedKeys = Get-ServicesOwnedKeys
+            $ownedKeys.Count | Should -BeGreaterThan 10
+            foreach ($key in $ownedKeys) {
                 $table.Contains($key) | Should -BeFalse -Because "$key belongs to the services stack"
             }
         }

@@ -49,7 +49,7 @@ Run these in the `VirtoLocal` folder:
 ```pwsh
 ./start.ps1      # start the stack, or apply a change in .env
 ./stop.ps1       # stop it and keep all data
-./build.ps1      # update the platform and the modules to the newest versions of your release channel
+./build.ps1      # build again: the newest versions of stable or edge, or what your own package manifest lists
 ./remove.ps1     # delete the stack with all its data; add -keepData to keep the data
 ```
 

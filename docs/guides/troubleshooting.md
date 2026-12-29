@@ -35,4 +35,4 @@ docker system prune -af
 ```
 
 > [!WARNING]
-> These commands remove cache/data on the host globally, not just for this solution. Subsequent builds of other projects will be slower until their caches are repopulated, and `docker system prune` will also delete any stopped containers and dangling images from unrelated projects.
+> These commands remove cache/data on the host globally, not just for this solution. Subsequent builds of other projects will be slower until their caches are repopulated, and `docker system prune -af` also deletes all stopped containers and every image that no container uses. After `./stop.ps1` that includes the images of this folder: run `./build.ps1` before the next start.
