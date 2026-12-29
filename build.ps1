@@ -8,6 +8,9 @@ param (
     [string]$releaseChannel,
     [string]$customPackagesJson,
     [string]$customFrontendUrl,
+    # Who decides about the platform's modules: admin (the admin UI) or package (the package manifest).
+    [ValidateSet('admin', 'package')]
+    [string]$modulesManagedBy,
     [Obsolete("Use -releaseChannel")]
     [string]$vcSolutionVersion,
     [switch]$installSampleData,
@@ -84,7 +87,7 @@ if ($PSBoundParameters.ContainsKey('customPackagesJson')) {
 $solutionPath = (Resolve-Path -LiteralPath $solutionFolder -ErrorAction Stop).Path
 Push-Location -LiteralPath $solutionPath
 try {
-    Invoke-StartLocalMigration $solutionPath | Out-Null
+    $migration = Invoke-StartLocalMigration $solutionPath
 
     $envPath = Join-Path $solutionPath '.env'
     if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
@@ -92,6 +95,11 @@ try {
         exit 1
     }
     $document = Read-EnvFile -Path $envPath
+    # D13: as this run finds them. A folder without a build has no modules yet that a default could take away.
+    $savedModulesMode = Get-ModulesMode (Get-EnvComposeFiles $document)
+    $isFirstChannel = ($migration -and $migration.Changes.Count -gt 0) -or
+        [string]::IsNullOrWhiteSpace((Get-EnvValue -Document $document -Key 'RELEASE_CHANNEL')) -or
+        -not (Test-Path -LiteralPath (Get-PackageManifestPath -SolutionFolder $solutionPath) -PathType Leaf)
 
     $isNonInteractive = Test-NonInteractive -Switch $nonInteractive.IsPresent -InputRedirected ([Console]::IsInputRedirected) -CiValue ([string]$env:CI)
 
@@ -118,6 +126,7 @@ try {
         exit 1
     }
     $missingKeys = Request-RequiredEnvKeys -Document $document -NonInteractive $isNonInteractive -BaseDirectory $callerDirectory
+    Update-ModulesMode -Document $document -Bound $PSBoundParameters -SavedMode $savedModulesMode -IsFirstChannel $isFirstChannel
     Write-EnvFile -Document $document -Path $envPath
     if ($missingKeys.Count -gt 0) {
         Write-ScriptError "set $($missingKeys -join ', ') in $envPath, or pass the matching parameter."
@@ -150,6 +159,10 @@ try {
             $backendDir = Join-Path $solutionPath 'backend'
             $publishDir = Join-Path $backendDir 'publish'
             $manifestPath = Get-PackageManifestPath -SolutionFolder $solutionPath
+            $modulesNote = Get-ModulesModeNote -Document $document -IsChosen:$PSBoundParameters.ContainsKey('modulesManagedBy')
+            if ($modulesNote) {
+                Write-Host $modulesNote -ForegroundColor Yellow
+            }
             if (-not (Get-Command vc-build -CommandType Application, ExternalScript -ErrorAction Ignore)) {
                 throw [System.InvalidOperationException]::new("'vc-build' is not on PATH. Install it with: dotnet tool install -g VirtoCommerce.GlobalTool")
             }

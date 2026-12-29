@@ -1,0 +1,3 @@
+# Marker, maintained by the scripts: the package manifest decides about the modules (-modulesManagedBy package, D13). It
+# declares nothing: it keeps platform-modules-sync.yml, and with it the modules volume, out of the stack.
+x-start-local: {}

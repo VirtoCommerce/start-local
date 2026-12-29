@@ -154,9 +154,18 @@ function Invoke-PayloadInstall {
     # 0. A layout-1 .env that cannot migrate fails here, before the copy replaces the old scripts with guards.
     $existingEnvPath = Join-Path $TargetFolder '.env'
     $isNewFolder = -not (Test-Path -LiteralPath $existingEnvPath -PathType Leaf)
+    # D13: the modules mode as this run finds it, and whether 2.0 was installed here with a channel. remove -keepData leaves
+    # only .env and vc-package.json; a .env written beforehand comes with neither file.
+    $savedModulesMode = ''
+    $isFirstChannel = $true
     if (-not $isNewFolder) {
         $existingDocument = Read-EnvFile -Path $existingEnvPath
-        if ((Get-EnvLayout -Document $existingDocument) -lt 2) {
+        $savedModulesMode = Get-ModulesMode (Get-EnvComposeFiles $existingDocument)
+        if ((Get-EnvLayout -Document $existingDocument) -ge 2) {
+            $isInstalled = (Test-Path -LiteralPath (Join-Path $TargetFolder 'start.ps1') -PathType Leaf) -or (Test-Path -LiteralPath (Get-PackageManifestPath -SolutionFolder $TargetFolder) -PathType Leaf)
+            $isFirstChannel = -not $isInstalled -or [string]::IsNullOrWhiteSpace((Get-EnvValue -Document $existingDocument -Key 'RELEASE_CHANNEL'))
+        }
+        else {
             $null = Convert-EnvToLayout2 -Document $existingDocument -Template (Read-EnvFile -Path (Join-Path $PayloadPath '.env.example'))
         }
     }
@@ -238,6 +247,7 @@ function Invoke-PayloadInstall {
             Write-Warning $warning
         }
     }
+    Update-ModulesMode -Document $document -Bound $options -SavedMode $savedModulesMode -IsFirstChannel $isFirstChannel
     Write-EnvFile -Document $document -Path $envPath
     if ($missingKeys.Count -gt 0) {
         Write-ScriptError "set $($missingKeys -join ', ') in $envPath, or pass the matching parameter, then run the installer again."

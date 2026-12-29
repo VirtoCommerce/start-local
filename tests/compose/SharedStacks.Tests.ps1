@@ -45,7 +45,7 @@ BeforeAll {
         'docker-compose/shared-postgres.yml', 'docker-compose/shared-elasticsearch.yml', 'docker-compose/shared-redis.yml', 'docker-compose/shared-mailpit.yml'
         'docker-compose/platform.yml', 'docker-compose/frontend.yml', 'docker-compose/platform-frontend.yml'
         'docker-compose/platform-shared.yml', 'docker-compose/platform-shared-postgres.yml'
-        'docker-compose/platform-shared-elasticsearch.yml', 'docker-compose/platform-shared-redis.yml', 'docker-compose/platform-shared-mailpit.yml'
+        'docker-compose/platform-shared-elasticsearch.yml', 'docker-compose/platform-shared-redis.yml', 'docker-compose/platform-shared-mailpit.yml', 'docker-compose/platform-modules-sync.yml'
     )
     $script:platformFiles.Https = @(
         'docker-compose.yml', 'docker-compose/https.yml', 'docker-compose/shared-certs.yml', 'docker-compose/shared-network.yml'
@@ -53,7 +53,7 @@ BeforeAll {
         'docker-compose/platform.yml', 'docker-compose/platform.https.yml'
         'docker-compose/frontend.yml', 'docker-compose/frontend.https.yml', 'docker-compose/platform-frontend.yml'
         'docker-compose/platform-shared.yml', 'docker-compose/platform-shared.https.yml', 'docker-compose/platform-shared-postgres.yml'
-        'docker-compose/platform-shared-elasticsearch.yml', 'docker-compose/platform-shared-elasticsearch.https.yml', 'docker-compose/platform-shared-redis.yml', 'docker-compose/platform-shared-mailpit.yml'
+        'docker-compose/platform-shared-elasticsearch.yml', 'docker-compose/platform-shared-elasticsearch.https.yml', 'docker-compose/platform-shared-redis.yml', 'docker-compose/platform-shared-mailpit.yml', 'docker-compose/platform-modules-sync.yml'
     )
 }
 
@@ -148,7 +148,7 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             $platform.environment.DatabaseProvider | Should -Be $DatabaseProvider
             $platform.environment.ConnectionStrings__VirtoCommerce | Should -BeLike '*Database=VirtoCommerce_platform*'
             $platform.environment.ConnectionStrings__VirtoCommerce | Should -BeLike '*Password=OnlyInServicesEnv1*'
-            @($platform.depends_on.PSObject.Properties.Name) | Should -Be @('modules-sync')
+            $platform.depends_on | Should -BeNullOrEmpty
         }
 
         It 'gets its isolation keys: database, scope, channels and Redis database' {

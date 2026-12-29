@@ -10,6 +10,7 @@
 . "$PSScriptRoot/source-mode.ps1"
 . "$PSScriptRoot/shared-compose.ps1"
 . "$PSScriptRoot/release-channel.ps1"
+. "$PSScriptRoot/modules-mode.ps1"
 . "$PSScriptRoot/options.ps1"
 . "$PSScriptRoot/migrate.ps1"
 . "$PSScriptRoot/settings-file.ps1"

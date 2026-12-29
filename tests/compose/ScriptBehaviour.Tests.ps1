@@ -267,7 +267,7 @@ Describe 'es-setup kibana_system loop' -Tag 'Compose' -Skip:(-not $script:hasToo
 # The modules-sync container: the volume follows the image, and keeps what the admin UI installed or updated.
 Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
     BeforeAll {
-        $script:Sync = Get-RenderedShell -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -Service 'modules-sync'
+        $script:Sync = Get-RenderedShell -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/platform-modules-sync.yml' -Service 'modules-sync'
         $script:Root = Join-Path (Get-TestScratchRoot) "sl-modules-$([guid]::NewGuid().ToString('N'))"
         $null = New-Item -ItemType Directory -Path $script:Root
 

@@ -86,7 +86,8 @@ Describe 'Compose file catalog' -Tag 'Unit' {
             $markers = @($script:ComposeFileCatalog |
                     Where-Object { $_.Kind -ceq 'shared' -and $_.Feature -notin $script:DbProviders -and $_.Roles -ccontains $role } | ForEach-Object { $_.Name })
             foreach ($provider in $providers) {
-                foreach ($features in @($everyFeature), @($everyFeature | Where-Object { $_ -cne $platform })) {
+                # modules-package.yml excludes platform-modules-sync.yml, so one list goes without it.
+                foreach ($features in @($everyFeature), @($everyFeature | Where-Object { $_ -cne $platform }), @($everyFeature | Where-Object { $_ -cne $script:ComposeModulesPackageFile })) {
                     [string[]]$list = Update-ComposeFileList -ComposeFiles (@($features) + $markers + $provider.Name) -HasSourceModules $true `
                         -Role $role -GeneratedFiles $generated -ComposeVersion '5.7.0' -WarningAction SilentlyContinue
                     foreach ($name in $list) {

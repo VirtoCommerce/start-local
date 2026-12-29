@@ -95,7 +95,8 @@ Describe 'Migrate' -Tag 'Unit' {
             $document = Read-Fixture "layout1-$Provider"
             $null = Convert-EnvToLayout2 -Document $document -Template $script:Template
 
-            $expected = ConvertTo-ComposeFileValue (Set-ComposeFeature (Get-DefaultComposeFiles $Provider -Https $false) kibana $true)
+            # The modules mode is not saved yet: it follows the release channel, which 1.x never wrote to .env (D13).
+            $expected = (ConvertTo-ComposeFileValue (Set-ComposeFeature (Get-DefaultComposeFiles $Provider -Https $false) kibana $true)).Replace(';docker-compose/platform-modules-sync.yml', '')
             Get-EnvValue -Document $document -Key 'COMPOSE_FILE' | Should -BeExactly $expected
             $expected | Should -Not -Match 'https'
             # 1.x always ran Kibana, so an upgraded folder keeps it; only a new one starts without.
@@ -111,7 +112,8 @@ Describe 'Migrate' -Tag 'Unit' {
 
             $result = Convert-EnvToLayout2 -Document $document -Template $script:Template
 
-            $expected = ConvertTo-ComposeFileValue (Set-ComposeFeature (Get-DefaultComposeFiles $Provider -Https $false) kibana $true)
+            # The modules mode is not saved yet: it follows the release channel, which 1.x never wrote to .env (D13).
+            $expected = (ConvertTo-ComposeFileValue (Set-ComposeFeature (Get-DefaultComposeFiles $Provider -Https $false) kibana $true)).Replace(';docker-compose/platform-modules-sync.yml', '')
             Get-EnvValue -Document $document -Key 'COMPOSE_FILE' | Should -BeExactly $expected
             $result.Changes | Should -Contain "Set COMPOSE_FILE=$expected (from DB_PROVIDER=$Value)"
         }

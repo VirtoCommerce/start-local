@@ -67,7 +67,9 @@ function Convert-EnvToLayout2 {
     }
 
     # 1.x always ran Kibana, which a new folder leaves out: an upgraded one keeps it.
-    $composeFile = ConvertTo-ComposeFileValue (Set-ComposeFeature -ComposeFiles (Get-DefaultComposeFiles -Provider $provider -Https $false) -Feature 'kibana' -Enabled $true)
+    # The modules mode follows the release channel, which .env of 1.x does not have: neither is listed yet (Update-ModulesMode).
+    $composeFiles = Set-ComposeFeature -ComposeFiles (Get-DefaultComposeFiles -Provider $provider -Https $false) -Feature 'kibana' -Enabled $true
+    $composeFile = ConvertTo-ComposeFileValue ([string[]]@($composeFiles | Where-Object { $_ -cne $script:ComposeModulesSyncFile }))
     Set-EnvValue -Document $Document -Key 'COMPOSE_FILE' -Value $composeFile
     $changes.Add("Set COMPOSE_FILE=$composeFile (from DB_PROVIDER=$providerValue)")
 
@@ -93,7 +95,7 @@ function Convert-EnvToLayout2 {
     $notes.Add('This folder keeps running in HTTP mode, so its URLs stay the same.')
     $notes.Add("Published ports now bind to $(Get-EnvValue -Document $Document -Key 'BIND_ADDRESS') only. To reach the stack from other machines again, set BIND_ADDRESS=0.0.0.0 in .env.")
     $notes.Add('Redis is now a cache without a volume. The old virto_redisdata volume is left alone; a full remove deletes it.')
-    $notes.Add('The platform modules now follow the image, so they match the rebuilt platform. Install the modules you had added from the admin UI again. The old virto_modules-data volume is left alone; a full remove deletes it.')
+    $notes.Add('The platform modules now follow the image, so they match the rebuilt platform. The modules you had added from the admin UI are not carried over: install them again, or on the custom channel add them to your package manifest. The old virto_modules-data volume is left alone; a full remove deletes it.')
     $notes.Add("The platform now sends its e-mails to Mailpit, a test mailbox that delivers none: http://localhost:$(Get-EnvValue -Document $Document -Key 'MAILPIT_PORT'). To keep the platform's own mail settings, run ./start.ps1 -skipMailpit.")
 
     & $result

@@ -94,6 +94,8 @@ $script:ComposeFileCatalog = & {
     }
     $entries.Add((New-ComposeCatalogEntry 'platform.yml' 'feature' -Feature 'platform' -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'platform.https.yml' 'overlay' -OverlayOf 'platform.yml' -Roles $platformRoles))
+    # A marker without Requires: the choice survives a stack whose platform is skipped or runs from source (D13).
+    $entries.Add((New-ComposeCatalogEntry 'modules-package.yml' 'optin' -Feature 'packageModules' -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'elasticsearch.yml' 'feature' -Feature 'elasticsearch' -Roles $serverRoles))
     $entries.Add((New-ComposeCatalogEntry 'elasticsearch.https.yml' 'overlay' -OverlayOf 'elasticsearch.yml' -Roles $serverRoles))
     $entries.Add((New-ComposeCatalogEntry 'shared-elasticsearch.yml' 'shared' -Feature 'elasticsearch' -Requires 'shared-network.yml' -Roles $platform))
@@ -133,6 +135,8 @@ $script:ComposeFileCatalog = & {
     $entries.Add((New-ComposeCatalogEntry 'platform-shared-redis.yml' 'link' -Requires 'platform.yml', 'shared-redis.yml' -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-shared-mailpit.yml' 'link' -Requires 'platform.yml', 'shared-mailpit.yml' -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-frontend.yml' 'link' -Requires 'platform.yml', 'frontend.yml' -Roles $platformRoles))
+    # Before platform-modules.yml, whose bind mount of a whole modules folder replaces this volume.
+    $entries.Add((New-ComposeCatalogEntry 'platform-modules-sync.yml' 'link' -Requires 'platform.yml' -Excludes 'modules-package.yml' -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'platform-modules.yml' 'link' -Requires 'platform.yml' -Generated $true -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'platform-peers.yml' 'link' -Requires 'platform.yml' -Generated $true -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-extra-ca.yml' 'link' -Requires 'platform.yml' -Generated $true -Roles $platformRoles))
@@ -438,7 +442,7 @@ function Set-ComposeFeature {
     [OutputType([string[]])]
     param(
         [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][string[]]$ComposeFiles,
-        [Parameter(Mandatory, Position = 1)][ValidateSet('platform', 'elasticsearch', 'kibana', 'redis', 'mailpit', 'frontend', 'esLimited')][string]$Feature,
+        [Parameter(Mandatory, Position = 1)][ValidateSet('platform', 'elasticsearch', 'kibana', 'redis', 'mailpit', 'frontend', 'esLimited', 'packageModules')][string]$Feature,
         [Parameter(Mandatory, Position = 2)][bool]$Enabled,
         [ValidateSet('', 'services', 'platform', IgnoreCase = $false)][AllowEmptyString()][string]$Role = ''
     )

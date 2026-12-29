@@ -176,7 +176,7 @@ Describe 'Start' -Tag 'Unit' {
             Invoke-Start -Folder $folder | Should -Be 0
 
             $generated | Should -Not -Exist
-            (Get-EnvValue -Document (Read-EnvFile (Join-Path $folder '.env')) -Key 'COMPOSE_FILE') | Should -Not -BeLike '*platform-modules*'
+            (Get-EnvValue -Document (Read-EnvFile (Join-Path $folder '.env')) -Key 'COMPOSE_FILE') | Should -Not -BeLike '*platform-modules.yml*'
         }
 
         It 'keeps every file listed in the on-disk COMPOSE_FILE until the preflight has passed' {

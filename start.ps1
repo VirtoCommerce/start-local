@@ -8,6 +8,9 @@ param (
     [ValidateSet('postgres', 'mysql', 'sqlserver')]
     [string]$dbProvider,
     [switch]$allowInsecureHttp,
+    # Who decides about the platform's modules: admin (the admin UI) or package (the package manifest).
+    [ValidateSet('admin', 'package')]
+    [string]$modulesManagedBy,
     # --- Skip parts ---
     [switch]$skipPlatform,
     [switch]$skipFrontend,
@@ -61,6 +64,9 @@ try {
         Write-Warning $warning
     }
     $missingKeys = Request-RequiredEnvKeys -Document $document -NonInteractive $isNonInteractive -BaseDirectory $callerDirectory -ForStart
+    if ($PSBoundParameters.ContainsKey('modulesManagedBy')) {
+        Update-ModulesMode -Document $document -Bound $PSBoundParameters -SavedMode '' -IsFirstChannel $false
+    }
     if (-not $isNonInteractive -and $missingKeys.Count -gt 0) {
         # A non-interactive run reports its missing keys in the preflight, first and alone: they are the cause.
         Write-ScriptError "set $($missingKeys -join ', ') in $envPath."

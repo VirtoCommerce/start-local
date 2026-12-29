@@ -18,8 +18,9 @@ $script:SkipSwitchFeatures = [ordered]@{
 # database provider, the HTTPS mode and the Elasticsearch version, and uses no Kibana.
 $script:RoleIgnoredSwitches = @{
     services = [ordered]@{
-        skipPlatform = 'a services stack runs no platform'
-        skipFrontend = 'a services stack runs no storefront'
+        skipPlatform     = 'a services stack runs no platform'
+        skipFrontend     = 'a services stack runs no storefront'
+        modulesManagedBy = 'a services stack runs no platform'
     }
     platform = [ordered]@{
         dbProvider           = 'the database provider follows the services stack'

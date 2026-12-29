@@ -18,7 +18,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
         'platform-postgres.yml',
         'platform-elasticsearch.yml', 'platform-elasticsearch.https.yml',
         'platform-redis.yml', 'platform-mailpit.yml',
-        'platform-frontend.yml'
+        'platform-frontend.yml', 'platform-modules-sync.yml'
         $actual = Get-DefaultComposeFiles -Provider postgres
         $actual | Should -Be $expected
     }
@@ -394,7 +394,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
                         'shared-certs.yml',
                         'platform-shared.yml', 'platform-shared.https.yml', 'platform-shared-alias.yml', 'platform-shared-postgres.yml',
                         'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml', 'platform-shared-mailpit.yml',
-                        'platform-frontend.yml'))
+                        'platform-frontend.yml', 'platform-modules-sync.yml'))
             }
 
             It 'keeps the shared links apart from the standalone ones' {
@@ -485,7 +485,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
 
                 $result = Update-ComposeFileList $files $false -WarningVariable warnings -WarningAction SilentlyContinue
 
-                $result | Should -Be (Compose 'yml', 'postgres.yml', 'platform.yml', 'platform-postgres.yml')
+                $result | Should -Be (Compose 'yml', 'postgres.yml', 'platform.yml', 'platform-postgres.yml', 'platform-modules-sync.yml')
                 $warnings | Should -HaveCount 2
                 ($warnings -join "`n") | Should -BeLike '*STACK_ROLE*'
             }
@@ -788,7 +788,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
                 $script:FirstRun = Compose 'yml', 'https.yml', 'shared-network.yml', 'shared-postgres.yml', 'platform.yml', 'platform.https.yml',
                 'shared-elasticsearch.yml', 'shared-redis.yml', 'shared-mailpit.yml', 'frontend.yml', 'frontend.https.yml', 'shared-certs.yml',
                 'platform-shared.yml', 'platform-shared.https.yml', 'platform-shared-postgres.yml',
-                'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml', 'platform-shared-mailpit.yml', 'platform-frontend.yml'
+                'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml', 'platform-shared-mailpit.yml', 'platform-frontend.yml', 'platform-modules-sync.yml'
             }
 
             It 'fills a Docker platform list from the services stack' {

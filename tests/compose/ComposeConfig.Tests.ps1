@@ -493,6 +493,25 @@ Describe 'Compose: the platform''s modules' -Tag 'Compose' -Skip:(-not $script:h
         # Not over the image's modules folder, or Docker would fill the empty volume by itself, without the record.
         ($sync.volumes | Where-Object { $_.source -eq 'platform-modules' }).target | Should -Not -BeLike '/opt/virtocommerce/platform/modules*'
     }
+
+    It 'has no volume and no sync when the package decides: the platform uses the modules of its image' {
+        $files = Set-ComposeFeature (Get-DefaultComposeFiles -Provider postgres) packageModules $true
+        $folder = New-ComposeFixtureFolder -ComposeFiles $files
+        try {
+            $config = Invoke-ComposeConfigJson $folder
+        }
+        finally {
+            Remove-Item -LiteralPath (Split-Path $folder -Parent) -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        $platform = $config.services.'vc-platform-web'
+        @($platform.volumes | Where-Object { $_.target -like '/opt/virtocommerce/platform/modules*' }) | Should -HaveCount 0
+        # The uploaded files stay on their volumes.
+        @($platform.volumes | Where-Object { $_.target -like '/opt/virtocommerce/platform/wwwroot/*' }) | Should -HaveCount 2
+        $config.services.PSObject.Properties.Name | Should -Not -Contain 'modules-sync'
+        $config.volumes.PSObject.Properties.Name | Should -Not -Contain 'platform-modules'
+        $platform.depends_on.PSObject.Properties.Name | Should -Not -Contain 'modules-sync'
+    }
 }
 
 Describe 'Compose V13: generated platform-modules' -Tag 'Compose' -Skip:(-not $script:hasDocker) {

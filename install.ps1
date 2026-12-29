@@ -13,6 +13,10 @@ param (
     [string]$customPackagesJson,
     [string]$customFrontendUrl,
     [switch]$allowInsecureHttp,
+    # Who decides about the platform's modules: admin (the admin UI) or package (the package manifest). Without it, the
+    # folder's first release channel sets it: package on custom, else admin.
+    [ValidateSet('admin', 'package')]
+    [string]$modulesManagedBy,
     # --- Skip parts ---
     [switch]$skipPlatform,
     [switch]$skipFrontend,
