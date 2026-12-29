@@ -298,7 +298,7 @@ function Format-EnvDocument {
     $knownTitles = @($script:EnvEarlierGroups) + $script:EnvOwnGroup
 
     # The document's keys (of a repeated one the last, which Compose uses), each with the user's comments above it. Read its
-    # keys and count with the methods: PowerShell takes $pairs.Count for the entry of a user's key named COUNT.
+    # keys and count with the methods: PowerShell takes $pairs.Count for the entry of a user's key named Count.
     $pairs = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
     $looseComments = [System.Collections.Generic.List[object]]::new()
     $pending = [System.Collections.Generic.List[object]]::new()

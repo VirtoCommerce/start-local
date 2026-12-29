@@ -155,7 +155,7 @@ function Test-NonInteractive {
 
 function Get-MissingRequiredKeys {
     # The required .env keys (env-first P12) that are empty: COMPOSE_FILE and RELEASE_CHANNEL, plus
-    # CUSTOM_PACKAGES_JSON on the custom channel. -ForStart: COMPOSE_FILE only (start never reads the channel).
+    # CUSTOM_PACKAGES_JSON on the custom channel. -ForStart: COMPOSE_FILE only (start works without a channel).
     # By role: a services stack needs no release channel (shared-services P13), and a platform stack's COMPOSE_FILE is not
     # asked for: Update-EnvForRole fills it from the services stack (shared-services P16), and when it cannot, the role
     # check names SERVICES_FOLDER instead.

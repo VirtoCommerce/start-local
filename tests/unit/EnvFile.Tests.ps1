@@ -305,10 +305,15 @@ Describe 'EnvFile' -Tag 'Unit' {
             (Get-EnvValue $document 'sl_url') | Should -BeExactly 'http://a'
             Remove-EnvKey $document 'SL_URL' | Should -BeTrue
             (Get-EnvValue $document 'sl_url') | Should -BeExactly 'http://a'
+
+            $document = ConvertFrom-EnvText "es_port=1`n"
+            $null = Add-MissingEnvKeys $document $script:Example
+            (Get-EnvValue $document 'ES_PORT') | Should -BeExactly '9200' -Because 'the user''s es_port is another key'
+            (Get-EnvValue $document 'es_port') | Should -BeExactly '1'
         }
 
         # PowerShell reads $table.Count as the entry of that name.
-        It 'takes a key with the name of a dictionary property: <Key>' -ForEach @(@{ Key = 'COUNT' }, @{ Key = 'KEYS' }, @{ Key = 'VALUES' }) {
+        It 'takes a key with the name of a dictionary property: <Key>' -ForEach @(@{ Key = 'Count' }, @{ Key = 'Keys' }, @{ Key = 'Values' }, @{ Key = 'COUNT' }) {
             $document = ConvertFrom-EnvText "$Key=5`nES_PORT=9201`n"
 
             Format-EnvDocument $document $script:Example

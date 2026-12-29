@@ -510,20 +510,28 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -Not -BeLike '*The non-interactive run failed*'
         }
 
-        # The platform asks for a new password at the first sign-in, so the next start of nearly every new user gets here.
         # The jobs of a platform are in its memory: an import from before its start is over, whatever the database says.
-        It 'tells the import script whether this start has started the platform (<Expected>)' -ForEach @(
-            @{ StartedAt = { [datetimeoffset]::UtcNow.AddSeconds(1).ToString('o') }; Expected = $true }
-            @{ StartedAt = { [datetimeoffset]::UtcNow.AddHours(-1).ToString('o') }; Expected = $false }
+        It 'tells the import script whether this start has started the platform (<Label>: <Expected>)' -ForEach @(
+            @{ Label = 'started in this run'; Hours = 1; Problem = $null; Values = @{}; Expected = $true }
+            @{ Label = 'was running already'; Hours = -1; Problem = $null; Values = @{}; Expected = $false }
+            @{ Label = 'Docker does not say'; Hours = 0; Problem = 'did not answer'; Values = @{}; Expected = $false }
+            @{ Label = 'from source, always started again'; Hours = -1; Problem = $null; Values = @{ PLATFORM_SOURCE_PATH = 'prebuilt' }; Expected = $true }
         ) {
-            $global:StartScriptStates = & $StartedAt
-            Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = $global:StartScriptStates; Problem = $null } }
-            $folder = New-TestSolutionFolder
+            $startedAt = if (-not $Problem) { [datetimeoffset]::UtcNow.AddHours($Hours).ToString('o') }
+            $global:StartScriptStates = [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = $startedAt; Problem = $Problem }
+            Mock Get-ServiceState { $global:StartScriptStates }
+            $folder = if ($Values.Count -gt 0) {
+                New-TestSolutionFolder -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml' -Values @{ PLATFORM_SOURCE_PATH = New-PrebuiltPlatformFolder }
+            }
+            else {
+                New-TestSolutionFolder
+            }
             Set-Content -LiteralPath (Join-Path $folder 'scripts/setup-sampledata.ps1') -Value 'param($ApiUrl, $Token, $GetToken, $Monitor, [switch]$IsPlatformNew) Write-Host "new: $IsPlatformNew"; exit 0'
 
             (Invoke-StartScript $folder -InstallSampleData).Output | Should -BeLike "*new: $Expected*"
         }
 
+        # The platform asks for a new password at the first sign-in, so the next start of nearly every new user gets here.
         It 'warns, names ADMIN_PASSWORD, prints the URLs and exits 0 when the platform refuses the admin password' {
             $folder = New-TestSolutionFolder
             Mock Get-AuthToken { $null }
@@ -609,11 +617,11 @@ Describe 'start.ps1' -Tag 'Unit' {
             }
 
             It 'admin: prints what the sync kept, removed or left out' {
-                Mock Get-ModulesSyncResult { [pscustomobject]@{ Lines = [string[]]@('Kept Cart 3.10.0 from the admin UI: the image has 3.2.0', 'The modules follow the image'); Failed = $false } }
+                Mock Get-ModulesSyncResult { [pscustomobject]@{ Lines = [string[]]@('Kept Cart 3.10.0 from the admin UI: the image has 3.2.0', 'Removed Orders: the image no longer has it', 'Left out Quote: uninstalled', 'Skipped NoModule: it has no module.manifest', 'The modules follow the image'); Failed = $false } }
 
                 $run = Invoke-StartScript (New-ModeFolder admin)
 
-                $run.Output | Should -BeLike '*Kept Cart 3.10.0 from the admin UI*'
+                $run.Output | Should -BeLike '*Kept Cart 3.10.0 from the admin UI*Removed Orders:*Left out Quote:*Skipped NoModule:*'
                 $run.Output | Should -Not -BeLike '*The modules follow the image*'
             }
 
@@ -625,6 +633,17 @@ Describe 'start.ps1' -Tag 'Unit' {
 
                 $run.ExitCode | Should -Be 1
                 $run.Output | Should -BeLike '*No space left on device*docker compose logs modules-sync*'
+            }
+
+            It 'admin: does not blame the sync when up fails for another reason' {
+                Mock Invoke-DockerCompose { 'port is already allocated'; $global:LASTEXITCODE = 1 } -ParameterFilter { $args -contains 'up' }
+                Mock Get-ModulesSyncResult { [pscustomobject]@{ Lines = [string[]]@('The modules follow the image'); Failed = $false } }
+
+                $run = Invoke-StartScript (New-ModeFolder admin)
+
+                $run.ExitCode | Should -Be 1
+                $run.Output | Should -BeLike '*port is already allocated*'
+                $run.Output | Should -Not -BeLike '*modules-sync*'
             }
 
             It 'package: compares with the volume of this stack before up, prints the warnings and then records them; says how to get a missing module back' {
@@ -673,6 +692,7 @@ Describe 'start.ps1' -Tag 'Unit' {
 
                 $run.ExitCode | Should -Be 0 -Because $run.Output
                 $run.Output | Should -BeLike "*vc-package.json*not valid JSON*"
+                $run.Output | Should -Not -BeLike '*No package manifest*'
             }
         }
 

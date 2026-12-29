@@ -84,14 +84,14 @@ The platform in Docker gets its modules from two places: the **package** that `b
 
 `build.ps1` does not update a module that only the admin UI installed. Update it there.
 
-After a build, `start.ps1` prints the modules that it kept, removed or left out because of the admin UI.
+After a build, `start.ps1` prints the modules that it kept or left out because of the admin UI, and the ones that it removed because the package no longer has them. It names the ones left out at every start.
 
 The modes are about the platform in Docker. With a platform from source, or with a whole `modules` folder in `MODULE_SOURCE_PATHS`, that folder holds the modules, and the mode changes nothing.
 
 **The default** is set once, when the folder gets its first release channel. A choice of yours is kept while the platform is skipped or runs from source. Changing the channel later keeps the mode, and `build.ps1` prints one line that names the other one. A folder installed with 2.0 before the modes existed keeps `admin`.
 
 **Switching** works in both directions: `./start.ps1 -modulesManagedBy package`, or `admin`.
-- To `package`: every module gets the version of the package. `start.ps1` warns about each module that goes back to an older version, because the database was migrated to the newer one, and names the modules that are not used any more. When it cannot compare the versions, it says so and tries again at the next start. The volume stays.
+- To `package`: every module gets the version of the package. `start.ps1` warns about each module that goes back to an older version, because the database was migrated to the newer one, and names the modules that are not used any more. When it cannot read the modules or the package, it says so and tries again at the next start. The volume stays.
 - To `admin`: what the admin UI had installed, updated and uninstalled before is back as it was, and the package applies to everything else.
 
 ## Remove a module
@@ -215,7 +215,7 @@ The groups go from what you choose most often to what the scripts maintain. In e
 
 `docker-compose/modules-admin.yml`, `modules-package.yml` and `modules-undecided.yml` save [who decides about the modules](#who-decides-about-the-modules): change that with `-modulesManagedBy`, not by hand.
 
-`docker-compose/es-limited.yml` is the one file to add by hand: add it to `COMPOSE_FILE` to run Elasticsearch single-node, without memory locking (for hosts that cap kernel resource limits, such as cloud VMs and CI). It is safe over existing data.
+`docker-compose/es-limited.yml` is the one built-in file that no switch adds: add it by hand to `COMPOSE_FILE` to run Elasticsearch single-node, without memory locking (for hosts that cap kernel resource limits, such as cloud VMs and CI). It is safe over existing data.
 
 ## 📧 Test e-mails (Mailpit)
 

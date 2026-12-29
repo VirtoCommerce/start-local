@@ -936,7 +936,8 @@ function Get-PlatformRemovalBlockers {
     # refusal, in this order: SERVICES_FOLDER empty, a services .env that can't be used, a folder that is no services
     # stack, no database provider, a DB_NAME that is no database name, a registration of another stack that can't be read,
     # a DB_NAME, SEARCH_SCOPE or VOLUME_PREFIX of another registered stack, a DB_NAME or SEARCH_SCOPE other than the one this
-    # stack is registered with, and last (it asks Docker) servers that don't run. The caller puts its own "Nothing was removed." before it; each refusal ends with the -keepData way out.
+    # stack is registered with, and last (it asks Docker) servers that don't run. The caller puts its own "Nothing was
+    # removed." before it; each refusal ends with the -keepData way out.
     # Warning: the services folder no longer exists, or holds neither .env nor stacks/ (what a services remove leaves
     # around the platform folders it keeps), so the data went with it and the remove goes on. ServicesInfo
     # (Get-ServicesStackInfo) is set when the drop will run. -Plan is Get-RemovalPlan's of a full remove; -EnvValues the

@@ -10,8 +10,8 @@ services:
   # uninstalled stays out while the image has it.
   # Two files in the volume tell them apart. The record: the image's fingerprint, then "<folder> <version>" of every module of
   # the image (Get-UninstalledModuleIds reads it too). A recorded module whose folder is gone was uninstalled. The journal: the
-  # modules that this run replaces or removes. It is deleted when the run ends, so one that is there belongs to a run that was
-  # killed: its modules are the image's work, not the admin UI's, and no module counts as up to date.
+  # modules that this run replaces or removes. It is deleted when the run succeeds, so one that is there belongs to a run that was
+  # killed or failed (the platform has not started since): its modules are the image's work, not the admin UI's, and no module counts as up to date.
   # While the image is the same, no module that is present is touched: `up` runs this beside a running platform.
   modules-sync:
     image: vc-platform:${COMPOSE_PROJECT_NAME}-latest

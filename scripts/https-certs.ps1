@@ -200,7 +200,8 @@ function Test-DevCertificateTrusted {
     # True when the development certificate the stack serves (backend/certs of the solution folder) is trusted.
     # `dotnet dev-certs https --check --trust` is not asked: it misses the Linux system store (FC §11) and says untrusted
     # for a certificate trusted there. On Linux, `dotnet dev-certs https --trust` gives it to the browsers at once, while the
-    # chain needs SSL_CERT_DIR too: there the stores of the browsers tell.
+    # chain needs SSL_CERT_DIR too: there a certificate that is in
+    # every store of the browsers counts as trusted (its trust flags are not read).
     [CmdletBinding()]
     [OutputType([bool])]
     param([Parameter(Mandatory, Position = 0)][string]$SolutionFolder)

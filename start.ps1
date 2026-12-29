@@ -272,8 +272,8 @@ try {
         }
         # The storefront in Docker reaches this platform through host.docker.internal, which native Docker Engine
         # resolves to the bridge address, not loopback: listen there too (narrower than 0.0.0.0, but not loopback: see
-        # the firewall note in docs/guides/run-from-source.md). So do the platforms in Docker of a platform stack, which reach it through
-        # host-gateway (S8).
+        # the firewall note in docs/guides/run-from-source.md). So do the platforms in Docker of a platform stack, which
+        # reach it through host-gateway (S8).
         $bindAddress = Get-EnvSettingValue -EnvValues $envValues -Key 'BIND_ADDRESS' -Default '127.0.0.1'
         $needsBridge = ($role -ceq 'platform' -or $composeFiles -ccontains (Get-ComposeFileName 'frontend-hostplatform.yml')) -and -not (Test-WildcardBindAddress $bindAddress)
         $bridgeAddress = if ($needsBridge) { Get-DockerBridgeBindAddress }

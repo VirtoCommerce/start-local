@@ -150,11 +150,8 @@ Describe 'the modules mode at install' -Tag 'Unit' {
         $script:InstallOutput | Should -BeLike '*-modulesManagedBy*was not saved*pass it again*'
     }
 
-    It 'keeps an explicit choice while no platform runs in Docker, over the build that follows (<Mode>, <Label>)' -Skip:$IsWindows -ForEach @(
-        @{ Mode = 'admin'; Label = '-skipPlatform'; Bound = @{ skipPlatform = [switch]$true } }
-        @{ Mode = 'package'; Label = '-skipPlatform'; Bound = @{ skipPlatform = [switch]$true } }
-    ) {
-        Invoke-ModeInstall $folder ($Bound + @{ dbProvider = 'postgres'; releaseChannel = $(if ($Mode -eq 'admin') { 'custom' } else { 'stable' }); customPackagesJson = $script:Manifest; modulesManagedBy = $Mode; skipFrontend = [switch]$true; allowInsecureHttp = [switch]$true })
+    It 'keeps an explicit choice while no platform runs in Docker, over the build that follows (<Mode>)' -Skip:$IsWindows -ForEach @(@{ Mode = 'admin' }, @{ Mode = 'package' }) {
+        Invoke-ModeInstall $folder (@{ skipPlatform = [switch]$true; dbProvider = 'postgres'; releaseChannel = $(if ($Mode -eq 'admin') { 'custom' } else { 'stable' }); customPackagesJson = $script:Manifest; modulesManagedBy = $Mode; skipFrontend = [switch]$true; allowInsecureHttp = [switch]$true })
         Get-FolderMode $folder | Should -BeExactly $Mode
         Mock Read-YesNo { $false }
 
@@ -366,6 +363,44 @@ Describe 'the modules mode at build' -Tag 'Unit' -Skip:$IsWindows {
     }
 }
 
+Describe 'the modules mode at start' -Tag 'Unit' {
+    BeforeEach {
+        # start stops at the preflight; what it would write is already in the list the preflight gets.
+        Mock Invoke-Preflight { $global:ModesPreflightFiles = $ComposeFiles; , [string[]]@('stop here') }
+        Mock Get-DockerEngineWarning { }
+    }
+    AfterAll { Remove-Variable -Name ModesPreflightFiles -Scope Global -ErrorAction Ignore }
+
+    It 'switches with -modulesManagedBy (<Mode>)' -ForEach @(@{ Mode = 'package' }, @{ Mode = 'admin' }) {
+        $folder = New-EarlierFolder 'stable'
+
+        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive -modulesManagedBy $Mode *>&1
+
+        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly $Mode
+    }
+
+    It 'keeps admin in an earlier 2.0 folder on custom' {
+        $folder = New-EarlierFolder 'custom'
+
+        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive *>&1
+
+        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly 'admin'
+    }
+
+    It 'follows the channel in a folder that has not decided yet (<Channel>)' -ForEach @(@{ Channel = 'custom'; Mode = 'package' }, @{ Channel = 'stable'; Mode = 'admin' }) {
+        $folder = New-EarlierFolder $Channel
+        $envPath = Join-Path $folder '.env'
+        $document = Read-EnvFile $envPath
+        Set-EnvValue $document 'COMPOSE_FILE' ((Set-ComposeModulesMode (Get-EnvComposeFiles $document) undecided) -join (Get-ComposeSeparator $document))
+        Write-EnvFile -Document $document -Path $envPath
+        Get-FolderMode $folder | Should -BeExactly 'undecided'
+
+        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive *>&1
+
+        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly $Mode
+    }
+}
+
 Describe 'Get-PackageSourceName' -Tag 'Unit' {
     It 'names the file the user edits: <Label>' -ForEach @(
         @{ Label = 'custom'; Values = @{ RELEASE_CHANNEL = 'custom'; CUSTOM_PACKAGES_JSON = '/home/me/my.json' }; Expected = '/home/me/my.json (CUSTOM_PACKAGES_JSON)' }
@@ -467,6 +502,19 @@ Describe 'what start reads from the modules volume' -Tag 'Unit' {
         }
     }
 
+    # The three users of the note on the volume must name the same file.
+    It 'Set-PackageSwitchReported writes the note that the versions'' shell looks for and modules-sync removes' {
+        Mock Invoke-NativeWithin { New-NativeAnswer }
+
+        Set-PackageSwitchReported -VolumeName 'acme_platform-modules' -Image 'vc-platform:acme-latest'
+
+        Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter {
+            $Command -ceq 'docker' -and ($Arguments -join ' ') -ceq 'run --rm --network none -v acme_platform-modules:/platform-modules --entrypoint touch vc-platform:acme-latest /platform-modules/.start-local-package'
+        }
+        $script:VolumeVersionsShell | Should -BeLike '*cd /platform-modules*-f .start-local-package*'
+        Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../docker-compose/platform-modules-sync.yml') -Raw | Should -BeLike '*rm -f "$$volume/.start-local-package"*'
+    }
+
     Context 'Get-ModulesSyncResult' {
         BeforeEach {
             Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; Status = 'exited'; StartedAt = '2026-12-29T12:00:00Z'; Problem = $null } }
@@ -481,6 +529,18 @@ Describe 'what start reads from the modules volume' -Tag 'Unit' {
             $result.Failed | Should -Be $Failed
             $result.Lines | Should -Be 'Kept Cart 3.10.0 from the admin UI: the image has 3.2.0'
             Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'compose logs --no-log-prefix --since 2026-12-29T12:00:00Z modules-sync' }
+        }
+
+        It 'does not call a run failed that has not ended, or whose exit code Docker does not give (<Label>)' -ForEach @(
+            @{ Label = 'still running'; Status = 'running'; Exit = @{ Output = '1' } }
+            @{ Label = 'no answer'; Status = 'exited'; Exit = @{ Problem = 'did not answer within 20 s' } }
+        ) {
+            $state = [pscustomobject]@{ Id = 'abc'; Status = $Status; StartedAt = '2026-12-29T12:00:00Z'; Problem = $null }
+            Mock Get-ServiceState { $state }.GetNewClosure()
+            $answer = New-NativeAnswer @Exit
+            Mock Invoke-NativeWithin { $answer }.GetNewClosure() -ParameterFilter { $Arguments[0] -ceq 'inspect' }
+
+            (Get-ModulesSyncResult).Failed | Should -BeFalse
         }
 
         It 'has nothing to say when there is no such container' {

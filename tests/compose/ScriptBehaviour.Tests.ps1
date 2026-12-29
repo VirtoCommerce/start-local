@@ -12,6 +12,8 @@ BeforeDiscovery {
         [bool](Get-Command python3 -ErrorAction SilentlyContinue)
     # modules-sync is written for the container's GNU tools; macOS has others (find without -printf).
     $script:hasGnuTools = $script:hasTools -and $IsLinux
+    # Asked here: a -Skip is evaluated on every system, also where there is no `id`.
+    $script:isRoot = $script:hasGnuTools -and (id -u) -eq 0
 }
 
 BeforeAll {
@@ -348,7 +350,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
         Set-TestModule $volume 'Cart' '3.10.0' -Content 'admin'
         Set-TestModule $image 'Orders' '3.2.0' -Content 'second'
         Invoke-ModuleSync | Should -Be 'Cart 3.10.0 admin', 'Orders 3.2.0 second'
-        $script:SyncOutput | Should -Match 'Cart 3\.10\.0'
+        $script:SyncOutput | Should -Match '(?m)^Kept Cart 3\.10\.0 from the admin UI: the image has 3\.1\.0$'
 
         Set-TestModule $image 'Cart' '3.11.0' -Content 'third'
         Invoke-ModuleSync | Should -Be 'Cart 3.11.0 third', 'Orders 3.2.0 second'
@@ -371,6 +373,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
         Remove-Item -LiteralPath (Join-Path $image 'Orders') -Recurse
 
         Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first'
+        $script:SyncOutput | Should -Match '(?m)^Removed Orders: the image no longer has it$'
     }
 
     It 'changes no file of the same image''s modules, which a running platform may use' {
@@ -388,7 +391,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
     It 'leaves a module uninstalled in the admin UI out: at the next start, over a rebuild, and over a newer version' {
         Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
         Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first'
-        $script:SyncOutput | Should -Match 'Left out Orders: uninstalled in the admin UI'
+        $script:SyncOutput | Should -Match '(?m)^Left out Orders: uninstalled in the admin UI'
 
         Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
         Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second'
@@ -427,6 +430,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
         Remove-Item -LiteralPath (Join-Path $image 'Orders') -Recurse
 
         Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.2.0 admin'
+        $script:SyncOutput | Should -Match '(?m)^Kept Orders 3\.2\.0 from the admin UI: the image no longer has it$'
         Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.2.0 admin'
     }
 
@@ -464,8 +468,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
         @{ Command = 'mv'; Target = '/.start-local-image' }, @{ Command = 'rm'; Target = '/Orders' }, @{ Command = 'mv'; Target = '/Quote' }
     ) {
         $earlier = "$image-earlier"
-        Copy-Item -LiteralPath $image -Destination $earlier -Recurse
-        & cp -a "$image/." $earlier
+        & cp -a $image $earlier
         Set-TestModule $volume 'Extra' '1.0.0' -Content 'admin'
         Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
         Set-TestModule $image 'Quote' '3.3.0' -Content 'second'
@@ -484,7 +487,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
         Invoke-ModuleSync | Should -Be 'Orders 3.1.0 first'
     }
 
-    # The old platform container may still run when a sync fails, and its admin UI may uninstall the module meanwhile.
+    # The journal names a module only once its copy is complete.
     It 'leaves no trace of a module whose copy failed: its uninstall counts afterwards' {
         Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
         Stop-ModuleSync 'cp' '/.new'
@@ -503,7 +506,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
         Get-Content -LiteralPath (Join-Path $volume 'Cart/bin/module.dll') | Should -BeExactly 'admin'
     }
 
-    It 'stops instead of taking a folder that it cannot read for uninstalled' -Skip:((id -u) -eq 0) {
+    It 'stops instead of taking a folder that it cannot read for uninstalled' -Skip:$script:isRoot {
         $folder = Join-Path $volume 'Orders'
         & chmod 000 $folder
         try {
@@ -521,6 +524,9 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
         Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.1.0 first'
         $script:SyncOutput | Should -Match 'Skipped NoModule'
         Get-Content -LiteralPath (Join-Path $volume '.start-local-image') | Should -Not -Match 'NoModule'
+
+        $null = Invoke-ModuleSync
+        $script:SyncOutput | Should -Not -Match 'NoModule' -Because 'it is said once for each image'
     }
 
     It 'finishes the work of a run that was killed midway' {
@@ -569,7 +575,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
         Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
         Set-TestModule $volume 'Quote' '3.2.0' -Content 'admin'
         $null = Invoke-ModuleSync
-        $null = Get-VersionsForSwitch
+        $null = New-Item -ItemType File -Path (Join-Path $volume '.start-local-package')
         Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
         Set-TestModule $image 'Search' '3.3.0' -Content 'second'
 

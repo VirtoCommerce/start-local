@@ -172,7 +172,8 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
         BeforeAll {
             # Stands in for `dotnet dev-certs https --export-path <path> ...` as $global:FakeDotnet describes it: writes
             # the files named in Writes next to the export path (found by its option name), prints Output, exits ExitCode.
-            function script:dotnet {
+            # Not script: it would outlive this Context and hide the fake executable of a later test.
+            function dotnet {
                 $exportPath = $args[[array]::IndexOf($args, '--export-path') + 1]
                 foreach ($fileName in $global:FakeDotnet.Writes) {
                     Set-Content -LiteralPath (Join-Path (Split-Path -Parent $exportPath) $fileName) -Value 'content'
@@ -303,6 +304,8 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
     }
 
     Context 'Test-DevCertificateTrusted, the browsers on Linux' -Skip:(-not $IsLinux) {
+        AfterAll { Remove-Variable -Name HttpsCertsFound -Scope Global -ErrorAction Ignore }
+
         # dotnet dev-certs https --trust on Linux: the browsers trust the certificate at once, but the system's chain check
         # does so only with SSL_CERT_DIR set. Its own file in ~/.aspnet comes before the browsers, so only their stores tell.
         It 'is <Expected>: <Label>' -ForEach @(
@@ -325,12 +328,11 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
             }
 
             Test-DevCertificateTrusted -SolutionFolder $TestDrive | Should -Be $Expected
-            Remove-Variable -Name HttpsCertsFound -Scope Global
         }
 
         It 'finds the stores that dotnet dev-certs writes: Chromium''s, and one for each Firefox profile' {
             $userFolder = Join-Path $TestDrive "user-$([guid]::NewGuid().ToString('N'))"
-            $expected = '.pki/nssdb', '.mozilla/firefox/abc.default-release', 'snap/firefox/common/.mozilla/firefox/def.default' | ForEach-Object { Join-Path $userFolder $_ }
+            $expected = '.pki/nssdb', 'snap/chromium/current/.pki/nssdb', '.mozilla/firefox/abc.default-release', 'snap/firefox/common/.mozilla/firefox/def.default' | ForEach-Object { Join-Path $userFolder $_ }
             $null = New-Item -ItemType Directory -Path ($expected + (Join-Path $userFolder '.mozilla/firefox/Crash Reports'))
 
             Get-BrowserCertificateStores -UserFolder $userFolder | Should -Be $expected
@@ -416,7 +418,7 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
     It 'Invoke-DevCertsTrust does not stop on an exit code, also where PowerShell turns them into errors' -Skip:$IsWindows {
         $bin = Join-Path $TestDrive "bin-$([guid]::NewGuid().ToString('N'))"
         $null = New-Item -ItemType Directory -Path $bin
-        Set-Content -LiteralPath (Join-Path $bin 'dotnet') -Value "#!/bin/sh`nexit 4"
+        Set-Content -LiteralPath (Join-Path $bin 'dotnet') -Value "#!/bin/sh`ntouch '$bin/called'`nexit 4"
         & chmod +x (Join-Path $bin 'dotnet')
 
         Invoke-WithEnvironment @{ PATH = "$bin$([System.IO.Path]::PathSeparator)$env:PATH" } {
@@ -424,6 +426,7 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
             $PSNativeCommandUseErrorActionPreference = $true
             { Invoke-DevCertsTrust } | Should -Not -Throw
         }
+        Join-Path $bin 'called' | Should -Exist
     }
 
     It 'Get-CertsVolumeName is the volume prefix plus _certs' {
