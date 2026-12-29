@@ -286,10 +286,19 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
             $shellScript = $script:Sync.Replace('/opt/virtocommerce/platform/modules', $image).Replace('/platform-modules', $volume)
             $script:SyncOutput = & bash -c $shellScript 2>&1 | Out-String
             $LASTEXITCODE | Should -Be 0 -Because $script:SyncOutput
-            [string[]]@(Get-ChildItem -LiteralPath $volume -Directory -Force | Sort-Object Name | ForEach-Object {
+            [string[]]@(Get-ChildItem -LiteralPath $volume -Directory -Force | Where-Object { Get-ChildItem -LiteralPath $_.FullName -Force } | Sort-Object Name | ForEach-Object {
                     $version = ([xml](Get-Content -LiteralPath (Join-Path $_.FullName 'module.manifest') -Raw)).module.version
                     "$($_.Name) $version $(Get-Content -LiteralPath (Join-Path $_.FullName 'bin/module.dll'))"
                 })
+        }
+
+        # The same script, killed (SIGKILL, as by `docker kill`) just before it runs <Command> with an argument that ends in <Target>.
+        function script:Stop-ModuleSync {
+            param([string]$Command, [string]$Target)
+            $trap = "$Command() { for argument in `"`$@`"; do case `"`$argument`" in *'$Target') kill -9 `$`$ ;; esac; done; command $Command `"`$@`"; }"
+            $shellScript = $script:Sync.Replace('/opt/virtocommerce/platform/modules', $image).Replace('/platform-modules', $volume)
+            $null = & bash -c "$trap`n$shellScript" 2>&1
+            $LASTEXITCODE | Should -Be 137 -Because "the sync must be killed at '$Command ... $Target'"
         }
     }
 
@@ -352,11 +361,89 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
         Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first'
     }
 
-    It 'changes no file of the same image''s modules, which a running platform may use, and puts a missing one back' {
+    It 'changes no file of the same image''s modules, which a running platform may use' {
         Set-Content -LiteralPath (Join-Path $volume 'Cart/bin/module.dll') -Value 'in use'
-        Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
 
         Invoke-ModuleSync | Should -Be 'Cart 3.1.0 in use', 'Orders 3.1.0 first'
+    }
+
+    It 'adds a module that is new in the image' {
+        Set-TestModule $image 'Quote' '3.2.0' -Content 'second'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.1.0 first', 'Quote 3.2.0 second'
+    }
+
+    It 'leaves a module uninstalled in the admin UI out: at the next start, over a rebuild, and over a newer version' {
+        Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first'
+        $script:SyncOutput | Should -Match 'Orders.*uninstalled'
+
+        Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
+        Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second'
+
+        Set-TestModule $image 'Orders' '3.4.0' -Content 'third'
+        Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second'
+    }
+
+    # Docker leaves an empty folder in the volume where a *.Web folder of MODULE_SOURCE_PATHS was mounted.
+    It 'counts an empty folder as uninstalled, and a folder with files but no manifest as broken' {
+        Get-ChildItem -LiteralPath (Join-Path $volume 'Orders') | Remove-Item -Recurse
+        Remove-Item -LiteralPath (Join-Path $volume 'Cart/module.manifest')
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first'
+    }
+
+    It 'keeps an uninstalled module that the admin UI installed again' {
+        Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first'
+        Set-TestModule $volume 'Orders' '3.5.0' -Content 'admin'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.5.0 admin'
+    }
+
+    It 'adds an uninstalled module again once the package dropped it and then listed it again' {
+        Remove-Item -LiteralPath (Join-Path $volume 'Orders'), (Join-Path $image 'Orders') -Recurse
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first'
+        Set-TestModule $image 'Orders' '3.1.0' -Content 'again'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.1.0 again'
+    }
+
+    # What the admin UI did wins in this mode: only it removes a module that it updated.
+    It 'keeps a module updated from the admin UI when a new image no longer has it' {
+        Set-TestModule $volume 'Orders' '3.2.0' -Content 'admin'
+        Remove-Item -LiteralPath (Join-Path $image 'Orders') -Recurse
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.2.0 admin'
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.2.0 admin'
+    }
+
+    It 'takes no module for uninstalled after a run that was killed <Label>' -ForEach @(
+        @{ Label = 'before it removes the old folder'; Kills = @(, @('rm', '/Cart')) }
+        @{ Label = 'between the old folder and the new one'; Kills = @(, @('mv', '/Cart')) }
+        @{ Label = 'twice at the same place'; Kills = @(@('mv', '/Cart'), @('mv', '/Cart')) }
+        @{ Label = 'at one module, then at the next one'; Kills = @(@('mv', '/Cart'), @('mv', '/Orders')) }
+        @{ Label = 'before it writes the record'; Kills = @(, @('mv', '/.start-local-image')) }
+    ) {
+        Set-TestModule $volume 'Quote' '3.2.0' -Content 'admin'
+        Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
+        Set-TestModule $image 'Orders' '3.3.0' -Content 'second'
+        foreach ($kill in $Kills) {
+            Stop-ModuleSync $kill[0] $kill[1]
+        }
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second', 'Orders 3.3.0 second', 'Quote 3.2.0 admin'
+        # The interrupted run is over: from here on a folder that is gone was uninstalled.
+        Remove-Item -LiteralPath (Join-Path $volume 'Cart') -Recurse
+        Invoke-ModuleSync | Should -Be 'Orders 3.3.0 second', 'Quote 3.2.0 admin'
+    }
+
+    It 'still leaves an uninstalled module out after a run that was killed at another one' {
+        Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
+        Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
+        Stop-ModuleSync 'mv' '/Cart'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second'
     }
 
     It 'finishes the work of a run that was killed midway' {

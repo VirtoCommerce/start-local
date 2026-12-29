@@ -4,10 +4,12 @@ services:
   # Brings the modules volume up to the image, then exits; the platform starts after it. A plain volume would keep the first
   # build's modules through every rebuild, since Docker fills it from the image only while it is empty. Without a volume, the
   # modules installed from the admin UI would be lost with the container.
-  # The rule: a module that the image put there follows the image: updated, downgraded and removed with it. A module that the
-  # admin UI installed or updated stays, until the image has the same or a newer version. The record in the volume tells them
-  # apart: the image's fingerprint, then "<folder> <version>" of every module it put there. While the image is the same, no
-  # module that is present is touched: `up` runs this beside a running platform.
+  # The rule: what the admin UI did wins, and every other module follows the image: updated, downgraded and removed with it.
+  # A module that the admin UI installed or updated stays, until the image has the same or a newer version. One that it
+  # uninstalled stays out while the image has it. The record in the volume tells them apart: the image's fingerprint, then
+  # "<folder> <version>" of every module of the image. A recorded module whose folder is gone was uninstalled, unless the
+  # journal names it: a run that was killed while it replaced that module. While the image is the same, no module that is
+  # present is touched: `up` runs this beside a running platform.
   modules-sync:
     image: vc-platform:${COMPOSE_PROJECT_NAME}-latest
     network_mode: none
@@ -20,6 +22,7 @@ services:
         image=/opt/virtocommerce/platform/modules
         volume=/platform-modules
         record="$$volume/.start-local-image"
+        journal="$$volume/.start-local-sync"
         # With a modules folder in MODULE_SOURCE_PATHS the image has no modules, and that folder is mounted over this volume.
         if [ ! -d "$$image" ]; then echo "The image has no modules"; exit 0; fi
         # "3.2.0", or "3.2.0~alpha.5" for a prerelease: sort -V puts the ~ before the release.
@@ -30,6 +33,11 @@ services:
           echo "$$number$${tag:+~$$tag}"
         }
         recorded() { [ -f "$$record" ] && grep -qxF -- "$$1" "$$record"; }
+        uninstalled() {
+          [ -z "$$(ls -A "$$volume/$$1" 2>/dev/null)" ] && [ -f "$$record" ] &&
+            tail -n +2 "$$record" | cut -d ' ' -f 1 | grep -xF -- "$$1" > /dev/null &&
+            ! { [ -f "$$journal" ] && grep -qxF -- "$$1" "$$journal"; }
+        }
         fingerprint=$$(cd "$$image" && find . -type f -printf '%P %s %T@\n' | sort | sha256sum | cut -d ' ' -f 1)
         same_image=no
         if recorded "image $$fingerprint"; then same_image=yes; fi
@@ -47,13 +55,17 @@ services:
               echo "Kept $$name $$installed from the admin UI: the image has $$built"
               continue
             fi
+          elif uninstalled "$$name"; then
+            echo "Left out $$name: it was uninstalled in the admin UI"
+            continue
           fi
           # Copied aside first: a run that is killed midway leaves no half module.
+          echo "$$name" >> "$$journal"
           cp -a "$$source" "$$volume/.new"
           rm -rf "$$target"
           mv "$$volume/.new" "$$target"
         done
-        if [ "$$same_image" = yes ]; then exit 0; fi
+        if [ "$$same_image" = yes ]; then rm -f "$$journal"; exit 0; fi
         for target in "$$volume"/*/; do
           name=$$(basename "$$target")
           if [ ! -d "$$image/$$name" ] && [ -f "$$target/module.manifest" ] && recorded "$$name $$(version "$$target")"; then
@@ -66,6 +78,7 @@ services:
           for source in "$$image"/*/; do echo "$$(basename "$$source") $$(version "$$source")"; done
         } > "$$record.new"
         mv "$$record.new" "$$record"
+        rm -f "$$journal"
         echo "The modules follow the image"
 
   vc-platform-web:
