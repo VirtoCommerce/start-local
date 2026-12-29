@@ -11,14 +11,14 @@ BeforeAll {
 Describe 'ComposeFiles' -Tag 'Unit' {
     It 'default postgres list is canonical' {
         $expected = Compose 'yml', 'https.yml', 'postgres.yml',
-        'platform.yml', 'platform.https.yml',
+        'platform.yml', 'platform.https.yml', 'modules-undecided.yml',
         'elasticsearch.yml', 'elasticsearch.https.yml',
         'redis.yml', 'mailpit.yml',
         'frontend.yml', 'frontend.https.yml',
         'platform-postgres.yml',
         'platform-elasticsearch.yml', 'platform-elasticsearch.https.yml',
         'platform-redis.yml', 'platform-mailpit.yml',
-        'platform-frontend.yml', 'platform-modules-sync.yml'
+        'platform-frontend.yml'
         $actual = Get-DefaultComposeFiles -Provider postgres
         $actual | Should -Be $expected
     }
@@ -394,7 +394,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
                         'shared-certs.yml',
                         'platform-shared.yml', 'platform-shared.https.yml', 'platform-shared-alias.yml', 'platform-shared-postgres.yml',
                         'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml', 'platform-shared-mailpit.yml',
-                        'platform-frontend.yml', 'platform-modules-sync.yml'))
+                        'platform-frontend.yml'))
             }
 
             It 'keeps the shared links apart from the standalone ones' {
@@ -485,7 +485,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
 
                 $result = Update-ComposeFileList $files $false -WarningVariable warnings -WarningAction SilentlyContinue
 
-                $result | Should -Be (Compose 'yml', 'postgres.yml', 'platform.yml', 'platform-postgres.yml', 'platform-modules-sync.yml')
+                $result | Should -Be (Compose 'yml', 'postgres.yml', 'platform.yml', 'platform-postgres.yml')
                 $warnings | Should -HaveCount 2
                 ($warnings -join "`n") | Should -BeLike '*STACK_ROLE*'
             }
@@ -785,10 +785,10 @@ Describe 'ComposeFiles' -Tag 'Unit' {
                 $script:Solution = Join-Path $TestDrive 'work/platform'
                 $script:ServicesFolder = Join-Path $TestDrive 'work/svc'
                 $script:FullServices = New-ServicesInfo -Folder $script:ServicesFolder -Provider postgres -Https $true -Elasticsearch $true -Redis $true
-                $script:FirstRun = Compose 'yml', 'https.yml', 'shared-network.yml', 'shared-postgres.yml', 'platform.yml', 'platform.https.yml',
+                $script:FirstRun = Compose 'yml', 'https.yml', 'shared-network.yml', 'shared-postgres.yml', 'platform.yml', 'platform.https.yml', 'modules-undecided.yml',
                 'shared-elasticsearch.yml', 'shared-redis.yml', 'shared-mailpit.yml', 'frontend.yml', 'frontend.https.yml', 'shared-certs.yml',
                 'platform-shared.yml', 'platform-shared.https.yml', 'platform-shared-postgres.yml',
-                'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml', 'platform-shared-mailpit.yml', 'platform-frontend.yml', 'platform-modules-sync.yml'
+                'platform-shared-elasticsearch.yml', 'platform-shared-elasticsearch.https.yml', 'platform-shared-redis.yml', 'platform-shared-mailpit.yml', 'platform-frontend.yml'
             }
 
             It 'fills a Docker platform list from the services stack' {

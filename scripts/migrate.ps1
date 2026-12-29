@@ -67,9 +67,7 @@ function Convert-EnvToLayout2 {
     }
 
     # 1.x always ran Kibana, which a new folder leaves out: an upgraded one keeps it.
-    # The modules mode follows the release channel, which .env of 1.x does not have: neither is listed yet (Update-ModulesMode).
-    $composeFiles = Set-ComposeFeature -ComposeFiles (Get-DefaultComposeFiles -Provider $provider -Https $false) -Feature 'kibana' -Enabled $true
-    $composeFile = ConvertTo-ComposeFileValue ([string[]]@($composeFiles | Where-Object { $_ -cne $script:ComposeModulesSyncFile }))
+    $composeFile = ConvertTo-ComposeFileValue (Set-ComposeFeature -ComposeFiles (Get-DefaultComposeFiles -Provider $provider -Https $false) -Feature 'kibana' -Enabled $true)
     Set-EnvValue -Document $Document -Key 'COMPOSE_FILE' -Value $composeFile
     $changes.Add("Set COMPOSE_FILE=$composeFile (from DB_PROVIDER=$providerValue)")
 

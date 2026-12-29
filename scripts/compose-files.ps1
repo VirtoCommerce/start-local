@@ -14,7 +14,8 @@
 #   OverlayOf Name of the file an overlay belongs to; else $null
 #   Requires  Names that must be emitted for this file to stay listed (a feature, opt-in or marker without them is
 #             dropped with a warning; a link without them is simply not added)
-#   Excludes  Names that must not be emitted for a link to be added
+#   Excludes  Names that must not be emitted for a link to be added; an opt-in that one of them rules out is dropped with a
+#             warning
 #   Generated $true when a script writes the file (it is emitted only on request)
 #   Roles     the STACK_ROLEs the file may be emitted in: '' is a standalone stack, then 'services' and 'platform' (S1).
 #             Update-ComposeFileList drops a listed entry outside its roles, of any kind, with a warning naming STACK_ROLE.
@@ -94,8 +95,11 @@ $script:ComposeFileCatalog = & {
     }
     $entries.Add((New-ComposeCatalogEntry 'platform.yml' 'feature' -Feature 'platform' -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'platform.https.yml' 'overlay' -OverlayOf 'platform.yml' -Roles $platformRoles))
-    # A marker without Requires: the choice survives a stack whose platform is skipped or runs from source (D13).
+    # The markers of the modules mode (modules-mode.ps1). They require nothing: the choice survives a stack whose platform is
+    # skipped or runs from source (D13).
     $entries.Add((New-ComposeCatalogEntry 'modules-package.yml' 'optin' -Feature 'packageModules' -Roles $platformRoles))
+    $entries.Add((New-ComposeCatalogEntry 'modules-admin.yml' 'optin' -Feature 'adminModules' -Excludes 'modules-package.yml' -Roles $platformRoles))
+    $entries.Add((New-ComposeCatalogEntry 'modules-undecided.yml' 'optin' -Feature 'undecidedModules' -Excludes 'modules-package.yml', 'modules-admin.yml' -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'elasticsearch.yml' 'feature' -Feature 'elasticsearch' -Roles $serverRoles))
     $entries.Add((New-ComposeCatalogEntry 'elasticsearch.https.yml' 'overlay' -OverlayOf 'elasticsearch.yml' -Roles $serverRoles))
     $entries.Add((New-ComposeCatalogEntry 'shared-elasticsearch.yml' 'shared' -Feature 'elasticsearch' -Requires 'shared-network.yml' -Roles $platform))
@@ -136,7 +140,7 @@ $script:ComposeFileCatalog = & {
     $entries.Add((New-ComposeCatalogEntry 'platform-shared-mailpit.yml' 'link' -Requires 'platform.yml', 'shared-mailpit.yml' -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-frontend.yml' 'link' -Requires 'platform.yml', 'frontend.yml' -Roles $platformRoles))
     # Before platform-modules.yml, whose bind mount of a whole modules folder replaces this volume.
-    $entries.Add((New-ComposeCatalogEntry 'platform-modules-sync.yml' 'link' -Requires 'platform.yml' -Excludes 'modules-package.yml' -Roles $platformRoles))
+    $entries.Add((New-ComposeCatalogEntry 'platform-modules-sync.yml' 'link' -Requires 'platform.yml', 'modules-admin.yml' -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'platform-modules.yml' 'link' -Requires 'platform.yml' -Generated $true -Roles $platformRoles))
     $entries.Add((New-ComposeCatalogEntry 'platform-peers.yml' 'link' -Requires 'platform.yml' -Generated $true -Roles $platform))
     $entries.Add((New-ComposeCatalogEntry 'platform-extra-ca.yml' 'link' -Requires 'platform.yml' -Generated $true -Roles $platformRoles))
@@ -150,6 +154,11 @@ $script:ComposeFileCatalogNames = [System.Collections.Generic.HashSet[string]]::
 
 $script:ComposeHttpsFile = Get-ComposeFileName 'https.yml'
 $script:ComposeModulesFile = Get-ComposeFileName 'platform-modules.yml'
+# The modules mode (modules-mode.ps1).
+$script:ComposeModulesPackageFile = Get-ComposeFileName 'modules-package.yml'
+$script:ComposeModulesAdminFile = Get-ComposeFileName 'modules-admin.yml'
+$script:ComposeModulesUndecidedFile = Get-ComposeFileName 'modules-undecided.yml'
+$script:ComposeModulesSyncFile = Get-ComposeFileName 'platform-modules-sync.yml'
 
 # Every published port, in the order the file list gives the services: its .env key, the standard host port
 # (FRONTEND_PORT: 443 in HTTPS mode, 80 in HTTP mode), the port inside the container, and the name the service list
@@ -345,6 +354,14 @@ function Update-ComposeFileList {
     }
     $result = [System.Collections.Generic.List[string]]::new()
     $httpsMode = $listed.Contains($script:ComposeHttpsFile)
+    # A list that names the sync without a marker is in admin mode; without the marker the sync would be dropped below.
+    if ($listed.Contains($script:ComposeModulesSyncFile)) {
+        $null = $listed.Add($script:ComposeModulesAdminFile)
+        if ($listed.Contains($script:ComposeModulesPackageFile)) {
+            $null = $listed.Remove($script:ComposeModulesAdminFile)
+            Write-Warning "$($script:ComposeModulesSyncFile) is not used together with $($script:ComposeModulesPackageFile); dropped it. To change who decides about the modules, use -modulesManagedBy."
+        }
+    }
     $roleText = if ($Role) { "STACK_ROLE is $Role" } else { 'STACK_ROLE is empty' }
 
     if ($ServicesAnchor) {
@@ -358,6 +375,7 @@ function Update-ComposeFileList {
             continue
         }
         $missing = @($entry.Requires | Where-Object { -not $emitted.Contains($_) })
+        $excluded = @($entry.Excludes | Where-Object { $emitted.Contains($_) })
         $emit = switch ($entry.Kind) {
             'base' { $true }
             'mode' { $listed.Contains($entry.Name) }
@@ -368,10 +386,13 @@ function Update-ComposeFileList {
                     $readd = if ($switchName) { "bring it back with -${switchName}:`$false once they are listed again" } else { 'add it back to COMPOSE_FILE once they are listed again' }
                     Write-Warning "$($entry.Name) needs $($missing -join ', ') in COMPOSE_FILE; dropped it. To keep it, $readd."
                 }
-                $listed.Contains($entry.Name) -and $missing.Count -eq 0
+                if ($listed.Contains($entry.Name) -and $excluded.Count -gt 0) {
+                    # Only the markers of the modules mode exclude each other.
+                    Write-Warning "$($entry.Name) is not used together with $($excluded -join ', '); dropped it. To change who decides about the modules, use -modulesManagedBy."
+                }
+                $listed.Contains($entry.Name) -and $missing.Count -eq 0 -and $excluded.Count -eq 0
             }
             'link' {
-                $excluded = @($entry.Excludes | Where-Object { $emitted.Contains($_) })
                 $requested = -not $entry.Generated -or $generated.Contains($entry.Name)
                 $supported = $true
                 if ($entry.MinComposeVersion) {
@@ -442,7 +463,7 @@ function Set-ComposeFeature {
     [OutputType([string[]])]
     param(
         [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][string[]]$ComposeFiles,
-        [Parameter(Mandatory, Position = 1)][ValidateSet('platform', 'elasticsearch', 'kibana', 'redis', 'mailpit', 'frontend', 'esLimited', 'packageModules')][string]$Feature,
+        [Parameter(Mandatory, Position = 1)][ValidateSet('platform', 'elasticsearch', 'kibana', 'redis', 'mailpit', 'frontend', 'esLimited')][string]$Feature,
         [Parameter(Mandatory, Position = 2)][bool]$Enabled,
         [ValidateSet('', 'services', 'platform', IgnoreCase = $false)][AllowEmptyString()][string]$Role = ''
     )
@@ -510,6 +531,10 @@ function Get-DefaultComposeFiles {
     # Every other feature the role has a file for.
     foreach ($entry in @($script:ComposeFileCatalog | Where-Object { $_.Kind -ceq 'feature' -and $_.Feature -cne 'kibana' -and $_.Roles -ccontains $Role })) {
         $names.Add($entry.Name)
+    }
+    if ($Role -cne 'services') {
+        # The release channel, which may not be known yet, sets the modules mode (D13).
+        $names.Add($script:ComposeModulesUndecidedFile)
     }
     Update-ComposeFileList -ComposeFiles $names.ToArray() -HasSourceModules $false -Role $Role
 }
@@ -600,6 +625,7 @@ function Get-DefaultPlatformComposeFiles {
         $names.Add((Get-ComposeFileName 'platform.yml'))
     }
     $names.Add((Get-ComposeFileName 'frontend.yml'))
+    $names.Add($script:ComposeModulesUndecidedFile)
     Update-ComposeFileList -ComposeFiles $names.ToArray() -HasSourceModules $false -Role platform `
         -ServicesAnchor (Get-ServicesAnchorEntry -ServicesFolder $ServicesInfo.Folder -SolutionFolder $SolutionFolder)
 }

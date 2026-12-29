@@ -1,21 +1,35 @@
-# Who decides about the modules of the Docker platform (D13), saved in COMPOSE_FILE:
-#   admin    platform-modules-sync.yml is listed: the modules are on a volume, and what the admin UI did wins.
-#   package  modules-package.yml is listed: the platform uses the modules of its image, which come from the package manifest.
-# A folder from before the modes lists neither. A list without the Docker platform can hold only the package marker.
-# Needs compose-files.ps1, env-file.ps1 and release-channel.ps1.
-
-$script:ComposeModulesPackageFile = Get-ComposeFileName 'modules-package.yml'
-$script:ComposeModulesSyncFile = Get-ComposeFileName 'platform-modules-sync.yml'
+# Who decides about the modules of the Docker platform (D13), saved in COMPOSE_FILE as one of three markers:
+#   modules-admin.yml      admin: the modules are on a volume (platform-modules-sync.yml), and what the admin UI did wins.
+#   modules-package.yml    package: the platform uses the modules of its image, which come from the package manifest.
+#   modules-undecided.yml  the release channel, which sets the default, is not known yet. Every new list starts with it.
+# A 2.0 folder from before the modes has none of them, and stays in admin mode.
+# The functions use the other libraries that _init.ps1 loads.
 
 function Get-ModulesMode {
-    # 'admin', 'package', or '' when the list has saved none.
+    # 'admin', 'package', 'undecided', or '' when the list has saved none.
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][string[]]$ComposeFiles)
 
     if ($ComposeFiles -ccontains $script:ComposeModulesPackageFile) { return 'package' }
-    if ($ComposeFiles -ccontains $script:ComposeModulesSyncFile) { return 'admin' }
+    if ($ComposeFiles -ccontains $script:ComposeModulesAdminFile -or $ComposeFiles -ccontains $script:ComposeModulesSyncFile) { return 'admin' }
+    if ($ComposeFiles -ccontains $script:ComposeModulesUndecidedFile) { return 'undecided' }
     ''
+}
+
+function Set-ComposeModulesMode {
+    # The list with one mode in place of the one it has.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][string[]]$ComposeFiles,
+        [Parameter(Mandatory, Position = 1)][ValidateSet('admin', 'package', 'undecided')][string]$Mode,
+        [ValidateSet('', 'platform', IgnoreCase = $false)][AllowEmptyString()][string]$Role = ''
+    )
+
+    $modeFiles = $script:ComposeModulesAdminFile, $script:ComposeModulesPackageFile, $script:ComposeModulesUndecidedFile, $script:ComposeModulesSyncFile
+    $files = @($ComposeFiles | Where-Object { $modeFiles -cnotcontains $_ }) + (Get-ComposeFileName "modules-$($Mode.ToLowerInvariant()).yml")
+    Update-ComposeFileListKeepingState -ComposeFiles $files -Previous $ComposeFiles -Role $Role
 }
 
 function Get-DefaultModulesMode {
@@ -28,42 +42,44 @@ function Get-DefaultModulesMode {
 }
 
 function Update-ModulesMode {
-    # Saves the mode in COMPOSE_FILE, once the release channel is known: -modulesManagedBy of $Bound, else -SavedMode, else
-    # the default of the channel when it is the folder's first one, else admin (a 2.0 folder from before the modes).
-    # -SavedMode is Get-ModulesMode of the .env as the run found it: every normalization since lists the sync file for a
-    # Docker platform, which is no choice of the user's. While the channel is unknown the file is taken out again, so that the
-    # next run still finds no choice.
+    # Saves the mode in COMPOSE_FILE: -modulesManagedBy of $Bound, else the saved one, else the default of the release
+    # channel once it is known. A list without a mode is a 2.0 folder's from before the modes, which stays admin, or one the
+    # user wrote before the first install or build (-IsPrepared), which gets the default. Later changes of the channel change
+    # nothing: that would drop the modules of the admin UI.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][psobject]$Document,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Bound,
-        [Parameter(Mandatory)][AllowEmptyString()][string]$SavedMode,
-        [Parameter(Mandatory)][bool]$IsFirstChannel
+        [switch]$IsPrepared
     )
 
     $envValues = Get-EnvTable -Document $Document
     $role = Get-StackRole -EnvValues $envValues
-    $files = Get-EnvComposeFiles $Document
-    if ($role -ceq 'services' -or $files.Count -eq 0) {
+    if ($role -ceq 'services') {
         return
     }
+    $files = Get-EnvComposeFiles $Document
+    $isChosen = $Bound.Keys -contains 'modulesManagedBy'
+    if ($files.Count -eq 0) {
+        if ($isChosen) {
+            Write-Warning '-modulesManagedBy was not saved, because COMPOSE_FILE is still empty: pass it again with the next run.'
+        }
+        return
+    }
+
+    $saved = Get-ModulesMode $files
+    $isOpen = $saved -ceq 'undecided' -or (-not $saved -and $IsPrepared)
     $channel = ConvertTo-ReleaseChannel -Value ([string]$envValues['RELEASE_CHANNEL'])
-    $mode = if ($Bound.Keys -contains 'modulesManagedBy') { ([string]$Bound['modulesManagedBy']).ToLowerInvariant() }
-    elseif ($SavedMode) { $SavedMode }
-    elseif (-not $channel) { '' }
-    elseif ($IsFirstChannel) { Get-DefaultModulesMode $channel }
+    $mode = if ($isChosen) { ([string]$Bound['modulesManagedBy']).ToLowerInvariant() }
+    elseif ($isOpen -and $channel) { Get-DefaultModulesMode $channel }
+    elseif ($isOpen) { 'undecided' }
+    elseif ($saved) { $saved }
     else { 'admin' }
 
-    if ($mode -ceq (Get-ModulesMode $files)) {
-        return
+    if ($mode -cne $saved) {
+        $files = Set-ComposeModulesMode -ComposeFiles $files -Mode $mode -Role $role
+        Set-EnvValue -Document $Document -Key 'COMPOSE_FILE' -Value (ConvertTo-ComposeFileValue $files (Get-ComposeSeparator $Document))
     }
-    $files = if ($mode) {
-        Set-ComposeFeature -ComposeFiles $files -Feature packageModules -Enabled ($mode -ceq 'package') -Role $role
-    }
-    else {
-        [string[]]@($files | Where-Object { $_ -cne $script:ComposeModulesSyncFile })
-    }
-    Set-EnvValue -Document $Document -Key 'COMPOSE_FILE' -Value (ConvertTo-ComposeFileValue $files (Get-ComposeSeparator $Document))
 }
 
 function Get-PackageSourceName {

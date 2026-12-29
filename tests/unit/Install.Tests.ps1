@@ -193,7 +193,7 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
             foreach ($key in 'DB_PASSWORD', 'REDIS_PASSWORD', 'ELASTIC_PASSWORD', 'KIBANA_PASSWORD') {
                 $values[$key] | Should -Match '^[A-Za-z0-9]{16}$'
             }
-            $values['COMPOSE_FILE'] | Should -BeExactly (ConvertTo-ComposeFileValue (Get-DefaultComposeFiles -Provider postgres -Https $true))
+            $values['COMPOSE_FILE'] | Should -BeExactly (ConvertTo-ComposeFileValue (Set-ComposeModulesMode (Get-DefaultComposeFiles -Provider postgres -Https $true) admin))
             $values['START_LOCAL_LAYOUT'] | Should -Be '2'
             $values['RELEASE_CHANNEL'] | Should -Be 'stable'
         }
@@ -578,7 +578,7 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
     Context '.env written by a wrapper beforehand' {
         It 'keeps COMPOSE_FILE with the optional file and fills only the empty keys' {
             $null = New-Item -ItemType Directory -Path $folder
-            $composeFile = (ConvertTo-ComposeFileValue (Get-DefaultComposeFiles -Provider mysql -Https $true)) + ';docker-compose/es-limited.yml'
+            $composeFile = (ConvertTo-ComposeFileValue (Set-ComposeModulesMode (Get-DefaultComposeFiles -Provider mysql -Https $true) admin)) + ';docker-compose/es-limited.yml'
             $document = Read-EnvFile (Join-Path (Get-TestRepositoryRoot) '.env.example')
             Set-EnvValue -Document $document -Key 'COMPOSE_FILE' -Value $composeFile
             Set-EnvValue -Document $document -Key 'DB_PASSWORD' -Value 'wrapperPassword1'
@@ -598,7 +598,7 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
 
         It 'treats a file with no layout marker but a COMPOSE_FILE as layout 2, adding the keys it lacks' {
             $null = New-Item -ItemType Directory -Path $folder
-            $composeFile = (ConvertTo-ComposeFileValue (Get-DefaultComposeFiles -Provider postgres -Https $true)) + ';docker-compose/es-limited.yml'
+            $composeFile = (ConvertTo-ComposeFileValue (Set-ComposeModulesMode (Get-DefaultComposeFiles -Provider postgres -Https $true) admin)) + ';docker-compose/es-limited.yml'
             Set-Content -LiteralPath (Join-Path $folder '.env') -Value "COMPOSE_FILE=$composeFile"
 
             $result = Invoke-Install -Folder $folder -Bound @{ releaseChannel = 'stable'; nonInteractive = $true }

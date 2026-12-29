@@ -1,11 +1,11 @@
 # Who decides about the platform's modules (D13): the admin UI or the package manifest. The state is in COMPOSE_FILE:
-# platform-modules-sync.yml (admin) or modules-package.yml (package), and neither in a folder from before the modes.
+# modules-admin.yml, modules-package.yml, or modules-undecided.yml until the release channel is known. A folder from before the
+# modes has none of them.
 BeforeAll {
     . "$PSScriptRoot/../../scripts/_init.ps1"
     . "$PSScriptRoot/../support/TestHelpers.ps1"
 
     $script:SyncFile = 'docker-compose/platform-modules-sync.yml'
-    $script:PackageFile = 'docker-compose/modules-package.yml'
 
     function script:Get-FolderMode {
         param([string]$Folder)
@@ -25,31 +25,64 @@ BeforeAll {
 }
 
 Describe 'the modules mode in COMPOSE_FILE' -Tag 'Unit' {
-    It 'is admin for a Docker platform unless package is listed, which stays without the platform' {
-        $admin = Update-ComposeFileList -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -HasSourceModules $false
-        $admin | Should -Contain $script:SyncFile
-        Get-ModulesMode $admin | Should -BeExactly 'admin'
+    BeforeAll {
+        $script:Docker = Update-ComposeFileList -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -HasSourceModules $false
+    }
 
-        $package = Set-ComposeFeature $admin packageModules $true
-        $package | Should -Contain $script:PackageFile
-        $package | Should -Not -Contain $script:SyncFile
-        Get-ModulesMode $package | Should -BeExactly 'package'
+    It 'has the sync, and with it the modules volume, only in admin mode with a Docker platform (<Mode>)' -ForEach @(
+        @{ Mode = 'admin'; Synced = $true }, @{ Mode = 'package'; Synced = $false }, @{ Mode = 'undecided'; Synced = $false }
+    ) {
+        $files = Set-ComposeModulesMode $script:Docker $Mode
+        Get-ModulesMode $files | Should -BeExactly $Mode
+        ($files -ccontains $script:SyncFile) | Should -Be $Synced
 
-        # -skipPlatform and back must not lose the choice.
-        $skipped = Set-ComposeFeature $package platform $false
-        Get-ModulesMode $skipped | Should -BeExactly 'package'
-        (Set-ComposeFeature $skipped platform $true) | Should -Be $package
-        (Set-ComposeFeature $package packageModules $false) | Should -Be $admin
+        # -skipPlatform, or a platform from source, and back must not lose the choice.
+        $skipped = Set-ComposeFeature $files platform $false
+        $skipped | Should -Not -Contain $script:SyncFile
+        Get-ModulesMode $skipped | Should -BeExactly $Mode
+        (Set-ComposeFeature $skipped platform $true) | Should -Be $files
+    }
+
+    It 'switches without a warning, and leaves one marker (<From> to <To>)' -ForEach @(
+        @{ From = 'admin'; To = 'package' }, @{ From = 'package'; To = 'admin' }, @{ From = 'undecided'; To = 'admin' }, @{ From = 'undecided'; To = 'package' }
+    ) {
+        $files = Set-ComposeModulesMode (Set-ComposeModulesMode $script:Docker $From) $To -WarningVariable warnings -WarningAction SilentlyContinue
+
+        Get-ModulesMode $files | Should -BeExactly $To
+        @($files | Where-Object { $_ -like 'docker-compose/modules-*' }) | Should -HaveCount 1
+        $warnings | Should -BeNullOrEmpty
     }
 
     It 'is not saved in a list from before the modes' {
-        Get-ModulesMode 'docker-compose.yml', 'docker-compose/platform.yml' | Should -BeNullOrEmpty
+        Get-ModulesMode $script:Docker | Should -BeNullOrEmpty
+        $script:Docker | Should -Not -Contain $script:SyncFile
     }
 
-    It 'keeps package in a platform stack, over a change of its services stack' {
-        $info = [pscustomobject]@{ Folder = Join-Path $TestDrive 'svc'; Features = [pscustomobject]@{ Provider = 'mysql'; Https = $true; Elasticsearch = $false; Redis = $false; Mailpit = $false } }
-        $files = Set-ComposeFeature (Get-DefaultPlatformComposeFiles $info 'docker' (Join-Path $TestDrive 'tenant')) packageModules $true -Role platform
+    It 'reads the sync file without a marker as admin, and keeps it through every change of the list' {
+        $legacy = $script:Docker + $script:SyncFile
+        Get-ModulesMode $legacy | Should -BeExactly 'admin'
 
+        $files = Set-ComposeFeature $legacy redis $true
+        $files | Should -Contain $script:SyncFile
+        Get-ModulesMode (Set-ComposeFeature $files platform $false) | Should -BeExactly 'admin'
+    }
+
+    It 'warns about a second mode that was listed by hand, and keeps package (<Added>)' -ForEach @(
+        @{ Added = 'docker-compose/platform-modules-sync.yml' }, @{ Added = 'docker-compose/modules-admin.yml' }
+    ) {
+        $files = Update-ComposeFileList -ComposeFiles ((Set-ComposeModulesMode $script:Docker package) + $Added) -HasSourceModules $false -WarningVariable warnings -WarningAction SilentlyContinue
+
+        Get-ModulesMode $files | Should -BeExactly 'package'
+        $files | Should -Not -Contain $Added
+        $warnings | Should -HaveCount 1
+        "$warnings" | Should -BeLike "*$Added*-modulesManagedBy*"
+    }
+
+    It 'keeps the mode in a platform stack, over a change of its services stack' {
+        $info = [pscustomobject]@{ Folder = Join-Path $TestDrive 'svc'; Features = [pscustomobject]@{ Provider = 'mysql'; Https = $true; Elasticsearch = $false; Redis = $false; Mailpit = $false } }
+        $files = Set-ComposeModulesMode (Get-DefaultPlatformComposeFiles $info 'docker' (Join-Path $TestDrive 'tenant')) package -Role platform
+
+        $files[0] | Should -BeExactly '../svc/docker-compose.yml'
         Get-ModulesMode (Sync-PlatformComposeFiles $files $info (Join-Path $TestDrive 'tenant')) | Should -BeExactly 'package'
     }
 }
@@ -90,10 +123,63 @@ Describe 'the modules mode at install' -Tag 'Unit' {
 
     It 'still follows the channel when an earlier run stopped before it was known' {
         Invoke-ModeInstall $folder @{ dbProvider = 'postgres' }
-        Get-FolderMode $folder | Should -BeNullOrEmpty
+        Get-FolderMode $folder | Should -BeExactly 'undecided'
 
         Invoke-ModeInstall $folder @{ releaseChannel = 'custom'; customPackagesJson = $script:Manifest }
         Get-FolderMode $folder | Should -BeExactly 'package'
+    }
+
+    # What the message of the first run tells the user to do: pass the missing parameter, or set the key in .env.
+    It 'still follows the channel after a first run that stopped: <Label>' -ForEach @(
+        @{ Label = 'the provider was missing'; First = @{ releaseChannel = 'custom' }; Second = @{ dbProvider = 'postgres' }; Set = @{} }
+        @{ Label = 'the channel was missing and set in .env'; First = @{ dbProvider = 'postgres' }; Second = @{}; Set = @{ RELEASE_CHANNEL = 'custom' } }
+    ) {
+        Invoke-ModeInstall $folder ($First + @{ customPackagesJson = $script:Manifest })
+        $document = Read-EnvFile (Join-Path $folder '.env')
+        foreach ($key in $Set.Keys) { Set-EnvValue -Document $document -Key $key -Value $Set[$key] }
+        Write-EnvFile -Document $document -Path (Join-Path $folder '.env')
+
+        Invoke-ModeInstall $folder $Second
+
+        Get-FolderMode $folder | Should -BeExactly 'package' -Because $script:InstallOutput
+    }
+
+    It 'says that an explicit choice must be passed again when there is no list to save it in' {
+        Invoke-ModeInstall $folder @{ releaseChannel = 'stable'; modulesManagedBy = 'package' }
+
+        $script:InstallOutput | Should -BeLike '*-modulesManagedBy*was not saved*pass it again*'
+    }
+
+    It 'keeps an explicit choice while no platform runs in Docker, over the build that follows (<Mode>, <Label>)' -Skip:$IsWindows -ForEach @(
+        @{ Mode = 'admin'; Label = '-skipPlatform'; Bound = @{ skipPlatform = [switch]$true } }
+        @{ Mode = 'package'; Label = '-skipPlatform'; Bound = @{ skipPlatform = [switch]$true } }
+    ) {
+        Invoke-ModeInstall $folder ($Bound + @{ dbProvider = 'postgres'; releaseChannel = $(if ($Mode -eq 'admin') { 'custom' } else { 'stable' }); customPackagesJson = $script:Manifest; modulesManagedBy = $Mode; skipFrontend = [switch]$true; allowInsecureHttp = [switch]$true })
+        Get-FolderMode $folder | Should -BeExactly $Mode
+        Mock Read-YesNo { $false }
+
+        $output = & (Join-Path $folder 'build.ps1') -solutionFolder $folder -nonInteractive *>&1 | Out-String
+
+        Get-FolderMode $folder | Should -BeExactly $Mode -Because $output
+        Invoke-ModeInstall $folder @{ skipPlatform = [switch]$false }
+        Get-FolderMode $folder | Should -BeExactly $Mode
+    }
+
+    It 'follows the channel in a platform stack, and keeps its services stack in the list' {
+        $fixture = New-SharedStackFixture @('docker-compose.yml', 'docker-compose/services-network.yml', 'docker-compose/postgres.yml', 'docker-compose/services-database.yml') @('docker-compose/platform.yml')
+        try {
+            Set-Content -LiteralPath (Join-Path $fixture.PlatformFolder '.env') -Value 'STACK_ROLE=platform', 'SERVICES_FOLDER=../services'
+
+            Invoke-ModeInstall $fixture.PlatformFolder @{ releaseChannel = 'custom'; customPackagesJson = $script:Manifest }
+
+            $files = Get-EnvComposeFiles (Read-EnvFile (Join-Path $fixture.PlatformFolder '.env'))
+            Get-ModulesMode $files | Should -BeExactly 'package' -Because $script:InstallOutput
+            $files[0] | Should -BeExactly '../services/docker-compose.yml'
+            $files | Should -Contain 'docker-compose/platform-shared-postgres.yml'
+        }
+        finally {
+            Remove-Item -LiteralPath $fixture.Root -Recurse -Force -ErrorAction Ignore
+        }
     }
 
     It 'follows the channel of a .env written beforehand (<Label>)' -ForEach @(
@@ -140,13 +226,32 @@ Describe 'the modules mode at install' -Tag 'Unit' {
         Get-FolderMode $folder | Should -BeExactly $Expected -Because $script:InstallOutput
     }
 
+    It 'follows the channel that is set in .env after stop.ps1 or start.ps1 migrated the 1.x folder' {
+        $null = New-Item -ItemType Directory -Path $folder
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../fixtures/env/layout1-postgres.env') -Destination (Join-Path $folder '.env')
+        Copy-Item -LiteralPath $script:Manifest -Destination (Join-Path $folder 'vc-package.json')
+        $null = Invoke-StartLocalMigration $folder 6>&1
+        $document = Read-EnvFile (Join-Path $folder '.env')
+        Set-EnvValue -Document $document -Key 'RELEASE_CHANNEL' -Value 'custom'
+        Set-EnvValue -Document $document -Key 'CUSTOM_PACKAGES_JSON' -Value $script:Manifest
+        Write-EnvFile -Document $document -Path (Join-Path $folder '.env')
+
+        Invoke-ModeInstall $folder
+
+        Get-FolderMode $folder | Should -BeExactly 'package' -Because $script:InstallOutput
+    }
+
     It 'keeps admin in a 2.0 folder without a saved mode (<Label>)' -ForEach @(
+        @{ Label = 'custom, installed but never built'; Channel = 'custom'; Bound = @{}; KeepData = $false; NeverBuilt = $true }
         @{ Label = 'custom'; Channel = 'custom'; Bound = @{}; KeepData = $false }
         @{ Label = 'stable'; Channel = 'stable'; Bound = @{}; KeepData = $false }
         @{ Label = 'stable that moves to custom'; Channel = 'stable'; Bound = @{ releaseChannel = 'custom' }; KeepData = $false }
         @{ Label = 'custom, after remove.ps1 -keepData'; Channel = 'custom'; Bound = @{}; KeepData = $true }
     ) {
         $folder = New-EarlierFolder $Channel
+        if ($NeverBuilt) {
+            Remove-Item -LiteralPath (Join-Path $folder 'vc-package.json')
+        }
         if ($KeepData) {
             Get-ChildItem -LiteralPath $folder -Force | Where-Object { $_.Name -notin '.env', 'vc-package.json' } | Remove-Item -Recurse -Force
         }
@@ -216,7 +321,7 @@ Describe 'the modules mode at build' -Tag 'Unit' -Skip:$IsWindows {
         @{ From = 'stable'; To = 'custom'; Saved = 'admin'; Other = 'package' }, @{ From = 'custom'; To = 'edge'; Saved = 'package'; Other = 'admin' }
     ) {
         $folder = New-EarlierFolder $From
-        $null = Invoke-ModeBuild $folder @{ modulesManagedBy = $Saved }
+        Invoke-ModeBuild $folder @{ modulesManagedBy = $Saved } | Should -Not -BeLike '*-modulesManagedBy*' -Because 'the user has just chosen'
 
         $output = Invoke-ModeBuild $folder @{ releaseChannel = $To }
 
@@ -233,6 +338,14 @@ Describe 'the modules mode at build' -Tag 'Unit' -Skip:$IsWindows {
         # The one place that says what the default means: the user's own manifest, not vc-package.json, is the file to edit.
         $output | Should -BeLike "*$script:Manifest*"
         $output | Should -Not -BeLike '*-modulesManagedBy*'
+    }
+
+    It 'follows the channel of a prepared .env that names it, in a folder without a build' {
+        $folder = New-TestSolutionFolder -Values @{ RELEASE_CHANNEL = 'custom'; CUSTOM_PACKAGES_JSON = $script:Manifest }
+
+        $null = Invoke-ModeBuild $folder
+
+        Get-FolderMode $folder | Should -BeExactly 'package'
     }
 
     It 'says nothing about the modes on stable with the default' {
@@ -259,20 +372,24 @@ Describe 'the modules mode at start' -Tag 'Unit' {
     }
     AfterAll { Remove-Variable -Name ModesPreflightFiles -Scope Global -ErrorAction Ignore }
 
-    It 'switches with -modulesManagedBy, and keeps the mode without it (<Mode>)' -ForEach @(@{ Mode = 'package' }, @{ Mode = 'admin' }) {
-        $folder = New-EarlierFolder 'stable'
+    It 'switches a saved mode with -modulesManagedBy (<From> to <To>)' -ForEach @(@{ From = 'admin'; To = 'package' }, @{ From = 'package'; To = 'admin' }) {
+        $files = Update-ComposeFileList -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -HasSourceModules $false
+        $folder = New-TestSolutionFolder -ComposeFiles (Set-ComposeModulesMode $files $From)
 
-        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive -modulesManagedBy $Mode *>&1
+        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive *>&1
+        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly $From
 
-        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly $Mode
+        $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive -modulesManagedBy $To *>&1
+        Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly $To
     }
 
-    It 'keeps admin in an earlier 2.0 folder on custom' {
+    It 'keeps admin in an earlier 2.0 folder on custom, with its modules volume' {
         $folder = New-EarlierFolder 'custom'
 
         $null = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive *>&1
 
         Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly 'admin'
+        $global:ModesPreflightFiles | Should -Contain $script:SyncFile
     }
 }
 

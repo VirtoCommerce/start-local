@@ -563,7 +563,7 @@ Describe 'start.ps1' -Tag 'Unit' {
         }
 
         It 'asks for no uninstalled module when the package decides, and says how to get a missing one back' {
-            $files = Set-ComposeFeature (Update-ComposeFileList -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -HasSourceModules $false) packageModules $true
+            $files = Set-ComposeModulesMode (Update-ComposeFileList -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -HasSourceModules $false) package
             $folder = New-TestSolutionFolder -ComposeFiles $files
             Set-Content -LiteralPath (Join-Path $folder 'vc-package.json') -Value '{ "PlatformVersion": "3.1039.2", "Sources": [ { "Name": "x", "Modules": [ { "Id": "Module9", "Version": "3.1.0" } ] } ] }'
             Mock Get-PackageSwitchWarnings { 'an older version' }

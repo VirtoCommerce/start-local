@@ -1,5 +1,5 @@
-# Link file, maintained by the scripts: the admin UI decides about the modules (-modulesManagedBy admin, D13), so they are on
-# a volume. Without this file the platform uses the modules of its image (modules-package.yml).
+# Link file, maintained by the scripts: the admin UI decides about the modules (modules-admin.yml, D13), so they are on a
+# volume. Without this file the platform uses the modules of its image.
 services:
 
   # Brings the modules volume up to the image, then exits; the platform starts after it. A plain volume would keep the first

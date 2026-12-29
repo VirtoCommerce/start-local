@@ -65,9 +65,11 @@ Describe 'Compose file catalog' -Tag 'Unit' {
         }
     }
 
-    It 'only links have Excludes or are Generated' {
+    It 'only links and opt-ins have Excludes, and only links are Generated' {
         foreach ($entry in $script:ComposeFileCatalog | Where-Object { $_.Kind -cne 'link' }) {
-            @($entry.Excludes) | Should -HaveCount 0 -Because "$($entry.Name) is a $($entry.Kind)"
+            if ($entry.Kind -cne 'optin') {
+                @($entry.Excludes) | Should -HaveCount 0 -Because "$($entry.Name) is a $($entry.Kind)"
+            }
             $entry.Generated | Should -BeFalse -Because "$($entry.Name) is a $($entry.Kind)"
         }
     }
@@ -86,8 +88,9 @@ Describe 'Compose file catalog' -Tag 'Unit' {
             $markers = @($script:ComposeFileCatalog |
                     Where-Object { $_.Kind -ceq 'shared' -and $_.Feature -notin $script:DbProviders -and $_.Roles -ccontains $role } | ForEach-Object { $_.Name })
             foreach ($provider in $providers) {
-                # modules-package.yml excludes platform-modules-sync.yml, so one list goes without it.
-                foreach ($features in @($everyFeature), @($everyFeature | Where-Object { $_ -cne $platform }), @($everyFeature | Where-Object { $_ -cne $script:ComposeModulesPackageFile })) {
+                # The markers of the modules mode exclude each other, so every list has one of them.
+                $common = @($everyFeature | Where-Object { $_ -notlike 'docker-compose/modules-*' })
+                foreach ($features in @($common + 'docker-compose/modules-admin.yml'), @($common + 'docker-compose/modules-package.yml'), @($common + 'docker-compose/modules-undecided.yml'), @($common | Where-Object { $_ -cne $platform })) {
                     [string[]]$list = Update-ComposeFileList -ComposeFiles (@($features) + $markers + $provider.Name) -HasSourceModules $true `
                         -Role $role -GeneratedFiles $generated -ComposeVersion '5.7.0' -WarningAction SilentlyContinue
                     foreach ($name in $list) {

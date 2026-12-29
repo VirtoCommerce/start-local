@@ -87,7 +87,7 @@ if ($PSBoundParameters.ContainsKey('customPackagesJson')) {
 $solutionPath = (Resolve-Path -LiteralPath $solutionFolder -ErrorAction Stop).Path
 Push-Location -LiteralPath $solutionPath
 try {
-    $migration = Invoke-StartLocalMigration $solutionPath
+    Invoke-StartLocalMigration $solutionPath | Out-Null
 
     $envPath = Join-Path $solutionPath '.env'
     if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
@@ -95,11 +95,6 @@ try {
         exit 1
     }
     $document = Read-EnvFile -Path $envPath
-    # D13: as this run finds them. A folder without a build has no modules yet that a default could take away.
-    $savedModulesMode = Get-ModulesMode (Get-EnvComposeFiles $document)
-    $isFirstChannel = ($migration -and $migration.Changes.Count -gt 0) -or
-        [string]::IsNullOrWhiteSpace((Get-EnvValue -Document $document -Key 'RELEASE_CHANNEL')) -or
-        -not (Test-Path -LiteralPath (Get-PackageManifestPath -SolutionFolder $solutionPath) -PathType Leaf)
 
     $isNonInteractive = Test-NonInteractive -Switch $nonInteractive.IsPresent -InputRedirected ([Console]::IsInputRedirected) -CiValue ([string]$env:CI)
 
@@ -126,7 +121,9 @@ try {
         exit 1
     }
     $missingKeys = Request-RequiredEnvKeys -Document $document -NonInteractive $isNonInteractive -BaseDirectory $callerDirectory
-    Update-ModulesMode -Document $document -Bound $PSBoundParameters -SavedMode $savedModulesMode -IsFirstChannel $isFirstChannel
+    # D13. The installer saves a mode in every folder, so a list without one is a checkout's: its user wrote .env before the first
+    # build, or it was built before the modes.
+    Update-ModulesMode -Document $document -Bound $PSBoundParameters -IsPrepared:(-not (Test-Path -LiteralPath (Get-PackageManifestPath -SolutionFolder $solutionPath) -PathType Leaf))
     Write-EnvFile -Document $document -Path $envPath
     if ($missingKeys.Count -gt 0) {
         Write-ScriptError "set $($missingKeys -join ', ') in $envPath, or pass the matching parameter."

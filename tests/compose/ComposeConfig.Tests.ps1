@@ -35,6 +35,8 @@ BeforeDiscovery {
                                     $requested.Add("docker-compose/$feature.yml")
                                 }
                             }
+                            # The larger of the module modes: it adds the modules volume and modules-sync to a Docker platform.
+                            $requested.Add('docker-compose/modules-admin.yml')
                             $label = (@($provider) + @($features.Keys | Where-Object { $features[$_] }) + @(if ($https) { 'https' })) -join '+'
                             $normalized = [string[]](Update-ComposeFileList -ComposeFiles $requested.ToArray() -HasSourceModules $false)
                             $composeFiles = $normalized
@@ -472,8 +474,7 @@ Describe 'Compose: uploaded assets' -Tag 'Compose' -Skip:(-not $script:hasDocker
 
 Describe 'Compose: the platform''s modules' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
     It 'keeps them on the platform-modules volume, which a one-shot container brings up to the image before the platform starts' {
-        $files = [string[]](Update-ComposeFileList -HasSourceModules $false -ComposeFiles @(
-                'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml'))
+        $files = Set-ComposeModulesMode (Get-DefaultComposeFiles -Provider postgres) admin
         $folder = New-ComposeFixtureFolder -ComposeFiles $files
         try {
             $config = Invoke-ComposeConfigJson $folder
@@ -495,7 +496,7 @@ Describe 'Compose: the platform''s modules' -Tag 'Compose' -Skip:(-not $script:h
     }
 
     It 'has no volume and no sync when the package decides: the platform uses the modules of its image' {
-        $files = Set-ComposeFeature (Get-DefaultComposeFiles -Provider postgres) packageModules $true
+        $files = Set-ComposeModulesMode (Get-DefaultComposeFiles -Provider postgres) package
         $folder = New-ComposeFixtureFolder -ComposeFiles $files
         try {
             $config = Invoke-ComposeConfigJson $folder
@@ -518,11 +519,11 @@ Describe 'Compose V13: generated platform-modules' -Tag 'Compose' -Skip:(-not $s
     BeforeAll {
         function script:Get-PlatformModulesVolumes {
             # The platform's volumes of a stack with the generated file for $Paths, by mount target.
-            param([string[]]$Paths)
+            param([string[]]$Paths, [string]$Mode = 'admin')
 
             $mountPlan = Get-ModuleMountPlan -Classification (Get-ModuleSourceKind -Paths $Paths)
             $files = [string[]](Update-ComposeFileList -HasSourceModules ($mountPlan.Count -gt 0) -ComposeFiles @(
-                    'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml'))
+                    'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', "docker-compose/modules-$Mode.yml"))
             $folder = New-ComposeFixtureFolder -ComposeFiles $files
             try {
                 Write-ModulesComposeFile -SolutionFolder $folder -MountPlan $mountPlan
@@ -549,10 +550,10 @@ Describe 'Compose V13: generated platform-modules' -Tag 'Compose' -Skip:(-not $s
         }
     }
 
-    It 'a modules folder is the bind source at the modules path' {
+    It 'a modules folder is the bind source at the modules path (<Mode>)' -ForEach @(@{ Mode = 'admin' }, @{ Mode = 'package' }) {
         $modules = New-SourceFolder 'modules'
 
-        $volumes = Get-PlatformModulesVolumes -Paths @($modules)
+        $volumes = Get-PlatformModulesVolumes -Paths @($modules) -Mode $Mode
 
         $volume = $volumes['/opt/virtocommerce/platform/modules']
         $volume.type | Should -Be 'bind'
@@ -570,6 +571,15 @@ Describe 'Compose V13: generated platform-modules' -Tag 'Compose' -Skip:(-not $s
         $volumes['/opt/virtocommerce/platform/modules/VirtoCommerce.Catalog'].type | Should -Be 'bind'
         $volumes['/opt/virtocommerce/platform/modules/VirtoCommerce.Cart'].type | Should -Be 'bind'
         ($volumes['/opt/virtocommerce/platform/modules/VirtoCommerce.Cart'].source -replace '\\', '/') | Should -Be ($cart -replace '\\', '/')
+    }
+
+    It '*.Web folders are bind mounts over the modules of the image when the package decides' {
+        $cart = New-SourceFolder 'Cart.Web' 'VirtoCommerce.Cart'
+
+        $volumes = Get-PlatformModulesVolumes -Paths @($cart) -Mode 'package'
+
+        $volumes['/opt/virtocommerce/platform/modules/VirtoCommerce.Cart'].type | Should -Be 'bind'
+        $volumes.Keys | Should -Not -Contain '/opt/virtocommerce/platform/modules'
     }
 
     It 'no source modules leaves only the modules volume' {
