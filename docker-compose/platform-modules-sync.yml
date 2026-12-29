@@ -7,10 +7,12 @@ services:
   # modules installed from the admin UI would be lost with the container.
   # The rule: what the admin UI did wins, and every other module follows the image: updated, downgraded and removed with it.
   # A module that the admin UI installed or updated stays, until the image has the same or a newer version. One that it
-  # uninstalled stays out while the image has it. The record in the volume tells them apart: the image's fingerprint, then
-  # "<folder> <version>" of every module of the image. A recorded module whose folder is gone was uninstalled, unless the
-  # journal names it: a run that was killed while it replaced that module. While the image is the same, no module that is
-  # present is touched: `up` runs this beside a running platform.
+  # uninstalled stays out while the image has it.
+  # Two files in the volume tell them apart. The record: the image's fingerprint, then "<folder> <version>" of every module of
+  # the image (Get-UninstalledModuleIds reads it too). A recorded module whose folder is gone was uninstalled. The journal: the
+  # modules that this run replaces or removes. It is deleted when the run ends, so one that is there belongs to a run that was
+  # killed: its modules are the image's work, not the admin UI's, and no module counts as up to date.
+  # While the image is the same, no module that is present is touched: `up` runs this beside a running platform.
   modules-sync:
     image: vc-platform:${COMPOSE_PROJECT_NAME}-latest
     network_mode: none
@@ -24,62 +26,87 @@ services:
         volume=/platform-modules
         record="$$volume/.start-local-image"
         journal="$$volume/.start-local-sync"
-        # Written when the package decided meanwhile (Get-PackageSwitchWarnings).
+        # Written when the package decided meanwhile (Set-PackageSwitchReported).
         rm -f "$$volume/.start-local-package"
         # With a modules folder in MODULE_SOURCE_PATHS the image has no modules, and that folder is mounted over this volume.
         if [ ! -d "$$image" ]; then echo "The image has no modules"; exit 0; fi
-        # "3.2.0", or "3.2.0~alpha.5" for a prerelease: sort -V puts the ~ before the release.
+        # "3.2.0", or "3.2.0~alpha.5" for a prerelease: sort -V puts the ~ before the release. Call it in an assignment of its
+        # own: only there does a failure stop the run.
         version() {
           local number tag
           number=$$(sed -n '/<version>/{s:.*<version>\([^<]*\)<.*:\1:p;q}' "$$1/module.manifest")
           tag=$$(sed -n '/<version-tag>/{s:.*<version-tag>\([^<]*\)<.*:\1:p;q}' "$$1/module.manifest")
+          if [ -z "$$number" ]; then echo "No version in $$1/module.manifest" >&2; return 1; fi
           echo "$$number$${tag:+~$$tag}"
         }
-        recorded() { [ -f "$$record" ] && grep -qxF -- "$$1" "$$record"; }
-        uninstalled() {
-          [ -z "$$(ls -A "$$volume/$$1" 2>/dev/null)" ] && [ -f "$$record" ] &&
-            tail -n +2 "$$record" | cut -d ' ' -f 1 | grep -xF -- "$$1" > /dev/null &&
-            ! { [ -f "$$journal" ] && grep -qxF -- "$$1" "$$journal"; }
+        # A folder that cannot be read stops the run: it must not count as empty.
+        has_files() {
+          local files
+          if [ ! -d "$$1" ]; then return 1; fi
+          files=$$(ls -A "$$1") || { echo "Cannot read $$1" >&2; exit 1; }
+          [ -n "$$files" ]
         }
+        recorded() { [ -f "$$record" ] && grep -qxF -- "$$1" "$$record"; }
+        recorded_module() { [ -f "$$record" ] && tail -n +2 "$$record" | cut -d ' ' -f 1 | grep -xF -- "$$1" > /dev/null; }
+        journaled() { [ -f "$$journal" ] && grep -qxF -- "$$1" "$$journal"; }
         fingerprint=$$(cd "$$image" && find . -type f -printf '%P %s %T@\n' | sort | sha256sum | cut -d ' ' -f 1)
         same_image=no
-        if recorded "image $$fingerprint"; then same_image=yes; fi
+        if [ ! -f "$$journal" ] && recorded "image $$fingerprint"; then same_image=yes; fi
         rm -rf "$$volume/.new"
         shopt -s nullglob
         for source in "$$image"/*/; do
-          name=$$(basename "$$source")
+          source=$${source%/}
+          name=$${source##*/}
           target="$$volume/$$name"
+          if [ ! -f "$$source/module.manifest" ]; then
+            if [ "$$same_image" = no ]; then echo "Skipped $$name: it has no module.manifest"; fi
+            continue
+          fi
           if [ -f "$$target/module.manifest" ]; then
             if [ "$$same_image" = yes ]; then continue; fi
-            installed=$$(version "$$target")
-            built=$$(version "$$source")
-            newest=$$(printf '%s\n' "$$installed" "$$built" | sort -V | tail -n 1)
-            if ! recorded "$$name $$installed" && [ "$$installed" != "$$built" ] && [ "$$newest" = "$$installed" ]; then
-              echo "Kept $$name $$installed from the admin UI: the image has $$built"
-              continue
+            if ! journaled "$$name"; then
+              installed=$$(version "$$target")
+              built=$$(version "$$source")
+              newest=$$(printf '%s\n' "$$installed" "$$built" | sort -V | tail -n 1)
+              if ! recorded "$$name $$installed" && [ "$$installed" != "$$built" ] && [ "$$newest" = "$$installed" ]; then
+                echo "Kept $$name $$installed from the admin UI: the image has $$built"
+                continue
+              fi
             fi
-          elif uninstalled "$$name"; then
-            echo "Left out $$name: it was uninstalled in the admin UI"
+          elif ! has_files "$$target" && recorded_module "$$name" && ! journaled "$$name"; then
+            echo "Left out $$name: uninstalled in the admin UI, or an update there failed halfway"
             continue
           fi
           # Copied aside first: a run that is killed midway leaves no half module.
-          echo "$$name" >> "$$journal"
           cp -a "$$source" "$$volume/.new"
+          echo "$$name" >> "$$journal"
           rm -rf "$$target"
           mv "$$volume/.new" "$$target"
         done
         if [ "$$same_image" = yes ]; then rm -f "$$journal"; exit 0; fi
         for target in "$$volume"/*/; do
-          name=$$(basename "$$target")
-          if [ ! -d "$$image/$$name" ] && [ -f "$$target/module.manifest" ] && recorded "$$name $$(version "$$target")"; then
-            echo "Removed $$name: the image no longer has it"
-            rm -rf "$$target"
+          target=$${target%/}
+          name=$${target##*/}
+          if [ -f "$$image/$$name/module.manifest" ] || [ ! -f "$$target/module.manifest" ]; then continue; fi
+          if ! journaled "$$name"; then
+            if ! recorded_module "$$name"; then continue; fi
+            installed=$$(version "$$target")
+            if ! recorded "$$name $$installed"; then
+              echo "Kept $$name $$installed from the admin UI: the image no longer has it"
+              continue
+            fi
           fi
+          echo "$$name" >> "$$journal"
+          rm -rf "$$target"
+          echo "Removed $$name: the image no longer has it"
         done
-        {
-          echo "image $$fingerprint"
-          for source in "$$image"/*/; do echo "$$(basename "$$source") $$(version "$$source")"; done
-        } > "$$record.new"
+        echo "image $$fingerprint" > "$$record.new"
+        for source in "$$image"/*/; do
+          source=$${source%/}
+          if [ ! -f "$$source/module.manifest" ]; then continue; fi
+          built=$$(version "$$source")
+          echo "$${source##*/} $$built" >> "$$record.new"
+        done
         mv "$$record.new" "$$record"
         rm -f "$$journal"
         echo "The modules follow the image"

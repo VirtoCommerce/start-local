@@ -10,6 +10,8 @@ BeforeDiscovery {
         [bool](Get-Command bash -ErrorAction SilentlyContinue)
     $script:hasServers = $script:hasTools -and [bool](Get-Command openssl -ErrorAction SilentlyContinue) -and
         [bool](Get-Command python3 -ErrorAction SilentlyContinue)
+    # modules-sync is written for the container's GNU tools; macOS has others (find without -printf).
+    $script:hasGnuTools = $script:hasTools -and $IsLinux
 }
 
 BeforeAll {
@@ -265,7 +267,7 @@ Describe 'es-setup kibana_system loop' -Tag 'Compose' -Skip:(-not $script:hasToo
 }
 
 # The modules-sync container: the volume follows the image, and keeps what the admin UI installed or updated.
-Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
+Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasGnuTools) {
     BeforeAll {
         $script:Sync = Get-RenderedShell -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml', 'docker-compose/platform-modules-sync.yml' -Service 'modules-sync'
         $script:Root = Join-Path (Get-TestScratchRoot) "sl-modules-$([guid]::NewGuid().ToString('N'))"
@@ -386,7 +388,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
     It 'leaves a module uninstalled in the admin UI out: at the next start, over a rebuild, and over a newer version' {
         Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
         Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first'
-        $script:SyncOutput | Should -Match 'Orders.*uninstalled'
+        $script:SyncOutput | Should -Match 'Left out Orders: uninstalled in the admin UI'
 
         Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
         Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second'
@@ -434,6 +436,7 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
         @{ Label = 'twice at the same place'; Kills = @(@('mv', '/Cart'), @('mv', '/Cart')) }
         @{ Label = 'at one module, then at the next one'; Kills = @(@('mv', '/Cart'), @('mv', '/Orders')) }
         @{ Label = 'before it writes the record'; Kills = @(, @('mv', '/.start-local-image')) }
+        @{ Label = 'after it wrote the record'; Kills = @(, @('rm', '/.start-local-sync')) }
     ) {
         Set-TestModule $volume 'Quote' '3.2.0' -Content 'admin'
         Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
@@ -454,6 +457,70 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
         Stop-ModuleSync 'mv' '/Cart'
 
         Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second'
+    }
+
+    # The image of the killed run is gone again: the volume must follow the earlier image, whose fingerprint the record has.
+    It 'follows the earlier image again after a run for another one was killed (<Command> <Target>)' -ForEach @(
+        @{ Command = 'mv'; Target = '/.start-local-image' }, @{ Command = 'rm'; Target = '/Orders' }, @{ Command = 'mv'; Target = '/Quote' }
+    ) {
+        $earlier = "$image-earlier"
+        Copy-Item -LiteralPath $image -Destination $earlier -Recurse
+        & cp -a "$image/." $earlier
+        Set-TestModule $volume 'Extra' '1.0.0' -Content 'admin'
+        Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
+        Set-TestModule $image 'Quote' '3.3.0' -Content 'second'
+        Remove-Item -LiteralPath (Join-Path $image 'Orders') -Recurse
+        Stop-ModuleSync $Command $Target
+        $image = $earlier
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Extra 1.0.0 admin', 'Orders 3.1.0 first'
+    }
+
+    It 'takes a module for uninstalled again after it had repaired it with the same image' {
+        Remove-Item -LiteralPath (Join-Path $volume 'Cart/module.manifest')
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.1.0 first'
+        Remove-Item -LiteralPath (Join-Path $volume 'Cart') -Recurse
+
+        Invoke-ModuleSync | Should -Be 'Orders 3.1.0 first'
+    }
+
+    # The old platform container may still run when a sync fails, and its admin UI may uninstall the module meanwhile.
+    It 'leaves no trace of a module whose copy failed: its uninstall counts afterwards' {
+        Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
+        Stop-ModuleSync 'cp' '/.new'
+        Remove-Item -LiteralPath (Join-Path $volume 'Cart') -Recurse
+
+        Invoke-ModuleSync | Should -Be 'Orders 3.1.0 first'
+    }
+
+    It 'stops with the file''s name instead of overwriting a module whose version it cannot read' {
+        Set-TestModule $volume 'Cart' '3.9.0' -Content 'admin'
+        Set-Content -LiteralPath (Join-Path $volume 'Cart/module.manifest') -Value '<module><id>Cart</id></module>'
+        Set-TestModule $image 'Cart' '3.2.0' -Content 'second'
+
+        { Invoke-ModuleSync } | Should -Throw '*No version in *Cart/module.manifest*'
+
+        Get-Content -LiteralPath (Join-Path $volume 'Cart/bin/module.dll') | Should -BeExactly 'admin'
+    }
+
+    It 'stops instead of taking a folder that it cannot read for uninstalled' -Skip:((id -u) -eq 0) {
+        $folder = Join-Path $volume 'Orders'
+        & chmod 000 $folder
+        try {
+            { Invoke-ModuleSync } | Should -Throw '*Orders*'
+        }
+        finally {
+            & chmod 755 $folder
+        }
+    }
+
+    It 'skips a folder of the image that is no module' {
+        $null = New-Item -ItemType Directory -Path (Join-Path $image 'NoModule')
+        Set-Content -LiteralPath (Join-Path $image 'NoModule/readme.txt') -Value 'x'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.1.0 first'
+        $script:SyncOutput | Should -Match 'Skipped NoModule'
+        Get-Content -LiteralPath (Join-Path $volume '.start-local-image') | Should -Not -Match 'NoModule'
     }
 
     It 'finishes the work of a run that was killed midway' {
