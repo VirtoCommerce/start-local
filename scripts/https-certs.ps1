@@ -200,7 +200,7 @@ function Test-DevCertificateTrusted {
     # True when the development certificate the stack serves (backend/certs of the solution folder) is trusted.
     # `dotnet dev-certs https --check --trust` is not asked: it misses the Linux system store (FC §11) and says untrusted
     # for a certificate trusted there. On Linux, `dotnet dev-certs https --trust` gives it to the browsers at once, while the
-    # chain needs SSL_CERT_DIR too: its trust folder tells, when certutil was there to reach the browsers.
+    # chain needs SSL_CERT_DIR too: there the stores of the browsers tell.
     [CmdletBinding()]
     [OutputType([bool])]
     param([Parameter(Mandatory, Position = 0)][string]$SolutionFolder)
@@ -212,17 +212,43 @@ function Test-DevCertificateTrusted {
     if (Test-CertificateChainTrusted $certificate) {
         return $true
     }
-    $IsLinux -and (Test-CertutilAvailable) -and
-        (Test-Path -LiteralPath (Join-Path (Get-DotnetTrustFolder) "aspnetcore-localhost-$($certificate.Thumbprint).pem") -PathType Leaf)
+    if (-not $IsLinux -or -not (Test-CertutilAvailable)) {
+        return $false
+    }
+    # The name dotnet gives the certificate there. Its own file in ~/.aspnet proves nothing: it is written before the stores.
+    $nickname = "aspnetcore-localhost-$($certificate.Thumbprint)"
+    $stores = @(Get-BrowserCertificateStores)
+    $without = @($stores | Where-Object {
+            $listed = Invoke-NativeWithin certutil '-L', '-d', "sql:$_", '-n', $nickname
+            $listed.Problem -or $listed.ExitCode -ne 0
+        })
+    $stores.Count -gt 0 -and $without.Count -eq 0
 }
 
-function Get-DotnetTrustFolder {
-    # Where `dotnet dev-certs https --trust` puts the certificates it trusted on Linux.
+function Get-BrowserCertificateStores {
+    # The certificate stores of the browsers that `dotnet dev-certs https --trust` writes on Linux, as far as they exist:
+    # Chromium's, and one for each Firefox profile, each also of the snap package.
     [CmdletBinding()]
-    [OutputType([string])]
+    [OutputType([string[]])]
+    param([string]$UserFolder = [Environment]::GetFolderPath('UserProfile'))
+
+    foreach ($store in '.pki/nssdb', 'snap/chromium/current/.pki/nssdb') {
+        $path = Join-Path $UserFolder $store
+        if (Test-Path -LiteralPath $path -PathType Container) { $path }
+    }
+    foreach ($folder in '.mozilla/firefox', 'snap/firefox/common/.mozilla/firefox') {
+        Get-ChildItem -LiteralPath (Join-Path $UserFolder $folder) -Directory -ErrorAction Ignore |
+            Where-Object { $_.Name -like '*.default' -or $_.Name -like '*.default-*' } |
+            Sort-Object Name | ForEach-Object { $_.FullName }
+    }
+}
+
+function Test-DotnetAvailable {
+    [CmdletBinding()]
+    [OutputType([bool])]
     param()
 
-    Join-Path ([Environment]::GetFolderPath('UserProfile')) '.aspnet/dev-certs/trust'
+    [bool](Get-Command dotnet -CommandType Application -ErrorAction Ignore)
 }
 
 function Test-CertutilAvailable {
@@ -241,6 +267,8 @@ function Invoke-DevCertsTrust {
     [OutputType([void])]
     param()
 
+    # Off for this call: with it, an exit code would end the installer.
+    $PSNativeCommandUseErrorActionPreference = $false
     & dotnet dev-certs https --trust | Out-Host
 }
 
@@ -255,11 +283,16 @@ function Request-DevCertificateTrust {
     try {
         $null = Sync-DevCertificate -SolutionFolder $SolutionFolder
     }
-    catch [System.InvalidOperationException] {
-        # No certificate to trust: the build exports it again, and says why it cannot.
+    catch [System.InvalidOperationException], [System.IO.IOException], [System.UnauthorizedAccessException] {
+        # The build, which needs the certificate, exports it again.
+        Write-Warning "There is no development certificate to trust yet, so the browser may warn about it: $($_.Exception.Message)"
         return
     }
     if (Test-DevCertificateTrusted -SolutionFolder $SolutionFolder) {
+        return
+    }
+    if (-not (Test-DotnetAvailable)) {
+        Write-Warning "The browser will warn about the development certificate. To trust it, install the .NET SDK ('dotnet' is not on PATH), then run: dotnet dev-certs https --trust"
         return
     }
     if ($IsLinux -and -not (Test-CertutilAvailable)) {

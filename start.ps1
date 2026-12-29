@@ -39,6 +39,7 @@ $registryLock = $null
 # the try block only, so every exit before it closes the run as failed; $failures turns a completed run into "Done with
 # warnings".
 Start-OutputReport
+$runStartedAt = [datetimeoffset]::UtcNow
 $runCompleted = $false
 # What went wrong after up. The services keep running either way; a non-interactive run exits 1 on any of them, so an
 # unattended caller (CI, a cloud routine, a wrapper) does not go on with a stand that is not what it asked for.
@@ -431,9 +432,13 @@ try {
         }
     }
     if ($platformReady) {
+        # Whether this run has started the platform: the jobs of an earlier one, a sample data import among them, are over then.
+        # A platform from source is always started again.
+        $isPlatformNew = $true
         if ($platformMode -eq 'docker') {
             # From here on a restart is no longer part of the start: a call that waits for its answer would wait in vain.
             $platformContainer = Get-ServiceState $platformService
+            $isPlatformNew = -not $platformContainer.Problem -and [datetimeoffset]::Parse($platformContainer.StartedAt) -ge $runStartedAt
             if (-not $platformContainer.Problem) {
                 $getEndReason = { Get-ContainerEndReason $platformContainer }
             }
@@ -473,11 +478,11 @@ try {
         if ([string]::IsNullOrWhiteSpace($adminToken) -and -not $isNonInteractive) {
             $skippedSteps = if ($installSampleData) { 'the modules check and the sample data are skipped' } else { 'the modules check is skipped' }
             $nextStart = "./start.ps1$(if ($installSampleData) { ' -installSampleData' })"
-            Write-Warning "The stack runs, but start could not sign in to the platform, so $skippedSteps. If you changed the admin password, put the new one in ADMIN_PASSWORD in $envPath and run $nextStart again. After 5 failed sign-ins in a row, of start too, the platform keeps admin locked for 15 minutes."
-            $failures.Add('the platform refused the admin password')
+            Write-Warning "The stack runs, but the platform refused the sign-in of start, so $skippedSteps. If you changed the admin password, put the new one in ADMIN_PASSWORD in $envPath and run $nextStart again. After 5 failed sign-ins in a row, of start too, the platform keeps admin locked for 15 minutes, which looks the same here."
+            $failures.Add('the platform refused the sign-in')
         }
         elseif ([string]::IsNullOrWhiteSpace($adminToken)) {
-            Write-ScriptError "The platform at $platformUrl accepts none of the admin passwords (ADMIN_PASSWORD from .env, then the seeded one), so the modules check, the sample data and the admin password are skipped. The services keep running. After 5 failed sign-ins in a row the platform keeps admin locked for 15 minutes, the right password included: wait, then run start again. If ADMIN_PASSWORD was changed in .env after the first start, change it in the platform first."
+            Write-ScriptError "The platform at $platformUrl refused the sign-in with ADMIN_PASSWORD from .env and with the seeded password, so the modules check, the sample data and the admin password are skipped. The services keep running. After 5 failed sign-ins in a row the platform keeps admin locked for 15 minutes, the right password included: wait, then run start again. If ADMIN_PASSWORD was changed in .env after the first start, change it in the platform first."
             exit 1
         }
     }
@@ -532,7 +537,7 @@ try {
         if ($followsImport) {
             Open-OutputGroup 'Installing sample data'
             $global:LASTEXITCODE = 0
-            & (Join-Path $PSScriptRoot 'scripts/setup-sampledata.ps1') -ApiUrl $probeUrl -Token $adminToken -GetToken $getToken -Monitor $monitor
+            & (Join-Path $PSScriptRoot 'scripts/setup-sampledata.ps1') -ApiUrl $probeUrl -Token $adminToken -GetToken $getToken -Monitor $monitor -IsPlatformNew:$isPlatformNew
             $sampleDataExitCode = $LASTEXITCODE
             Close-OutputGroup -Failed:($sampleDataExitCode -ne 0)
             if ($sampleDataExitCode -eq 1) {

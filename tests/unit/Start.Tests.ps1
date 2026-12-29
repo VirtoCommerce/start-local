@@ -96,7 +96,7 @@ Describe 'Start' -Tag 'Unit' {
             $printed = & (Join-Path $folder 'start.ps1') -solutionFolder $folder -nonInteractive -installSampleData *>&1 | Out-String
 
             $LASTEXITCODE | Should -Be 1
-            $printed | Should -Match 'accepts none of the admin passwords'
+            $printed | Should -Match 'refused the sign-in'
             $printed | Should -Match 'locked for 15 minutes'
             Get-EnvValue -Document (Read-EnvFile (Join-Path $folder '.env')) -Key 'ADMIN_PASSWORD' | Should -BeNullOrEmpty
             Should -Invoke Get-AuthToken -Times 1 -Exactly

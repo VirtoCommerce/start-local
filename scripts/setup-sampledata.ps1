@@ -8,7 +8,9 @@ Param(
     # Signs in again, for an import that outlives the token (30 minutes by default).
     [scriptblock]$GetToken,
     # What start watches while it waits (New-PlatformMonitor).
-    [pscustomobject]$Monitor
+    [pscustomobject]$Monitor,
+    # The caller has just started the platform, so an import from before runs no more, whatever the platform's state says.
+    [switch]$IsPlatformNew
 )
 
 # Installs the sample data and waits until the import ends, by the platform's own word: its state, and the push notification
@@ -80,7 +82,8 @@ $import = $null
 $lastProgress = $null
 $lastDescription = $null
 $isRenewed = $false
-$missing = 0
+$missingPolls = 0
+$isOwnImport = [bool]$notificationId
 $idle = [System.Diagnostics.Stopwatch]::StartNew()
 while ($true) {
     Start-Sleep -Seconds 3
@@ -115,9 +118,15 @@ while ($true) {
     }
 
     # The state is stored in the database, but the job and its notification live in the platform's memory: when the platform
-    # dies during an import, the state stays Processing for good. A few polls, since the notification may come a moment later.
-    $missing = if ($import) { 0 } else { $missing + 1 }
-    if ($missing -ge 5) {
+    # dies during an import, the state stays Processing for good. The platform also shows a notification only to the user who
+    # started the import, so one that this run did not start may go on unseen. A few polls, since it may come a moment later.
+    $missingPolls = if ($import) { 0 } else { $missingPolls + 1 }
+    if ($missingPolls -ge 5 -and -not $IsPlatformNew -and -not $isOwnImport) {
+        Write-OutputStep 'Error: The platform says that a sample data import runs, but shows no progress of it. Another user started it, or the platform restarted while it ran, which ends it for good.' -Style Error
+        Write-OutputStep "$mayBeRunning If nobody imports sample data now, run ./stop.ps1, then ./start.ps1." -Style Error
+        exit 2
+    }
+    if ($missingPolls -ge 5) {
         Write-OutputStep 'Error: The sample data import was interrupted: the platform restarted while it ran, and does not continue it. The sample data is incomplete, and the platform imports it only into a database that never had it, so a full import needs a new database.' -Style Error
         exit 1
     }

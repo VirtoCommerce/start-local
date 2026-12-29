@@ -370,7 +370,7 @@ Describe 'start.ps1' -Tag 'Unit' {
 
             $run.ExitCode | Should -Be 1
             $run.Output | Should -BeLike '*Could not sign in*its container restarted*'
-            $run.Output | Should -Not -BeLike '*accepts none of the admin passwords*'
+            $run.Output | Should -Not -BeLike '*refused the sign-in*'
         }
 
         It 'does not set the admin password while an import may still be running: the import would overwrite it' {
@@ -406,8 +406,20 @@ Describe 'start.ps1' -Tag 'Unit' {
             Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/resetpassword' }
         }
 
-        It 'applies the admin password and succeeds when an import of an earlier run was interrupted' {
+        It 'does not apply the admin password while an import it cannot see may run in a platform that was running already' {
+            Mock Get-SampleDataState { 'Processing' }
+            Mock Invoke-PlatformApi { } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
+
+            $run = Invoke-StartScript (New-TestSolutionFolder)
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*may still be running*ADMIN_PASSWORD is not applied*'
+            $run.Output | Should -Not -BeLike '*Applied ADMIN_PASSWORD*'
+        }
+
+        It 'applies the admin password and succeeds when an import of an earlier run was cut off, and this run started the platform' {
             $global:StartScriptPolls = 0
+            Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = [datetimeoffset]::UtcNow.ToString('o'); Problem = $null } }
             Mock Get-SampleDataState { 'Processing' }
             # The throw ends a wait that does not end by itself.
             Mock Invoke-PlatformApi { if ($global:StartScriptPolls++ -gt 20) { throw 'waits for ever' } } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
@@ -468,7 +480,7 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run = Invoke-StartScript $folder -InstallSampleData
 
             $run.ExitCode | Should -Be 1
-            $run.Output | Should -BeLike '*accepts none of the admin passwords*locked for 15 minutes*'
+            $run.Output | Should -BeLike '*refused the sign-in*locked for 15 minutes*'
             Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/diagnostics/*' -or "$Uri" -like '*/sampledata/*' -or "$Uri" -like '*/users/admin/resetpassword' }
         }
 
@@ -499,6 +511,19 @@ Describe 'start.ps1' -Tag 'Unit' {
         }
 
         # The platform asks for a new password at the first sign-in, so the next start of nearly every new user gets here.
+        # The jobs of a platform are in its memory: an import from before its start is over, whatever the database says.
+        It 'tells the import script whether this start has started the platform (<Expected>)' -ForEach @(
+            @{ StartedAt = { [datetimeoffset]::UtcNow.AddSeconds(1).ToString('o') }; Expected = $true }
+            @{ StartedAt = { [datetimeoffset]::UtcNow.AddHours(-1).ToString('o') }; Expected = $false }
+        ) {
+            $global:StartScriptStates = & $StartedAt
+            Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = $global:StartScriptStates; Problem = $null } }
+            $folder = New-TestSolutionFolder
+            Set-Content -LiteralPath (Join-Path $folder 'scripts/setup-sampledata.ps1') -Value 'param($ApiUrl, $Token, $GetToken, $Monitor, [switch]$IsPlatformNew) Write-Host "new: $IsPlatformNew"; exit 0'
+
+            (Invoke-StartScript $folder -InstallSampleData).Output | Should -BeLike "*new: $Expected*"
+        }
+
         It 'warns, names ADMIN_PASSWORD, prints the URLs and exits 0 when the platform refuses the admin password' {
             $folder = New-TestSolutionFolder
             Mock Get-AuthToken { $null }

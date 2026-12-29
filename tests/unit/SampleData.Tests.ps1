@@ -108,12 +108,47 @@ Describe 'setup-sampledata.ps1' -Tag 'Unit' {
         $run.Output | Should -Match 'has ended.*errors'
     }
 
-    It 'reports an import that a restart of the platform cut off, instead of waiting for it: jobs and notifications are in its memory' {
+    # The platform shows an import only to the user who started it, so nothing to see does not mean that it ended.
+    It 'says that a running import it cannot see may still be running, and how to go on when it was cut off' {
+        $global:SampleDataState = 'Processing'
+        Mock Invoke-PlatformApi { [pscustomobject]@{ notifyEvents = @() } } -ParameterFilter { $Uri -like '*/pushnotifications' }
+
+        $run = Invoke-SampleData @{ Monitor = (New-PlatformMonitor -ApiUrl 'https://localhost:8090' -GiveUpSeconds 5) }
+
+        $run.ExitCode | Should -Be 2
+        $run.Output | Should -Match 'may still be running'
+        $run.Output | Should -Match 'stop\.ps1.*start\.ps1'
+        Should -Invoke Start-Sleep -Times 5 -Exactly
+    }
+
+    It 'reports its own import as cut off when the platform no longer knows it' {
+        Mock Get-SampleDataState { $(if ($global:SampleDataPolls.Count -gt 0) { 'Undefined' } else { 'Processing' }) }
+        Mock Invoke-PlatformApi { [pscustomobject]@{ notifyEvents = @() } } -ParameterFilter { $Uri -like '*/pushnotifications' }
+        Mock Invoke-PlatformApi { $global:SampleDataPolls.Clear(); [pscustomobject]@{ id = 'n1' } } -ParameterFilter { $Uri -like '*/sampledata/autoinstall' }
+        $global:SampleDataPolls.Enqueue('not started yet')
+
+        $run = Invoke-SampleData
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -Match 'was interrupted'
+    }
+
+    It 'follows an import whose notification is missing now and then' {
+        $global:SampleDataState = 'Processing'
+        $none = '{ "notifyEvents": [] }'
+        foreach ($reply in $none, $none, $none, $none, (New-ImportReply -Processed 1), $none, $none, $none, $none, (New-ImportReply -Finished '2026-11-19T10:00:00Z')) {
+            $global:SampleDataPolls.Enqueue($reply)
+        }
+
+        (Invoke-SampleData).ExitCode | Should -Be 0
+    }
+
+    It 'reports an import that a restart of the platform cut off, when this start has just started it: jobs and notifications are in its memory' {
         $global:SampleDataState = 'Processing'
         Mock Invoke-PlatformApi { [pscustomobject]@{ notifyEvents = @() } } -ParameterFilter { $Uri -like '*/pushnotifications' }
 
         # Only a loop that does not end by itself reaches the backstop.
-        $run = Invoke-SampleData @{ Monitor = (New-PlatformMonitor -ApiUrl 'https://localhost:8090' -GiveUpSeconds 5) }
+        $run = Invoke-SampleData @{ IsPlatformNew = $true; Monitor = (New-PlatformMonitor -ApiUrl 'https://localhost:8090' -GiveUpSeconds 5) }
 
         $run.ExitCode | Should -Be 1
         $run.Output | Should -Match 'was interrupted'

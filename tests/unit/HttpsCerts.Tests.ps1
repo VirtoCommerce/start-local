@@ -304,25 +304,36 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
 
     Context 'Test-DevCertificateTrusted, the browsers on Linux' -Skip:(-not $IsLinux) {
         # dotnet dev-certs https --trust on Linux: the browsers trust the certificate at once, but the system's chain check
-        # does so only with SSL_CERT_DIR set. Its trust folder names the file after the thumbprint.
+        # does so only with SSL_CERT_DIR set. Its own file in ~/.aspnet comes before the browsers, so only their stores tell.
         It 'is <Expected>: <Label>' -ForEach @(
-            @{ Label = 'this certificate was trusted'; Trusted = 'this'; Certutil = $true; Expected = $true }
-            @{ Label = 'an older one was trusted'; Trusted = 'other'; Certutil = $true; Expected = $false }
-            @{ Label = 'without certutil the browsers got nothing'; Trusted = 'this'; Certutil = $false; Expected = $false }
+            @{ Label = 'every browser store has it'; Stores = 'chromium', 'firefox'; With = 'chromium', 'firefox'; Certutil = $true; Expected = $true }
+            @{ Label = 'one store does not have it'; Stores = 'chromium', 'firefox'; With = @('chromium'); Certutil = $true; Expected = $false }
+            @{ Label = 'no browser has a store yet'; Stores = @(); With = @(); Certutil = $true; Expected = $false }
+            @{ Label = 'without certutil nobody can tell'; Stores = @('chromium'); With = @('chromium'); Certutil = $false; Expected = $false }
         ) {
-            $trustFolder = Join-Path $TestDrive "trust-$([guid]::NewGuid().ToString('N'))"
-            $null = New-Item -ItemType Directory -Path $trustFolder
             $rsa = [System.Security.Cryptography.RSA]::Create(2048)
             $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
                 'CN=localhost', $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
             $certificate = $request.CreateSelfSigned([datetimeoffset]::Now.AddDays(-1), [datetimeoffset]::Now.AddYears(1))
-            $name = if ($Trusted -eq 'this') { $certificate.Thumbprint } else { 'A' * 40 }
-            Set-Content -LiteralPath (Join-Path $trustFolder "aspnetcore-localhost-$name.pem") -Value 'x'
             Mock Get-DevCertificateFile { $certificate }.GetNewClosure()
-            Mock Get-DotnetTrustFolder { $trustFolder }.GetNewClosure()
+            Mock Get-BrowserCertificateStores { $Stores }.GetNewClosure()
             Mock Test-CertutilAvailable { $Certutil }.GetNewClosure()
+            # A global: the mock's body needs its own parameter, which a closure would hide.
+            $global:HttpsCertsFound = @($With | ForEach-Object { "-L -d sql:$_ -n aspnetcore-localhost-$($certificate.Thumbprint)" })
+            Mock Invoke-NativeWithin {
+                [pscustomobject]@{ ExitCode = $(if ($global:HttpsCertsFound -ccontains ($Arguments -join ' ')) { 0 } else { 255 }); Output = @(); ErrorOutput = @(); Problem = $null }
+            }
 
             Test-DevCertificateTrusted -SolutionFolder $TestDrive | Should -Be $Expected
+            Remove-Variable -Name HttpsCertsFound -Scope Global
+        }
+
+        It 'finds the stores that dotnet dev-certs writes: Chromium''s, and one for each Firefox profile' {
+            $userFolder = Join-Path $TestDrive "user-$([guid]::NewGuid().ToString('N'))"
+            $expected = '.pki/nssdb', '.mozilla/firefox/abc.default-release', 'snap/firefox/common/.mozilla/firefox/def.default' | ForEach-Object { Join-Path $userFolder $_ }
+            $null = New-Item -ItemType Directory -Path ($expected + (Join-Path $userFolder '.mozilla/firefox/Crash Reports'))
+
+            Get-BrowserCertificateStores -UserFolder $userFolder | Should -Be $expected
         }
     }
 
@@ -332,6 +343,7 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
             $script:Trusted = $false
             Mock Test-DevCertificateTrusted { $script:Trusted }
             Mock Test-CertutilAvailable { $true }
+            Mock Test-DotnetAvailable { $true }
             Mock Invoke-DevCertsTrust { $script:Trusted = $true }
             Mock Read-Host { '' }
             Mock Write-Host { }
@@ -368,13 +380,27 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
             "$warnings" | Should -BeLike '*dotnet dev-certs https --trust*'
         }
 
-        # The build that follows exports it again and reports why it cannot.
-        It 'does not ask, and does not fail, when the certificate cannot be exported' {
-            Mock Sync-DevCertificate { throw [System.InvalidOperationException]::new('no dotnet') }
+        # It is an optional step: the install goes on, and the user learns why the browser will warn.
+        It 'does not ask, does not fail and says why, when there is no certificate to trust (<Label>)' -ForEach @(
+            @{ Label = 'export'; Failure = { throw [System.InvalidOperationException]::new('the reason') } }
+            @{ Label = 'file'; Failure = { throw [System.IO.IOException]::new('the reason') } }
+            @{ Label = 'permission'; Failure = { throw [System.UnauthorizedAccessException]::new('the reason') } }
+        ) {
+            Mock Sync-DevCertificate $Failure
 
-            { Request-DevCertificateTrust -SolutionFolder $TestDrive } | Should -Not -Throw
+            { Request-DevCertificateTrust -SolutionFolder $TestDrive -WarningVariable script:TrustWarnings -WarningAction SilentlyContinue } | Should -Not -Throw
+
+            "$script:TrustWarnings" | Should -BeLike '*the reason*'
+            Should -Invoke Read-Host -Times 0 -Exactly
+        }
+
+        It 'does not ask, and says so, when an earlier export is there but dotnet is not' {
+            Mock Test-DotnetAvailable { $false }
+
+            Request-DevCertificateTrust -SolutionFolder $TestDrive -WarningVariable warnings -WarningAction SilentlyContinue
 
             Should -Invoke Read-Host -Times 0 -Exactly
+            "$warnings" | Should -BeLike '*dotnet*'
         }
 
         It 'names the package to install instead of asking on a Linux without certutil' -Skip:(-not $IsLinux) {
@@ -384,6 +410,19 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
 
             Should -Invoke Read-Host -Times 0 -Exactly
             "$warnings" | Should -BeLike '*libnss3-tools*nss-tools*dotnet dev-certs https --trust*'
+        }
+    }
+
+    It 'Invoke-DevCertsTrust does not stop on an exit code, also where PowerShell turns them into errors' -Skip:$IsWindows {
+        $bin = Join-Path $TestDrive "bin-$([guid]::NewGuid().ToString('N'))"
+        $null = New-Item -ItemType Directory -Path $bin
+        Set-Content -LiteralPath (Join-Path $bin 'dotnet') -Value "#!/bin/sh`nexit 4"
+        & chmod +x (Join-Path $bin 'dotnet')
+
+        Invoke-WithEnvironment @{ PATH = "$bin$([System.IO.Path]::PathSeparator)$env:PATH" } {
+            $ErrorActionPreference = 'Stop'
+            $PSNativeCommandUseErrorActionPreference = $true
+            { Invoke-DevCertsTrust } | Should -Not -Throw
         }
     }
 
