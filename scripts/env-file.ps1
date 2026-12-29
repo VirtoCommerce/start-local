@@ -22,6 +22,16 @@ $script:EnvLinePattern = "^(?<head>\s*(?:export\s+)?(?<key>$($script:EnvKeyPatte
 # The keys the scripts write: ones Compose can also expand as ${KEY}.
 $script:EnvWritableKeyPattern = '[A-Za-z_][A-Za-z0-9_.-]*'
 
+# The keys that only the scripts write, so .env.example lacks them, and the key each one goes below.
+$script:EnvKeyNeighbours = @{
+    COMPOSE_PROJECT_NAME  = 'VOLUME_PREFIX'
+    SERVICES_NETWORK_NAME = 'SERVICES_FOLDER'
+    SERVICES_CERTS_VOLUME = 'SERVICES_NETWORK_NAME'
+}
+# "# --- Title ---" starts a group of .env. The section comments of 1.x mean the same.
+$script:EnvGroupPattern = '^# (--- .+ ---|PostgreSQL|MySQL|SQL Server|Shared)$'
+$script:EnvOwnGroup = '# --- Your own keys ---'
+
 function ConvertFrom-EnvLine {
     param([string]$Line)
 
@@ -181,6 +191,14 @@ function Set-EnvValue {
 
     if ($targetIndex -lt 0) {
         $newEntry = @{ Kind = 'Pair'; Key = $Key; Value = $Value; Expand = $true; Prefix = "$Key="; Suffix = ''; Raw = "$Key=$Value" }
+        $neighbour = $script:EnvKeyNeighbours[$Key]
+        if ($neighbour) {
+            $neighbourIndex = $Document.Entries.FindLastIndex([Predicate[object]] { param($entry) $entry.Kind -eq 'Pair' -and $entry.Key -ceq $neighbour })
+            if ($neighbourIndex -ge 0) {
+                $Document.Entries.Insert($neighbourIndex + 1, $newEntry)
+                return
+            }
+        }
         # Keep the end-of-file newline: the empty last entry is what produces it.
         $last = $Document.Entries.Count - 1
         if ($last -ge 0 -and $Document.Entries[$last].Kind -eq 'Raw' -and $Document.Entries[$last].Raw -eq '') {
@@ -254,6 +272,99 @@ function Add-MissingEnvKeys {
         $anchorKey = $key
     }
     return , $added.ToArray()
+}
+
+function Format-EnvDocument {
+    # Arranges the document as the template: its groups, comments and order, with the keys the document lacks added. The
+    # lines of the document's keys stay as written. A comment of the user goes with the key below it; the user's own keys
+    # and the other comments go into a last group. When the new order would change a value (one that refers to a key above
+    # it), the document keeps its order and only gets the missing keys.
+    [CmdletBinding()]
+    [OutputType([void])]
+    param(
+        [Parameter(Mandatory, Position = 0)][psobject]$Document,
+        [Parameter(Mandatory, Position = 1)][psobject]$Template,
+        # Keys left out: never added, and their comments neither.
+        [string[]]$ExcludeKeys = @()
+    )
+
+    $newRaw = { param([string]$Text) @{ Kind = 'Raw'; Raw = $Text } }
+    $templateComments = [System.Collections.Generic.HashSet[string]]::new([string[]]@($Template.Entries | Where-Object { $_.Kind -eq 'Raw' } | ForEach-Object { $_.Raw }), [System.StringComparer]::Ordinal)
+
+    # The document's keys (of a repeated one the last, which Compose uses), each with the user's comments above it.
+    $pairs = [ordered]@{}
+    $looseComments = [System.Collections.Generic.List[object]]::new()
+    $pending = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in $Document.Entries) {
+        if ($entry.Kind -eq 'Pair') {
+            $pairs.Remove($entry.Key)
+            $pairs[$entry.Key] = @($pending) + $entry
+            $pending.Clear()
+        }
+        elseif ($entry.Raw.Trim() -eq '') {
+            $looseComments.AddRange($pending)
+            $pending.Clear()
+        }
+        elseif ($entry.Raw -cnotmatch $script:EnvGroupPattern -and -not $templateComments.Contains($entry.Raw)) {
+            $pending.Add($entry)
+        }
+    }
+    $looseComments.AddRange($pending)
+
+    $arranged = [System.Collections.Generic.List[object]]::new()
+    $title = $null
+    $comments = [System.Collections.Generic.List[object]]::new()
+    $placeBelow = {
+        # The keys only the scripts write, below their neighbour.
+        param([string]$Key)
+        foreach ($name in @($script:EnvKeyNeighbours.Keys | Where-Object { $script:EnvKeyNeighbours[$_] -ceq $Key -and $pairs.Contains($_) })) {
+            $arranged.AddRange([object[]]$pairs[$name])
+            $pairs.Remove($name)
+            & $placeBelow $name
+        }
+    }
+    foreach ($entry in $Template.Entries) {
+        if ($entry.Kind -eq 'Raw') {
+            if ($entry.Raw -cmatch $script:EnvGroupPattern) { $title = $entry }
+            elseif ($entry.Raw -ne '') { $comments.Add($entry) }
+            elseif ($null -eq $title -and $comments.Count -gt 0) {
+                # The text above the first group.
+                $arranged.AddRange($comments)
+                $comments.Clear()
+            }
+            continue
+        }
+        if ($pairs.Contains($entry.Key) -or $ExcludeKeys -cnotcontains $entry.Key) {
+            if ($title) {
+                # Written with its first key: a group without one is left out.
+                if ($arranged.Count -gt 0) { $arranged.Add((& $newRaw '')) }
+                $arranged.Add($title)
+                $title = $null
+            }
+            $arranged.AddRange($comments)
+            $arranged.AddRange([object[]]$(if ($pairs.Contains($entry.Key)) { $pairs[$entry.Key] } else { @($entry.Clone()) }))
+            $pairs.Remove($entry.Key)
+            & $placeBelow $entry.Key
+        }
+        $comments.Clear()
+    }
+    if ($pairs.Count -gt 0 -or $looseComments.Count -gt 0) {
+        $arranged.Add((& $newRaw ''))
+        $arranged.Add((& $newRaw $script:EnvOwnGroup))
+        foreach ($key in $pairs.Keys) { $arranged.AddRange([object[]]$pairs[$key]) }
+        if ($pairs.Count -gt 0 -and $looseComments.Count -gt 0) { $arranged.Add((& $newRaw '')) }
+        $arranged.AddRange($looseComments)
+    }
+    # The end-of-file newline.
+    $arranged.Add((& $newRaw ''))
+
+    $before = Get-EnvTable -Document $Document
+    $after = Get-EnvTable -Document ([pscustomobject]@{ Eol = $Document.Eol; Bom = $Document.Bom; Entries = $arranged })
+    if (@($before.Keys | Where-Object { $after[$_] -cne $before[$_] }).Count -gt 0) {
+        $null = Add-MissingEnvKeys -Document $Document -Template $Template -ExcludeKeys $ExcludeKeys
+        return
+    }
+    $Document.Entries = $arranged
 }
 
 function New-RandomPassword {

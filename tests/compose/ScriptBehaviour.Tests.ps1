@@ -263,3 +263,112 @@ Describe 'es-setup kibana_system loop' -Tag 'Compose' -Skip:(-not $script:hasToo
         Get-KibanaPasswordWarning -ComposeFiles $script:SecuredKibanaFiles -TimeoutSeconds 0 | Should -BeLike '*not set the kibana_system password yet*'
     }
 }
+
+# The modules-sync container: the volume follows the image, and keeps what the admin UI installed or updated.
+Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
+    BeforeAll {
+        $script:Sync = Get-RenderedShell -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -Service 'modules-sync'
+        $script:Root = Join-Path (Get-TestScratchRoot) "sl-modules-$([guid]::NewGuid().ToString('N'))"
+        $null = New-Item -ItemType Directory -Path $script:Root
+
+        # Writes the module <Name> into <Folder>; -Content tells two builds of one version apart.
+        function script:Set-TestModule {
+            param([string]$Folder, [string]$Name, [string]$Version, [string]$Tag, [string]$Content = 'x')
+            $path = Join-Path $Folder $Name
+            $null = New-Item -ItemType Directory -Path (Join-Path $path 'bin') -Force
+            $tagLine = if ($Tag) { "<version-tag>$Tag</version-tag>" } else { '<version-tag />' }
+            Set-Content -LiteralPath (Join-Path $path 'module.manifest') -Value "<module>`n  <id>$Name</id>`n  <version>$Version</version>`n  $tagLine`n  <platformVersion>3.9.0</platformVersion>`n</module>"
+            Set-Content -LiteralPath (Join-Path $path 'bin/module.dll') -Value $Content
+        }
+
+        # Runs the sync with the stand-in image and volume folders; returns "<name> <version> <content>" of each module.
+        function script:Invoke-ModuleSync {
+            $shellScript = $script:Sync.Replace('/opt/virtocommerce/platform/modules', $image).Replace('/platform-modules', $volume)
+            $script:SyncOutput = & bash -c $shellScript 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $script:SyncOutput
+            [string[]]@(Get-ChildItem -LiteralPath $volume -Directory -Force | Sort-Object Name | ForEach-Object {
+                    $version = ([xml](Get-Content -LiteralPath (Join-Path $_.FullName 'module.manifest') -Raw)).module.version
+                    "$($_.Name) $version $(Get-Content -LiteralPath (Join-Path $_.FullName 'bin/module.dll'))"
+                })
+        }
+    }
+
+    AfterAll {
+        Remove-Item -LiteralPath $script:Root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    BeforeEach {
+        $image = Join-Path $script:Root "$([guid]::NewGuid().ToString('N'))/image"
+        $volume = Join-Path (Split-Path -Parent $image) 'volume'
+        $null = New-Item -ItemType Directory -Path $image, $volume
+        Set-TestModule $image 'Cart' '3.1.0' -Content 'first'
+        Set-TestModule $image 'Orders' '3.1.0' -Content 'first'
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.1.0 first'
+    }
+
+    It 'keeps a module installed from the admin UI, over a restart and over a new image' {
+        Set-TestModule $volume 'Quote' '3.2.0' -Content 'admin'
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.1.0 first', 'Quote 3.2.0 admin'
+
+        Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
+        Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second', 'Orders 3.1.0 first', 'Quote 3.2.0 admin'
+    }
+
+    It 'replaces every module of the image with a new build''s, of the same version too' {
+        Set-TestModule $image 'Cart' '3.1.0' -Content 'rebuilt, longer'
+        # A file the new build no longer has must not stay.
+        Set-Content -LiteralPath (Join-Path $volume 'Cart/bin/old.dll') -Value 'x'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 rebuilt, longer', 'Orders 3.1.0 first'
+        Join-Path $volume 'Cart/bin/old.dll' | Should -Not -Exist
+    }
+
+    It 'keeps a module updated from the admin UI until the image has the same or a newer version' {
+        Set-TestModule $volume 'Cart' '3.10.0' -Content 'admin'
+        Set-TestModule $image 'Orders' '3.2.0' -Content 'second'
+        Invoke-ModuleSync | Should -Be 'Cart 3.10.0 admin', 'Orders 3.2.0 second'
+        $script:SyncOutput | Should -Match 'Cart 3\.10\.0'
+
+        Set-TestModule $image 'Cart' '3.11.0' -Content 'third'
+        Invoke-ModuleSync | Should -Be 'Cart 3.11.0 third', 'Orders 3.2.0 second'
+    }
+
+    It 'takes a release over the prerelease of the same version that the admin UI installed' {
+        Set-TestModule $volume 'Cart' '3.2.0' 'alpha.5' -Content 'admin'
+        Set-TestModule $image 'Cart' '3.2.0' -Content 'release'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.2.0 release', 'Orders 3.1.0 first'
+    }
+
+    It 'goes back with an image that was built on older versions on purpose' {
+        Set-TestModule $image 'Cart' '3.0.0' -Content 'older'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.0.0 older', 'Orders 3.1.0 first'
+    }
+
+    It 'removes a module that a new image no longer has' {
+        Remove-Item -LiteralPath (Join-Path $image 'Orders') -Recurse
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first'
+    }
+
+    It 'changes no file of the same image''s modules, which a running platform may use, and puts a missing one back' {
+        Set-Content -LiteralPath (Join-Path $volume 'Cart/bin/module.dll') -Value 'in use'
+        Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 in use', 'Orders 3.1.0 first'
+    }
+
+    It 'finishes the work of a run that was killed midway' {
+        Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
+        Set-TestModule $volume '.new' '3.3.0' -Content 'half'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second', 'Orders 3.1.0 first'
+    }
+
+    It 'leaves the volume alone when the image has no modules folder (a modules folder in MODULE_SOURCE_PATHS)' {
+        Remove-Item -LiteralPath $image -Recurse
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.1.0 first'
+    }
+}

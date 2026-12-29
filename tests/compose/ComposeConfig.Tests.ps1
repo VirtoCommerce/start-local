@@ -109,9 +109,9 @@ Describe 'Compose config' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             }
         }
 
-        It 'long-running services restart unless-stopped, the setup container never' {
+        It 'long-running services restart unless-stopped, the setup containers never' {
             foreach ($service in $script:config.services.PSObject.Properties) {
-                if ($service.Name -eq 'es-setup') {
+                if ($service.Name -in 'es-setup', 'modules-sync') {
                     $service.Value.PSObject.Properties.Name | Should -Not -Contain 'restart'
                 }
                 else {
@@ -157,15 +157,16 @@ Describe 'Compose config' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             ($names -contains 'vc-frontend') | Should -Be $Frontend
         }
 
-        It 'platform depends_on is exactly the implied set, all service_healthy' {
+        It 'platform depends_on is exactly the implied set, all service_healthy but the one-shot modules-sync' {
             if (-not $Platform) {
                 return
             }
-            $implied = @('vc-db') + @(if ($Elasticsearch) { 'es' }) + @(if ($Redis) { 'redis' }) + @(if ($Mailpit) { 'mailpit' })
+            $implied = @('modules-sync', 'vc-db') + @(if ($Elasticsearch) { 'es' }) + @(if ($Redis) { 'redis' }) + @(if ($Mailpit) { 'mailpit' })
             $dependsOn = $script:config.services.'vc-platform-web'.depends_on
             @($dependsOn.PSObject.Properties.Name | Sort-Object) | Should -Be @($implied | Sort-Object)
             foreach ($dependency in $dependsOn.PSObject.Properties) {
-                $dependency.Value.condition | Should -Be 'service_healthy' -Because "dependency $($dependency.Name)"
+                $condition = if ($dependency.Name -eq 'modules-sync') { 'service_completed_successfully' } else { 'service_healthy' }
+                $dependency.Value.condition | Should -Be $condition -Because "dependency $($dependency.Name)"
             }
         }
 
@@ -469,6 +470,31 @@ Describe 'Compose: uploaded assets' -Tag 'Compose' -Skip:(-not $script:hasDocker
     }
 }
 
+Describe 'Compose: the platform''s modules' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
+    It 'keeps them on the platform-modules volume, which a one-shot container brings up to the image before the platform starts' {
+        $files = [string[]](Update-ComposeFileList -HasSourceModules $false -ComposeFiles @(
+                'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml'))
+        $folder = New-ComposeFixtureFolder -ComposeFiles $files
+        try {
+            $config = Invoke-ComposeConfigJson $folder
+        }
+        finally {
+            Remove-Item -LiteralPath (Split-Path $folder -Parent) -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        $platform = $config.services.'vc-platform-web'
+        ($platform.volumes | Where-Object { $_.target -eq '/opt/virtocommerce/platform/modules' }).source | Should -Be 'platform-modules'
+        $config.volumes.'platform-modules'.name | Should -Be 'fixture_platform-modules'
+        $platform.depends_on.'modules-sync'.condition | Should -Be 'service_completed_successfully'
+        $sync = $config.services.'modules-sync'
+        $sync.image | Should -Be $platform.image
+        # One-shot: it must not come back when Docker restarts, while the platform runs on the files.
+        $sync.restart | Should -BeIn $null, 'no'
+        # Not over the image's modules folder, or Docker would fill the empty volume by itself, without the record.
+        ($sync.volumes | Where-Object { $_.source -eq 'platform-modules' }).target | Should -Not -BeLike '/opt/virtocommerce/platform/modules*'
+    }
+}
+
 Describe 'Compose V13: generated platform-modules' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
     BeforeAll {
         function script:Get-PlatformModulesVolumes {
@@ -515,26 +541,22 @@ Describe 'Compose V13: generated platform-modules' -Tag 'Compose' -Skip:(-not $s
         $volumes['/opt/virtocommerce/platform/wwwroot/cms-content'].type | Should -Be 'volume'
     }
 
-    It '*.Web folders are bind mounts over the image''s modules, one per module id' {
+    It '*.Web folders are bind mounts over the modules volume, one per module id' {
         $catalog = New-SourceFolder 'Catalog.Web' 'VirtoCommerce.Catalog'
         $cart = New-SourceFolder 'Cart.Web' 'VirtoCommerce.Cart'
 
         $volumes = Get-PlatformModulesVolumes -Paths @($catalog, $cart)
 
-        $volumes.Keys | Should -Not -Contain '/opt/virtocommerce/platform/modules'
+        $volumes['/opt/virtocommerce/platform/modules'].source | Should -Be 'platform-modules'
         $volumes['/opt/virtocommerce/platform/modules/VirtoCommerce.Catalog'].type | Should -Be 'bind'
         $volumes['/opt/virtocommerce/platform/modules/VirtoCommerce.Cart'].type | Should -Be 'bind'
         ($volumes['/opt/virtocommerce/platform/modules/VirtoCommerce.Cart'].source -replace '\\', '/') | Should -Be ($cart -replace '\\', '/')
     }
 
-    # The image's modules are the build's: a volume over them would keep the first build's modules through every rebuild
-        # (Docker fills a named volume from the image only while it is empty). Modules installed from the UI do not survive
-        # a new container, as in VirtoCloud.
-    It 'no source modules mounts nothing over the image''s modules' {
+    It 'no source modules leaves only the modules volume' {
         $volumes = Get-PlatformModulesVolumes -Paths @()
 
-        $volumes.Keys | Should -Not -Contain '/opt/virtocommerce/platform/modules'
-        $volumes.Keys | Should -Not -Contain '/opt/virtocommerce/platform/modules/VirtoCommerce.Catalog'
+        @($volumes.Keys | Where-Object { $_ -like '/opt/virtocommerce/platform/modules*' }) | Should -Be @('/opt/virtocommerce/platform/modules')
     }
 
     It 'a path with a dollar sign reaches Compose literally' {

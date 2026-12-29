@@ -1,5 +1,6 @@
 # The development certificate of the HTTPS mode (SPEC §10): exported with `dotnet dev-certs`, delivered to the
-# containers through the certificates volume (E10), never installed as trust by the scripts (E5).
+# containers through the certificates volume (E10), and trusted on this machine only when the user says yes to the
+# interactive installer (E5).
 
 $script:DevCertificateFileName = 'localhost.pem'
 $script:DevCertificateKeyFileName = 'localhost.key'
@@ -198,7 +199,8 @@ function Test-CertificateChainTrusted {
 function Test-DevCertificateTrusted {
     # True when the development certificate the stack serves (backend/certs of the solution folder) is trusted.
     # `dotnet dev-certs https --check --trust` is not asked: it misses the Linux system store (FC §11) and says untrusted
-    # for a certificate trusted there.
+    # for a certificate trusted there. On Linux, `dotnet dev-certs https --trust` gives it to the browsers at once, while the
+    # chain needs SSL_CERT_DIR too: its trust folder tells, when certutil was there to reach the browsers.
     [CmdletBinding()]
     [OutputType([bool])]
     param([Parameter(Mandatory, Position = 0)][string]$SolutionFolder)
@@ -207,7 +209,75 @@ function Test-DevCertificateTrusted {
     if ($null -eq $certificate) {
         return $false
     }
-    Test-CertificateChainTrusted $certificate
+    if (Test-CertificateChainTrusted $certificate) {
+        return $true
+    }
+    $IsLinux -and (Test-CertutilAvailable) -and
+        (Test-Path -LiteralPath (Join-Path (Get-DotnetTrustFolder) "aspnetcore-localhost-$($certificate.Thumbprint).pem") -PathType Leaf)
+}
+
+function Get-DotnetTrustFolder {
+    # Where `dotnet dev-certs https --trust` puts the certificates it trusted on Linux.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    Join-Path ([Environment]::GetFolderPath('UserProfile')) '.aspnet/dev-certs/trust'
+}
+
+function Test-CertutilAvailable {
+    # certutil writes the certificate stores of the browsers on Linux; dotnet dev-certs runs it.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+
+    [bool](Get-Command certutil -CommandType Application -ErrorAction Ignore)
+}
+
+function Invoke-DevCertsTrust {
+    # Its exit code is not used: on Linux it is an error also when the browsers got the certificate and only SSL_CERT_DIR is
+    # not set. The caller checks the result.
+    [CmdletBinding()]
+    [OutputType([void])]
+    param()
+
+    & dotnet dev-certs https --trust | Out-Host
+}
+
+function Request-DevCertificateTrust {
+    # Asks the user of an interactive install whether to trust the development certificate, so that the browser opens the
+    # stack without a warning (E5). Says nothing when it is trusted already. Never fails the install: without trust the
+    # browser warns, and start prints the instructions.
+    [CmdletBinding()]
+    [OutputType([void])]
+    param([Parameter(Mandatory, Position = 0)][string]$SolutionFolder)
+
+    try {
+        $null = Sync-DevCertificate -SolutionFolder $SolutionFolder
+    }
+    catch [System.InvalidOperationException] {
+        # No certificate to trust: the build exports it again, and says why it cannot.
+        return
+    }
+    if (Test-DevCertificateTrusted -SolutionFolder $SolutionFolder) {
+        return
+    }
+    if ($IsLinux -and -not (Test-CertutilAvailable)) {
+        Write-Warning 'The browser will warn about the development certificate. To trust it, install certutil (Ubuntu: sudo apt install libnss3-tools; Fedora: sudo dnf install nss-tools), then run: dotnet dev-certs https --trust'
+        return
+    }
+    if (-not (Read-YesNo -Prompt 'Trust the development certificate, so that the browser opens the stack without a warning (dotnet dev-certs https --trust)?' -Default $true -NonInteractive $false)) {
+        return
+    }
+    Invoke-DevCertsTrust
+    if (Test-DevCertificateTrusted -SolutionFolder $SolutionFolder) {
+        # On Linux dotnet has just printed an error for it, unless SSL_CERT_DIR is set already.
+        $toolsNote = if ($IsLinux) { ' An error above is about curl and .NET, which also need SSL_CERT_DIR.' } else { '' }
+        Write-Host "The browsers trust the development certificate. Restart the browser if it is open.$toolsNote" -ForegroundColor Green
+    }
+    else {
+        Write-Warning 'The development certificate is still not trusted, so the browser will warn about it. To try again: dotnet dev-certs https --trust'
+    }
 }
 
 function Get-TrustInstructions {
@@ -216,9 +286,10 @@ function Get-TrustInstructions {
     param()
 
     @(
-        'Browsers and tools warn about the development certificate until it is trusted. The scripts never install trust; pick a route:'
+        'Browsers and tools warn about the development certificate until it is trusted. Pick a route:'
         '  1. dotnet dev-certs https --trust'
-        '     Windows and macOS. Linux with .NET 9 or later, after: export SSL_CERT_DIR="$HOME/.aspnet/dev-certs/trust:<OpenSSL certificate folder>"'
+        '     Windows, macOS, and Linux with .NET 9 or later. On Linux the browsers need certutil installed first (Ubuntu: libnss3-tools, Fedora: nss-tools),'
+        '     and curl and .NET need: export SSL_CERT_DIR="$HOME/.aspnet/dev-certs/trust:<OpenSSL certificate folder>"'
         '     (dotnet dev-certs https --trust --verbose prints the folder; Ubuntu: /usr/lib/ssl/certs)'
         '  2. Linux system store:'
         '     sudo cp backend/certs/localhost.pem /usr/local/share/ca-certificates/start-local-dev.crt'

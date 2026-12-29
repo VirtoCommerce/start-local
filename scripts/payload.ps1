@@ -100,7 +100,9 @@ function Invoke-SolutionBuild {
     param(
         [Parameter(Mandatory, Position = 0)][string]$TargetFolder,
         [Parameter(Mandatory, Position = 1)][bool]$InstallSampleData,
-        [Parameter(Mandatory, Position = 2)][bool]$NonInteractive
+        [Parameter(Mandatory, Position = 2)][bool]$NonInteractive,
+        # The user has already said to start: build.ps1 does not ask again after the build.
+        [switch]$Start
     )
 
     $solutionPath = (Resolve-Path -LiteralPath $TargetFolder).ProviderPath
@@ -116,6 +118,9 @@ function Invoke-SolutionBuild {
     if ($NonInteractive) {
         $arguments['nonInteractive'] = $true
     }
+    if ($Start) {
+        $arguments['start'] = $true
+    }
     $global:LASTEXITCODE = 0
     # Out-Host: vc-build's output stays visible and out of the return value.
     & $buildScript @arguments | Out-Host
@@ -125,6 +130,7 @@ function Invoke-SolutionBuild {
 function Invoke-PayloadInstall {
     # SPEC §4.3: copy the payload, create and migrate .env, fill secrets, apply the parameters, ask for the
     # required keys, ask the per-run questions, run build.ps1. Returns the exit code of the run.
+    # A folder without a .env is a new one: only there it asks for sample data (C2).
     [CmdletBinding()]
     [OutputType([int])]
     param(
@@ -147,7 +153,8 @@ function Invoke-PayloadInstall {
 
     # 0. A layout-1 .env that cannot migrate fails here, before the copy replaces the old scripts with guards.
     $existingEnvPath = Join-Path $TargetFolder '.env'
-    if (Test-Path -LiteralPath $existingEnvPath -PathType Leaf) {
+    $isNewFolder = -not (Test-Path -LiteralPath $existingEnvPath -PathType Leaf)
+    if (-not $isNewFolder) {
         $existingDocument = Read-EnvFile -Path $existingEnvPath
         if ((Get-EnvLayout -Document $existingDocument) -lt 2) {
             $null = Convert-EnvToLayout2 -Document $existingDocument -Template (Read-EnvFile -Path (Join-Path $PayloadPath '.env.example'))
@@ -204,7 +211,10 @@ function Invoke-PayloadInstall {
     }
     # The role's keys (shared-services P16): the project name, a platform stack's isolation keys and its first
     # COMPOSE_FILE. A services stack's network names are not among them (shared-services P17): its first start writes those.
-    $null = Update-EnvForRole -Document $document -SolutionFolder $solutionPath -Template (Read-EnvFile -Path $templatePath)
+    $template = Read-EnvFile -Path $templatePath
+    $null = Update-EnvForRole -Document $document -SolutionFolder $solutionPath -Template $template
+    # A migrated file, one written beforehand and one of an earlier version get the groups and comments of .env.example (B2).
+    Format-EnvDocument -Document $document -Template $template -ExcludeKeys $(if ($role -ceq 'platform') { Get-ServicesOwnedKeys } else { @() })
 
     # 5. Apply the first-class parameters. With no COMPOSE_FILE yet and no -dbProvider, the switches that rewrite it
     # wait for the answer to the provider question (step 6); Update-EnvFromOptions cannot apply them to an empty list.
@@ -246,15 +256,27 @@ function Invoke-PayloadInstall {
             }
         }
     }
+    $features = Get-ComposeFeatures -ComposeFiles (Get-EnvComposeFiles $document)
+    # E5. A services stack serves no development certificate: its Elasticsearch has a CA of its own.
+    if (-not $NonInteractive -and $features.Https -and $role -cne 'services') {
+        Request-DevCertificateTrust -SolutionFolder $solutionPath
+    }
     if ($mustBuild) {
         Write-Host 'Building: the images of the old start-local cannot run with the new compose files.' -ForegroundColor Yellow
     }
-    elseif (-not (Read-YesNo -Prompt 'Build the solution now?' -Default $true -NonInteractive $NonInteractive)) {
-        Write-Host 'Build skipped. Run it later with: ./build.ps1' -ForegroundColor Yellow
+    elseif (-not (Read-YesNo -Prompt $(if ($role -ceq 'services') { 'Start the servers now?' } else { 'Build and start the solution now?' }) -Default $true -NonInteractive $NonInteractive)) {
+        Write-Host "Build skipped. Run it later in ${solutionPath}: ./build.ps1" -ForegroundColor Yellow
         return 0
     }
 
-    # 8. build.ps1 gets the per-run switches only.
+    # The platform imports sample data into any database that never had it, the user's own included, so the question is for
+    # a new folder only, and a non-interactive run imports it only with -installSampleData.
     $installSampleData = [bool]$options['installSampleData']
-    [int](Invoke-SolutionBuild -TargetFolder $solutionPath -InstallSampleData $installSampleData -NonInteractive $NonInteractive)
+    if ($isNewFolder -and -not $NonInteractive -and $features.Platform -and $options.Keys -notcontains 'installSampleData') {
+        $installSampleData = Read-YesNo -Prompt 'Install sample data (a demo store with a catalog; without it the storefront is empty)?' -Default $true -NonInteractive $false
+    }
+
+    # 8. build.ps1 gets the per-run switches only. The question above covers the start too, so that nobody has to come back
+    # after the build to answer; a migration, which builds without asking, leaves the start question to build.ps1.
+    [int](Invoke-SolutionBuild -TargetFolder $solutionPath -InstallSampleData $installSampleData -NonInteractive $NonInteractive -Start:(-not $mustBuild -and -not $NonInteractive))
 }

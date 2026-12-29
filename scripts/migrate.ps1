@@ -66,7 +66,8 @@ function Convert-EnvToLayout2 {
         $changes.Add("Added $key")
     }
 
-    $composeFile = ConvertTo-ComposeFileValue (Get-DefaultComposeFiles -Provider $provider -Https $false)
+    # 1.x always ran Kibana, which a new folder leaves out: an upgraded one keeps it.
+    $composeFile = ConvertTo-ComposeFileValue (Set-ComposeFeature -ComposeFiles (Get-DefaultComposeFiles -Provider $provider -Https $false) -Feature 'kibana' -Enabled $true)
     Set-EnvValue -Document $Document -Key 'COMPOSE_FILE' -Value $composeFile
     $changes.Add("Set COMPOSE_FILE=$composeFile (from DB_PROVIDER=$providerValue)")
 
@@ -92,7 +93,7 @@ function Convert-EnvToLayout2 {
     $notes.Add('This folder keeps running in HTTP mode, so its URLs stay the same.')
     $notes.Add("Published ports now bind to $(Get-EnvValue -Document $Document -Key 'BIND_ADDRESS') only. To reach the stack from other machines again, set BIND_ADDRESS=0.0.0.0 in .env.")
     $notes.Add('Redis is now a cache without a volume. The old virto_redisdata volume is left alone; a full remove deletes it.')
-    $notes.Add('The platform modules now come from the image, so they match the rebuilt platform. The old virto_modules-data volume is left alone; a full remove deletes it.')
+    $notes.Add('The platform modules now follow the image, so they match the rebuilt platform. Install the modules you had added from the admin UI again. The old virto_modules-data volume is left alone; a full remove deletes it.')
     $notes.Add("The platform now sends its e-mails to Mailpit, a test mailbox that delivers none: http://localhost:$(Get-EnvValue -Document $Document -Key 'MAILPIT_PORT'). To keep the platform's own mail settings, run ./start.ps1 -skipMailpit.")
 
     & $result

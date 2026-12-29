@@ -302,6 +302,91 @@ Describe 'HTTPS certificates' -Tag 'Unit' {
         }
     }
 
+    Context 'Test-DevCertificateTrusted, the browsers on Linux' -Skip:(-not $IsLinux) {
+        # dotnet dev-certs https --trust on Linux: the browsers trust the certificate at once, but the system's chain check
+        # does so only with SSL_CERT_DIR set. Its trust folder names the file after the thumbprint.
+        It 'is <Expected>: <Label>' -ForEach @(
+            @{ Label = 'this certificate was trusted'; Trusted = 'this'; Certutil = $true; Expected = $true }
+            @{ Label = 'an older one was trusted'; Trusted = 'other'; Certutil = $true; Expected = $false }
+            @{ Label = 'without certutil the browsers got nothing'; Trusted = 'this'; Certutil = $false; Expected = $false }
+        ) {
+            $trustFolder = Join-Path $TestDrive "trust-$([guid]::NewGuid().ToString('N'))"
+            $null = New-Item -ItemType Directory -Path $trustFolder
+            $rsa = [System.Security.Cryptography.RSA]::Create(2048)
+            $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                'CN=localhost', $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $certificate = $request.CreateSelfSigned([datetimeoffset]::Now.AddDays(-1), [datetimeoffset]::Now.AddYears(1))
+            $name = if ($Trusted -eq 'this') { $certificate.Thumbprint } else { 'A' * 40 }
+            Set-Content -LiteralPath (Join-Path $trustFolder "aspnetcore-localhost-$name.pem") -Value 'x'
+            Mock Get-DevCertificateFile { $certificate }.GetNewClosure()
+            Mock Get-DotnetTrustFolder { $trustFolder }.GetNewClosure()
+            Mock Test-CertutilAvailable { $Certutil }.GetNewClosure()
+
+            Test-DevCertificateTrusted -SolutionFolder $TestDrive | Should -Be $Expected
+        }
+    }
+
+    Context 'Request-DevCertificateTrust' {
+        BeforeEach {
+            Mock Sync-DevCertificate { $false }
+            $script:Trusted = $false
+            Mock Test-DevCertificateTrusted { $script:Trusted }
+            Mock Test-CertutilAvailable { $true }
+            Mock Invoke-DevCertsTrust { $script:Trusted = $true }
+            Mock Read-Host { '' }
+            Mock Write-Host { }
+        }
+
+        It 'trusts the certificate on the default answer' {
+            Request-DevCertificateTrust -SolutionFolder $TestDrive -WarningVariable warnings -WarningAction SilentlyContinue
+
+            Should -Invoke Invoke-DevCertsTrust -Times 1 -Exactly
+            $warnings | Should -BeNullOrEmpty
+        }
+
+        It 'does not trust it on no' {
+            Mock Read-Host { 'n' }
+
+            Request-DevCertificateTrust -SolutionFolder $TestDrive
+
+            Should -Invoke Invoke-DevCertsTrust -Times 0 -Exactly
+        }
+
+        It 'does not ask when the certificate is trusted already' {
+            $script:Trusted = $true
+
+            Request-DevCertificateTrust -SolutionFolder $TestDrive
+
+            Should -Invoke Read-Host -Times 0 -Exactly
+        }
+
+        It 'only warns, naming the command to run again, when the certificate is still not trusted' {
+            Mock Invoke-DevCertsTrust { }
+
+            Request-DevCertificateTrust -SolutionFolder $TestDrive -WarningVariable warnings -WarningAction SilentlyContinue
+
+            "$warnings" | Should -BeLike '*dotnet dev-certs https --trust*'
+        }
+
+        # The build that follows exports it again and reports why it cannot.
+        It 'does not ask, and does not fail, when the certificate cannot be exported' {
+            Mock Sync-DevCertificate { throw [System.InvalidOperationException]::new('no dotnet') }
+
+            { Request-DevCertificateTrust -SolutionFolder $TestDrive } | Should -Not -Throw
+
+            Should -Invoke Read-Host -Times 0 -Exactly
+        }
+
+        It 'names the package to install instead of asking on a Linux without certutil' -Skip:(-not $IsLinux) {
+            Mock Test-CertutilAvailable { $false }
+
+            Request-DevCertificateTrust -SolutionFolder $TestDrive -WarningVariable warnings -WarningAction SilentlyContinue
+
+            Should -Invoke Read-Host -Times 0 -Exactly
+            "$warnings" | Should -BeLike '*libnss3-tools*nss-tools*dotnet dev-certs https --trust*'
+        }
+    }
+
     It 'Get-CertsVolumeName is the volume prefix plus _certs' {
         $path = Join-Path 'TestDrive:' "env-$([guid]::NewGuid().ToString('N'))"
         Set-Content -LiteralPath $path -Value @('VOLUME_PREFIX=virto', 'COMPOSE_PROJECT_NAME=other')

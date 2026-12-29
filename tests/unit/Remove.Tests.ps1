@@ -84,12 +84,12 @@ Describe 'Remove' -Tag 'Unit' {
     }
 
     Context 'Get-RemovalPlan' {
-        It 'full plan: down -v, the ten volumes of VOLUME_PREFIX, both images, the folder' {
+        It 'full plan: down -v, the eleven volumes of VOLUME_PREFIX, both images, the folder' {
             $folder = New-RemoveFolder -Name 'Shop One' -EnvLines 'VOLUME_PREFIX=acme'
             $plan = Get-RemovalPlan -Folder $folder -KeepData $false
             $plan.DownArgs | Should -Be @('down', '-v', '--remove-orphans')
             $plan.Volumes | Should -Be (Get-SolutionVolumeNames -Prefix 'acme')
-            $plan.Volumes | Should -HaveCount 10
+            $plan.Volumes | Should -HaveCount 11
             $plan.Images | Should -Be @('vc-platform:shopone-latest', 'vc-frontend:shopone-latest')
             $plan.DeletePaths | Should -Be @($folder)
         }
@@ -213,7 +213,7 @@ Describe 'Remove' -Tag 'Unit' {
             $plan.ProjectName | Should -BeExactly 'tenant'
             $null -eq $plan.Registrations | Should -BeTrue
             $plan.DownArgs | Should -Be @('down', '-v', '--remove-orphans')
-            $plan.Volumes | Should -Be @('tenant_cms-content-data', 'tenant_assets-data', 'tenant_modules-data')
+            $plan.Volumes | Should -Be @('tenant_cms-content-data', 'tenant_assets-data', 'tenant_platform-modules', 'tenant_modules-data')
             $plan.Images | Should -Be @('vc-platform:tenant-latest', 'vc-frontend:tenant-latest')
             $plan.ServicesFolder | Should -BeExactly $servicesFolder
             $plan.DropDatabase | Should -BeExactly 'VirtoCommerce_tenant'
@@ -229,7 +229,7 @@ Describe 'Remove' -Tag 'Unit' {
             foreach ($forbidden in 'postgres_data', 'mysql_data', 'mssql_data', 'esdata01', 'redisdata', 'certs') {
                 $plan.Volumes | Should -Not -Contain "services_$forbidden"
             }
-            $plan.Volumes | ForEach-Object { $_ | Should -Match '_(cms-content-data|assets-data|modules-data)$' }
+            $plan.Volumes | ForEach-Object { $_ | Should -Match '_(cms-content-data|assets-data|platform-modules|modules-data)$' }
         }
 
         It 'resolves a relative SERVICES_FOLDER against the platform folder' {

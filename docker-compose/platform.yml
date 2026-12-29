@@ -1,6 +1,73 @@
 # The Docker platform. Database, search, cache and storefront wiring comes from the platform-* link files.
 services:
 
+  # Brings the modules volume up to the image, then exits; the platform starts after it. A plain volume would keep the first
+  # build's modules through every rebuild, since Docker fills it from the image only while it is empty. Without a volume, the
+  # modules installed from the admin UI would be lost with the container.
+  # The rule: a module that the image put there follows the image: updated, downgraded and removed with it. A module that the
+  # admin UI installed or updated stays, until the image has the same or a newer version. The record in the volume tells them
+  # apart: the image's fingerprint, then "<folder> <version>" of every module it put there. While the image is the same, no
+  # module that is present is touched: `up` runs this beside a running platform.
+  modules-sync:
+    image: vc-platform:${COMPOSE_PROJECT_NAME}-latest
+    network_mode: none
+    volumes:
+      - platform-modules:/platform-modules
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        image=/opt/virtocommerce/platform/modules
+        volume=/platform-modules
+        record="$$volume/.start-local-image"
+        # With a modules folder in MODULE_SOURCE_PATHS the image has no modules, and that folder is mounted over this volume.
+        if [ ! -d "$$image" ]; then echo "The image has no modules"; exit 0; fi
+        # "3.2.0", or "3.2.0~alpha.5" for a prerelease: sort -V puts the ~ before the release.
+        version() {
+          local number tag
+          number=$$(sed -n '/<version>/{s:.*<version>\([^<]*\)<.*:\1:p;q}' "$$1/module.manifest")
+          tag=$$(sed -n '/<version-tag>/{s:.*<version-tag>\([^<]*\)<.*:\1:p;q}' "$$1/module.manifest")
+          echo "$$number$${tag:+~$$tag}"
+        }
+        recorded() { [ -f "$$record" ] && grep -qxF -- "$$1" "$$record"; }
+        fingerprint=$$(cd "$$image" && find . -type f -printf '%P %s %T@\n' | sort | sha256sum | cut -d ' ' -f 1)
+        same_image=no
+        if recorded "image $$fingerprint"; then same_image=yes; fi
+        rm -rf "$$volume/.new"
+        shopt -s nullglob
+        for source in "$$image"/*/; do
+          name=$$(basename "$$source")
+          target="$$volume/$$name"
+          if [ -f "$$target/module.manifest" ]; then
+            if [ "$$same_image" = yes ]; then continue; fi
+            installed=$$(version "$$target")
+            built=$$(version "$$source")
+            newest=$$(printf '%s\n' "$$installed" "$$built" | sort -V | tail -n 1)
+            if ! recorded "$$name $$installed" && [ "$$installed" != "$$built" ] && [ "$$newest" = "$$installed" ]; then
+              echo "Kept $$name $$installed from the admin UI: the image has $$built"
+              continue
+            fi
+          fi
+          # Copied aside first: a run that is killed midway leaves no half module.
+          cp -a "$$source" "$$volume/.new"
+          rm -rf "$$target"
+          mv "$$volume/.new" "$$target"
+        done
+        if [ "$$same_image" = yes ]; then exit 0; fi
+        for target in "$$volume"/*/; do
+          name=$$(basename "$$target")
+          if [ ! -d "$$image/$$name" ] && [ -f "$$target/module.manifest" ] && recorded "$$name $$(version "$$target")"; then
+            echo "Removed $$name: the image no longer has it"
+            rm -rf "$$target"
+          fi
+        done
+        {
+          echo "image $$fingerprint"
+          for source in "$$image"/*/; do echo "$$(basename "$$source") $$(version "$$source")"; done
+        } > "$$record.new"
+        mv "$$record.new" "$$record"
+        echo "The modules follow the image"
+
   vc-platform-web:
     image: vc-platform:${COMPOSE_PROJECT_NAME}-latest
     ports:
@@ -21,13 +88,15 @@ services:
       - VirtoCommerce__Hangfire__JobStorageType=Memory
       - Assets__FileSystem__PublicUrl=http://localhost:${PLATFORM_PORT}/assets/
       - Content__FileSystem__PublicUrl=http://localhost:${PLATFORM_PORT}/cms-content/
-    # The modules come from the image, so a rebuild's modules always match its platform: Docker fills a named volume from
-    # the image only while it is empty, so a modules volume kept the first build's modules through every rebuild.
-    # Modules installed from the admin UI do not survive a new container, as in VirtoCloud.
-    # Uploaded assets (catalog and page images, order documents) need a volume: stop removes the container.
+    # On volumes, because stop removes the container: the modules (modules-sync above says how they follow the image) and
+    # the uploaded assets (catalog and page images, order documents).
     volumes:
+      - platform-modules:/opt/virtocommerce/platform/modules
       - cms-content-data:/opt/virtocommerce/platform/wwwroot/cms-content
       - assets-data:/opt/virtocommerce/platform/wwwroot/assets
+    depends_on:
+      modules-sync:
+        condition: service_completed_successfully
     networks:
       - virto
     restart: unless-stopped
@@ -43,3 +112,5 @@ volumes:
     name: ${VOLUME_PREFIX:-${COMPOSE_PROJECT_NAME}}_cms-content-data
   assets-data:
     name: ${VOLUME_PREFIX:-${COMPOSE_PROJECT_NAME}}_assets-data
+  platform-modules:
+    name: ${VOLUME_PREFIX:-${COMPOSE_PROJECT_NAME}}_platform-modules

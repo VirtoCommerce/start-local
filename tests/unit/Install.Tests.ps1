@@ -36,12 +36,60 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
     BeforeEach {
         Mock Update-VcBuildTool { $true }
         Mock Invoke-SolutionBuild { 0 }
+        # Never the real one: it would change the certificates this machine trusts.
+        Mock Request-DevCertificateTrust { }
         $folder = New-InstallFolder
     }
 
-    # Sample data is opt-in: the platform imports it into any database that never had it, the user's included, so no
-    # run imports it unless -installSampleData asks.
+    # The platform imports sample data into any database that never had it, the user's included. So only -installSampleData
+    # or the answer to the question asks for it, and the question is asked in a new folder only, where no database exists yet.
     Context 'sample data' {
+        It 'asks in a new folder, and imports on <Label>' -ForEach @(
+            @{ Label = 'the default answer'; Answer = ''; Expected = $true }, @{ Label = 'no'; Answer = 'n'; Expected = $false }
+        ) {
+            Mock Read-Host { '' }
+            Mock Read-Host { $Answer }.GetNewClosure() -ParameterFilter { $Prompt -like 'Install sample data*' }
+
+            $result = Invoke-Install -Folder $folder -NonInteractive $false
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like 'Install sample data*' }
+            Should -Invoke Invoke-SolutionBuild -Times 1 -Exactly -ParameterFilter { $InstallSampleData -eq $Expected }
+        }
+
+        It 'does not ask, and imports nothing, in a folder that has a .env' {
+            $null = New-Item -ItemType Directory -Path $folder
+            Copy-Item -LiteralPath (Join-Path (Get-TestRepositoryRoot) '.env.example') -Destination (Join-Path $folder '.env')
+            Mock Read-Host { '' }
+
+            $null = Invoke-Install -Folder $folder -NonInteractive $false
+
+            Should -Invoke Read-Host -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Install sample data*' }
+            Should -Invoke Invoke-SolutionBuild -Times 1 -Exactly -ParameterFilter { $InstallSampleData -eq $false }
+        }
+
+        It 'does not ask in a new folder: <Label>' -ForEach @(
+            @{ Label = '-installSampleData answers it'; Bound = @{ installSampleData = [switch]$true }; Expected = $true }
+            @{ Label = '-installSampleData:$false answers it'; Bound = @{ installSampleData = [switch]$false }; Expected = $false }
+            @{ Label = 'no platform would import it (-skipPlatform)'; Bound = @{ skipPlatform = [switch]$true }; Expected = $false }
+        ) {
+            Mock Read-Host { '' }
+
+            $null = Invoke-Install -Folder $folder -Bound $Bound -NonInteractive $false
+
+            Should -Invoke Read-Host -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Install sample data*' }
+            Should -Invoke Invoke-SolutionBuild -Times 1 -Exactly -ParameterFilter { $InstallSampleData -eq $Expected }
+        }
+
+        It 'does not ask when the build is declined' {
+            Mock Read-Host { '' }
+            Mock Read-Host { 'n' } -ParameterFilter { $Prompt -like 'Build and start*' }
+
+            $null = Invoke-Install -Folder $folder -NonInteractive $false
+
+            Should -Invoke Read-Host -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Install sample data*' }
+        }
+
         It 'does not import sample data unless asked, over a fresh folder or an earlier install (<Label>)' -ForEach @(
             @{ Label = 'fresh'; Earlier = $false }, @{ Label = 'earlier install'; Earlier = $true }
         ) {
@@ -60,6 +108,79 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
             $null = Invoke-Install -Folder $folder -Bound ($script:DefaultOptions + @{ installSampleData = [switch]$true })
 
             Should -Invoke Invoke-SolutionBuild -Times 1 -Exactly -ParameterFilter { $InstallSampleData -eq $true }
+        }
+    }
+
+    # Every .env that the installer writes or updates has the groups of .env.example.
+    Context 'the arrangement of .env' {
+        BeforeAll {
+            function script:Get-GroupTitles {
+                param([Parameter(Mandatory)][string]$Path)
+                @(Get-Content -LiteralPath $Path | Where-Object { $_ -match '^# --- ' })
+            }
+            $script:TemplateTitles = Get-GroupTitles (Join-Path (Get-TestRepositoryRoot) '.env.example')
+        }
+
+        It 'is the one of .env.example for <Label>' -ForEach @(
+            @{ Label = 'a migrated 1.x file'; Text = $null }
+            @{ Label = 'a few lines written beforehand'; Text = "COMPOSE_FILE=docker-compose.yml;docker-compose/postgres.yml;docker-compose/platform.yml`nPLATFORM_PORT=8100`n" }
+        ) {
+            $null = New-Item -ItemType Directory -Path $folder
+            $envPath = Join-Path $folder '.env'
+            if ($Text) { Set-Content -LiteralPath $envPath -Value $Text -NoNewline }
+            else { Copy-Item -LiteralPath (Join-Path (Get-TestRepositoryRoot) 'tests/fixtures/env/layout1-postgres.env') -Destination $envPath }
+
+            $result = Invoke-Install -Folder $folder -Bound @{ releaseChannel = 'stable'; nonInteractive = $true }
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            Get-GroupTitles $envPath | Should -Be $script:TemplateTitles
+            if ($Text) { (Read-InstallEnv $folder)['PLATFORM_PORT'] | Should -Be '8100' }
+        }
+    }
+
+    # E5: the installer offers to trust the development certificate (Request-DevCertificateTrust asks and decides).
+    Context 'development certificate' {
+        It 'offers to trust it: <Label>' -ForEach @(
+            @{ Label = 'HTTPS, the default'; Bound = @{}; EnvText = $null; Offered = 1 }
+            @{ Label = 'not in HTTP mode'; Bound = @{ allowInsecureHttp = [switch]$true }; EnvText = $null; Offered = 0 }
+            @{ Label = 'not in a services stack, which does not use it'; Bound = @{}; EnvText = "STACK_ROLE=services`n"; Offered = 0 }
+        ) {
+            Mock Read-Host { '' }
+            if ($EnvText) {
+                $null = New-Item -ItemType Directory -Path $folder
+                Set-Content -LiteralPath (Join-Path $folder '.env') -Value $EnvText -NoNewline
+            }
+
+            $result = Invoke-Install -Folder $folder -Bound $Bound -NonInteractive $false
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            Should -Invoke Request-DevCertificateTrust -Times $Offered -Exactly
+        }
+
+        It 'does not offer it in a non-interactive run' {
+            $null = Invoke-Install -Folder $folder -Bound $script:DefaultOptions
+
+            Should -Invoke Request-DevCertificateTrust -Times 0 -Exactly
+        }
+    }
+
+    Context 'Kibana' {
+        It 'is left out of a new folder, and -skipKibana:$false adds it (<Label>)' -ForEach @(
+            @{ Label = 'default'; Bound = @{}; Listed = $false }, @{ Label = '-skipKibana:$false'; Bound = @{ skipKibana = [switch]$false }; Listed = $true }
+        ) {
+            Mock Read-Host { '' }
+
+            $null = Invoke-Install -Folder $folder -Bound $Bound -NonInteractive $false
+
+            (Get-ComposeFeatures (Get-ComposeFileList (Read-InstallEnv $folder)['COMPOSE_FILE'])).Kibana | Should -Be $Listed
+        }
+
+        It 'stays in a folder that has it' {
+            $null = Invoke-Install -Folder $folder -Bound ($script:DefaultOptions + @{ skipKibana = [switch]$false })
+
+            $null = Invoke-Install -Folder $folder -Bound $script:DefaultOptions
+
+            (Get-ComposeFeatures (Get-ComposeFileList (Read-InstallEnv $folder)['COMPOSE_FILE'])).Kibana | Should -BeTrue
         }
     }
 
@@ -403,7 +524,27 @@ Describe 'Invoke-PayloadInstall' -Tag 'Unit' {
             $values['COMPOSE_FILE'] | Should -Not -Match 'docker-compose/platform'
         }
 
-        It 'skips the build when the answer to "build now" is no' {
+        # 1.x asked "run now?" after the build, minutes after the other questions, when nobody sits there any more.
+        It 'asks once whether to build and start, before the build, and has build.ps1 start without asking' {
+            Mock Read-Host { '' }
+
+            $null = Invoke-Install -Folder $folder -NonInteractive $false
+
+            Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like 'Build and start*' }
+            Should -Invoke Invoke-SolutionBuild -Times 1 -Exactly -ParameterFilter { $Start }
+        }
+
+        It 'asks a new user no more questions than 1.x did (6)' {
+            Mock Read-Host { '' }
+
+            $null = Invoke-Install -Folder $folder -NonInteractive $false
+
+            # The certificate question of Request-DevCertificateTrust, mocked here, is the sixth.
+            Should -Invoke Read-Host -Times 5 -Exactly
+            Should -Invoke Request-DevCertificateTrust -Times 1 -Exactly
+        }
+
+        It 'skips the build when the answer to "build and start now" is no' {
             Mock Read-Host { 'n' } -ParameterFilter { $Prompt -like 'Build*' }
             Mock Read-Host { 'y' }
 
@@ -498,20 +639,25 @@ Describe 'Invoke-SolutionBuild' -Tag 'Unit' {
         $null = New-Item -ItemType Directory -Path $folder
         $recordPath = Join-Path $folder 'arguments.txt'
         Set-Content -LiteralPath (Join-Path $folder 'build.ps1') -Value @"
-param([string]`$solutionFolder, [switch]`$installSampleData, [switch]`$nonInteractive, [Parameter(ValueFromRemainingArguments)]`$remaining)
-Set-Content -LiteralPath '$recordPath' -Value "`$(`$installSampleData.IsPresent) `$(`$nonInteractive.IsPresent) `$(`$remaining.Count)"
+param([string]`$solutionFolder, [switch]`$installSampleData, [switch]`$nonInteractive, [switch]`$start, [Parameter(ValueFromRemainingArguments)]`$remaining)
+Set-Content -LiteralPath '$recordPath' -Value "`$(`$installSampleData.IsPresent) `$(`$nonInteractive.IsPresent) `$(`$start.IsPresent) `$(`$remaining.Count)"
 exit 3
 "@
     }
 
     It 'runs the folder''s build.ps1 with the per-run switches only and returns its exit code' {
         Invoke-SolutionBuild -TargetFolder $folder -InstallSampleData $true -NonInteractive $true | Should -Be 3
-        (Get-Content -LiteralPath $recordPath -Raw).Trim() | Should -Be 'True True 0'
+        (Get-Content -LiteralPath $recordPath -Raw).Trim() | Should -Be 'True True False 0'
     }
 
     It 'passes -nonInteractive only when asked' {
         Invoke-SolutionBuild -TargetFolder $folder -InstallSampleData $false -NonInteractive $false | Should -Be 3
-        (Get-Content -LiteralPath $recordPath -Raw).Trim() | Should -Be 'False False 0'
+        (Get-Content -LiteralPath $recordPath -Raw).Trim() | Should -Be 'False False False 0'
+    }
+
+    It 'passes -start when the user has already said to start' {
+        Invoke-SolutionBuild -TargetFolder $folder -InstallSampleData $false -NonInteractive $false -Start | Should -Be 3
+        (Get-Content -LiteralPath $recordPath -Raw).Trim() | Should -Be 'False False True 0'
     }
 
     It 'throws when the payload delivered no build.ps1' {

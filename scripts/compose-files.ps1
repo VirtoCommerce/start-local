@@ -488,6 +488,7 @@ function Set-ComposeHttps {
 
 function Get-DefaultComposeFiles {
     # The default list of a standalone stack, or of a services stack (-Role services): the servers, no platform or storefront.
+    # Kibana is not in it (H9): nothing in the stack needs it, and it is a large download. -skipKibana:$false adds it.
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
@@ -502,8 +503,8 @@ function Get-DefaultComposeFiles {
         $names.Add($script:ComposeHttpsFile)
     }
     $names.Add((Get-ComposeFileName "$Provider.yml"))
-    # Every feature the role has a file for.
-    foreach ($entry in @($script:ComposeFileCatalog | Where-Object { $_.Kind -ceq 'feature' -and $_.Roles -ccontains $Role })) {
+    # Every other feature the role has a file for.
+    foreach ($entry in @($script:ComposeFileCatalog | Where-Object { $_.Kind -ceq 'feature' -and $_.Feature -cne 'kibana' -and $_.Roles -ccontains $Role })) {
         $names.Add($entry.Name)
     }
     Update-ComposeFileList -ComposeFiles $names.ToArray() -HasSourceModules $false -Role $Role
@@ -623,7 +624,7 @@ function Get-SolutionVolumeNames {
     )
 
     # modules-data is no longer mounted; it stays listed so a full remove deletes the one an earlier version created.
-    $suffixes = 'postgres_data', 'mysql_data', 'mssql_data', 'cms-content-data', 'assets-data', 'modules-data', 'esdata01', 'redisdata', 'mailpitdata', 'certs'
+    $suffixes = 'postgres_data', 'mysql_data', 'mssql_data', 'cms-content-data', 'assets-data', 'platform-modules', 'modules-data', 'esdata01', 'redisdata', 'mailpitdata', 'certs'
     , [string[]]@($suffixes | ForEach-Object { "${Prefix}_$_" })
 }
 
@@ -814,7 +815,7 @@ function Get-PlatformVolumeNames {
         [Parameter(Mandatory, Position = 0)][string]$Prefix
     )
 
-    , [string[]]@('cms-content-data', 'assets-data', 'modules-data' | ForEach-Object { "${Prefix}_$_" })
+    , [string[]]@('cms-content-data', 'assets-data', 'platform-modules', 'modules-data' | ForEach-Object { "${Prefix}_$_" })
 }
 
 function Get-NestedPlatformFolders {

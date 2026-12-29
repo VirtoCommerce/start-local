@@ -225,8 +225,14 @@ function Request-RequiredEnvKeys {
                 Set-EnvValue -Document $Document -Key $key -Value (ConvertTo-ComposeFileValue $files (Get-ComposeSeparator $Document))
             }
             'RELEASE_CHANNEL' {
-                $answer = (Read-Host 'Release channel: stable, stable:<N>, edge or custom [stable]').Trim()
-                $channel = ConvertTo-ReleaseChannel -Value $(if ($answer -eq '') { 'stable' } else { $answer })
+                Write-Host 'Version to install:'
+                Write-Host '  1. stable   the latest stable backend bundle with its compatible storefront'
+                Write-Host '  2. edge     the newest backend and storefront releases'
+                Write-Host '  3. custom   your own package manifest'
+                Write-Host '  An earlier stable bundle: stable:<N>, for example stable:16'
+                $answer = (Read-Host 'Release channel: 1, 2, 3 or stable:<N> [1]').Trim()
+                $choice = switch ($answer) { '' { 'stable' } '1' { 'stable' } '2' { 'edge' } '3' { 'custom' } default { $answer } }
+                $channel = ConvertTo-ReleaseChannel -Value $choice
                 if (-not $channel) {
                     Write-Warning "'$answer' is not a release channel."
                     continue

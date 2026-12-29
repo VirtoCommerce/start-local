@@ -2,7 +2,7 @@
 # Builds the platform and storefront Docker images for the solution folder's release channel. A services stack
 # (STACK_ROLE=services) builds nothing: it has no platform, so it goes straight to "Start now?".
 # Configuration lives in .env; the first-class parameters below are saved into it (SPEC §8). -solutionFolder and the
-# per-run switches (-installSampleData, -nonInteractive) are not.
+# per-run switches (-installSampleData, -nonInteractive, -start) are not.
 param (
     [string]$solutionFolder = $PSScriptRoot,
     [string]$releaseChannel,
@@ -11,7 +11,9 @@ param (
     [Obsolete("Use -releaseChannel")]
     [string]$vcSolutionVersion,
     [switch]$installSampleData,
-    [switch]$nonInteractive
+    [switch]$nonInteractive,
+    # Start after the build without asking.
+    [switch]$start
 )
 
 $ErrorActionPreference = 'Stop'
@@ -250,7 +252,7 @@ try {
         }
     }
 
-    if (Read-YesNo -Prompt 'Start now?' -Default $true -NonInteractive $isNonInteractive) {
+    if ($start -or (Read-YesNo -Prompt 'Start now?' -Default $true -NonInteractive $isNonInteractive)) {
         $startScriptPath = Join-Path $solutionPath 'start.ps1'
         if (-not (Test-Path -LiteralPath $startScriptPath -PathType Leaf)) {
             Write-ScriptError "$startScriptPath not found, so the solution was not started."
@@ -270,7 +272,7 @@ try {
         }
     }
     else {
-        Write-Host 'Run process skipped. You can run it later with: ./start.ps1' -ForegroundColor Yellow
+        Write-Host "Run process skipped. You can run it later with: ./start.ps1$(if ($installSampleData) { ' -installSampleData' })" -ForegroundColor Yellow
     }
 }
 catch {

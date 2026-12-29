@@ -13,14 +13,12 @@ Describe 'ComposeFiles' -Tag 'Unit' {
         $expected = Compose 'yml', 'https.yml', 'postgres.yml',
         'platform.yml', 'platform.https.yml',
         'elasticsearch.yml', 'elasticsearch.https.yml',
-        'kibana.yml', 'kibana.https.yml',
         'redis.yml', 'mailpit.yml',
         'frontend.yml', 'frontend.https.yml',
         'platform-postgres.yml',
         'platform-elasticsearch.yml', 'platform-elasticsearch.https.yml',
         'platform-redis.yml', 'platform-mailpit.yml',
-        'platform-frontend.yml',
-        'kibana-elasticsearch.yml', 'kibana-elasticsearch.https.yml'
+        'platform-frontend.yml'
         $actual = Get-DefaultComposeFiles -Provider postgres
         $actual | Should -Be $expected
     }
@@ -83,7 +81,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
     }
 
     It 'skipping and re-adding elasticsearch keeps the HTTPS mode' {
-        $start = Get-DefaultComposeFiles -Provider postgres
+        $start = Set-ComposeFeature (Get-DefaultComposeFiles -Provider postgres) kibana $true
         $without = Set-ComposeFeature -ComposeFiles $start -Feature elasticsearch -Enabled $false -WarningVariable warnings -WarningAction SilentlyContinue
         $warnings | Should -HaveCount 1
         $without | Should -Not -Contain 'docker-compose/elasticsearch.https.yml'
@@ -118,7 +116,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
     }
 
     It 'Get-ComposeFeatures reads every feature' {
-        $features = Get-ComposeFeatures -ComposeFiles (Get-DefaultComposeFiles -Provider sqlserver)
+        $features = Get-ComposeFeatures -ComposeFiles (Set-ComposeFeature (Get-DefaultComposeFiles -Provider sqlserver) kibana $true)
         $features.Provider | Should -BeExactly 'sqlserver'
         $features.Platform | Should -BeTrue
         $features.Elasticsearch | Should -BeTrue
@@ -293,11 +291,11 @@ Describe 'ComposeFiles' -Tag 'Unit' {
         Test-PathInsideFolder -Path (Join-Path (Join-Path ([System.IO.Path]::GetTempPath()) 'stack') 'child') -Folder $folder | Should -Be ([bool]$IsWindows)
     }
 
-    It 'Get-SolutionVolumeNames lists the ten volumes' {
+    It 'Get-SolutionVolumeNames lists the eleven volumes' {
         $volumes = Get-SolutionVolumeNames -Prefix virto
         $volumes | Should -Be @(
             'virto_postgres_data', 'virto_mysql_data', 'virto_mssql_data', 'virto_cms-content-data',
-            'virto_assets-data', 'virto_modules-data', 'virto_esdata01', 'virto_redisdata', 'virto_mailpitdata', 'virto_certs')
+            'virto_assets-data', 'virto_platform-modules', 'virto_modules-data', 'virto_esdata01', 'virto_redisdata', 'virto_mailpitdata', 'virto_certs')
     }
 
     It 'Get-SolutionImageNames lists the two images' {
@@ -671,8 +669,7 @@ Describe 'ComposeFiles' -Tag 'Unit' {
                 $result = Get-DefaultComposeFiles -Provider postgres -Role services
 
                 $result | Should -Be (Compose 'yml', 'https.yml', 'services-network.yml', 'postgres.yml', 'elasticsearch.yml', 'elasticsearch.https.yml',
-                    'kibana.yml', 'kibana.https.yml', 'redis.yml', 'mailpit.yml', 'services-database.yml', 'services-elasticsearch.yml', 'services-redis.yml', 'services-mailpit.yml',
-                    'kibana-elasticsearch.yml', 'kibana-elasticsearch.https.yml')
+                    'redis.yml', 'mailpit.yml', 'services-database.yml', 'services-elasticsearch.yml', 'services-redis.yml', 'services-mailpit.yml')
             }
         }
 

@@ -45,7 +45,7 @@ Describe 'Unusual command sequences' -Tag 'Unit' {
 
     Context 'dropped dependent files' {
         It 'names the switch that brings Kibana back when Elasticsearch is off' {
-            $files = [string[]]@((Get-DefaultComposeFiles -Provider postgres) | Where-Object { $_ -notlike '*elasticsearch*' })
+            $files = [string[]]@((Set-ComposeFeature (Get-DefaultComposeFiles -Provider postgres) kibana $true) | Where-Object { $_ -notlike '*elasticsearch*' })
 
             $null = Update-ComposeFileList -ComposeFiles $files -HasSourceModules $false -WarningVariable warnings -WarningAction SilentlyContinue
 

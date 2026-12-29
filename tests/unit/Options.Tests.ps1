@@ -86,7 +86,7 @@ Describe 'Options' -Tag 'Unit' {
             }
 
             $null = Update-EnvFromOptions -Document $document -Bound @{ skipKibana = [switch]::new($false) }
-            Get-DocumentComposeFiles $document | Should -Be (Get-DefaultComposeFiles -Provider postgres)
+            Get-DocumentComposeFiles $document | Should -Be (Set-ComposeFeature (Get-DefaultComposeFiles -Provider postgres) kibana $true)
         }
 
         It '-skip<Part> removes the part and its files: <Switch>' -TestCases @(
@@ -104,7 +104,7 @@ Describe 'Options' -Tag 'Unit' {
             $before = [string[]]@((Get-DefaultComposeFiles -Provider postgres) | Where-Object { $_ -notlike '*mailpit*' })
             $document = New-OptionsDocument -ComposeFiles $before
 
-            $null = Update-EnvFromOptions -Document $document -Bound @{ skipKibana = [switch]::new($false) }
+            $null = Update-EnvFromOptions -Document $document -Bound @{ skipKibana = [switch]$true }
             Get-DocumentComposeFiles $document | Should -Be $before
 
             $null = Update-EnvFromOptions -Document $document -Bound @{ skipMailpit = [switch]::new($false) }
@@ -112,7 +112,7 @@ Describe 'Options' -Tag 'Unit' {
         }
 
         It '-skipElasticsearch drops Kibana with a warning' {
-            $document = New-OptionsDocument
+            $document = New-OptionsDocument -ComposeFiles (Set-ComposeFeature (Get-DefaultComposeFiles -Provider postgres) kibana $true)
             $null = Update-EnvFromOptions -Document $document -Bound @{ skipElasticsearch = [switch]$true } -WarningVariable dropped -WarningAction SilentlyContinue
             $dropped | Should -Match 'docker-compose/kibana.yml needs docker-compose/elasticsearch.yml'
             Get-DocumentComposeFiles $document | Should -Not -Contain 'docker-compose/kibana.yml'
@@ -373,6 +373,33 @@ Describe 'Options' -Tag 'Unit' {
             Get-DocumentComposeFiles $document | Should -Be (Get-DefaultComposeFiles -Provider $Provider -Https $true)
         }
 
+        It 'maps the release channel choice <Choice> to <Channel>' -TestCases @(
+            @{ Choice = '1'; Channel = 'stable' }
+            @{ Choice = '2'; Channel = 'edge' }
+            # A name still works, and so does a numbered bundle, which has no number in the list.
+            @{ Choice = 'edge'; Channel = 'edge' }
+            @{ Choice = 'stable:16'; Channel = 'stable:16' }
+        ) {
+            $document = New-OptionsDocument
+            $script:Answers.Enqueue($Choice)
+
+            $stillMissing = Request-RequiredEnvKeys -Document $document -NonInteractive $false
+
+            $stillMissing.Count | Should -Be 0
+            Get-EnvValue -Document $document -Key 'RELEASE_CHANNEL' | Should -Be $Channel
+        }
+
+        It 'explains each release channel before it asks' {
+            $document = New-OptionsDocument
+            $script:Answers.Enqueue('')
+
+            $printed = Request-RequiredEnvKeys -Document $document -NonInteractive $false 6>&1 | Out-String
+
+            $printed | Should -Match '1\. stable\s+\S+'
+            $printed | Should -Match '2\. edge\s+\S+'
+            $printed | Should -Match '3\. custom\s+\S+'
+        }
+
         It 'asks once per key and returns the keys that stay missing' {
             $document = Read-EnvFile -Path $script:ExamplePath
             $script:Answers.Enqueue('9')
@@ -385,7 +412,7 @@ Describe 'Options' -Tag 'Unit' {
 
         It 'asks for CUSTOM_PACKAGES_JSON right after the custom channel is chosen' {
             $document = New-OptionsDocument
-            $script:Answers.Enqueue('custom')
+            $script:Answers.Enqueue('3')
             $script:Answers.Enqueue('/manifests/m.json')
             $stillMissing = Request-RequiredEnvKeys -Document $document -NonInteractive $false
             $stillMissing.Count | Should -Be 0
@@ -593,7 +620,7 @@ Describe 'Options' -Tag 'Unit' {
 
                 $files = Get-DocumentComposeFiles $document
                 @($files | Where-Object { $_ -like '*platform*' -or $_ -like '*frontend*' }) | Should -HaveCount 0
-                $files | Should -Be (Get-DefaultComposeFiles -Provider postgres -Role services)
+                $files | Should -Be (Set-ComposeFeature (Get-DefaultComposeFiles -Provider postgres -Role services) kibana $true -Role services)
             }
 
             It '-dbProvider on an empty services list starts from the services list of that provider' {

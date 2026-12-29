@@ -199,6 +199,119 @@ Describe 'EnvFile' -Tag 'Unit' {
         $script:ExampleText | Should -Not -Match '(?m)^SERVICES_(NETWORK_NAME|CERTS_VOLUME)='
     }
 
+    Context 'the arrangement of .env' {
+        BeforeAll {
+            $script:Example = ConvertFrom-EnvText $script:ExampleText
+
+            # The keys of a text in order, with '#' before the title of a group.
+            function script:Get-EnvOutline {
+                param([string]$Text)
+                foreach ($line in $Text -split "\r?\n") {
+                    if ($line -match '^# --- (.+) ---$') { "#$($Matches[1])" } elseif ($line -match '^([A-Z_]+)=') { $Matches[1] }
+                }
+            }
+        }
+
+        It 'every group of .env.example has the parts in the order of COMPOSE_FILE' {
+            # The part a key belongs to; a key of no part (BIND_ADDRESS, RELEASE_CHANNEL) comes in no fixed place.
+            $order = '^(DB_|PGSQL_|MYSQL_|MSSQL_)', '^(PLATFORM_(SOURCE|PORT)|ADMIN_|EXTRA_CA)', '^(ES_|ELASTIC_|SEARCH_|STACK_VERSION)', '^KIBANA_', '^REDIS_', '^MAILPIT_', '^FRONTEND_'
+            $previous = -1
+            foreach ($item in Get-EnvOutline $script:ExampleText) {
+                if ($item[0] -eq '#') { $previous = -1; continue }
+                $part = 0..($order.Count - 1) | Where-Object { $item -cmatch $order[$_] }
+                if ($null -eq $part) { continue }
+                $part | Should -BeGreaterOrEqual $previous -Because "$item is out of order in its group"
+                $previous = $part
+            }
+        }
+
+        It 'every key of .env.example is in a group' {
+            (Get-EnvOutline $script:ExampleText)[0] | Should -BeLike '#*'
+        }
+
+        It 'Format-EnvDocument gives a 1.x file the groups and comments of the template, and keeps its values' {
+            $document = Read-EnvFile -Path (Join-Path $script:FixtureFolder 'layout1-postgres.env')
+            $before = Get-EnvTable $document
+
+            Format-EnvDocument $document $script:Example
+
+            $text = ConvertTo-EnvText $document
+            $outline = @(Get-EnvOutline $text)
+            # DB_PROVIDER is no key of the template: it goes to the user's keys at the end.
+            @($outline | Where-Object { $_ -notin '#Your own keys', 'DB_PROVIDER' -and $_ -notlike 'ES_CLUSTER_NAME' -and $_ -notlike 'ES_LICENSE' }) | Should -Be @(Get-EnvOutline $script:ExampleText)
+            $after = Get-EnvTable $document
+            foreach ($key in $before.Keys) { $after[$key] | Should -BeExactly $before[$key] -Because $key }
+            $text | Should -Match '# the database name; empty: VirtoCommerce3'
+            $text | Should -Not -Match '(?m)^# (PostgreSQL|MySQL|SQL Server|Shared)$'
+        }
+
+        It 'keeps the user''s keys, comments and lines as written, a comment with the key below it' {
+            $document = ConvertFrom-EnvText "# mine: the port of the office proxy`nexport ES_PORT='9201'`nFOO=1 # why`n`n# a note about nothing`n`n# for foo`nBAR=`"x y`"`n"
+
+            Format-EnvDocument $document $script:Example
+
+            $text = ConvertTo-EnvText $document
+            $text | Should -Match "(?m)^# mine: the port of the office proxy\nexport ES_PORT='9201'\nKIBANA_PORT="
+            $text | Should -Match "(?s)# --- Your own keys ---\nFOO=1 # why\n# for foo\nBAR=`"x y`"\n\n# a note about nothing\n$"
+        }
+
+        It 'changes nothing the second time' {
+            $document = ConvertFrom-EnvText "# mine`nES_PORT=9201`nFOO=1`n# a note`n`n# for bar`nBAR=2`n"
+            Format-EnvDocument $document $script:Example
+            $once = ConvertTo-EnvText $document
+
+            $again = ConvertFrom-EnvText $once
+            Format-EnvDocument $again $script:Example
+
+            ConvertTo-EnvText $again | Should -BeExactly $once
+            $untouched = ConvertFrom-EnvText $script:ExampleText
+            Format-EnvDocument $untouched $script:Example
+            ConvertTo-EnvText $untouched | Should -BeExactly $script:ExampleText
+        }
+
+        It 'leaves out the excluded keys with their comments, and a group that has none left' {
+            $document = ConvertFrom-EnvText "STACK_ROLE=platform`n"
+
+            Format-EnvDocument $document $script:Example -ExcludeKeys 'DB_PASSWORD', 'ELASTIC_PASSWORD', 'KIBANA_PASSWORD', 'REDIS_PASSWORD', 'STACK_VERSION'
+
+            $text = ConvertTo-EnvText $document
+            $text | Should -Not -Match 'Service passwords'
+            $text | Should -Not -Match 'PASSWORD=.*\n(?=[^#]*_PASSWORD)'
+            $text | Should -Not -Match '(?m)^# Elasticsearch and Kibana$'
+        }
+
+        It 'keeps the order of a file whose values refer to keys above them, when the arrangement would change a value' {
+            # In the template PLATFORM_PORT is above DB_NAME: moved there, $MY_PORT would be empty.
+            $document = ConvertFrom-EnvText "MY_PORT=8100`nPLATFORM_PORT=`$MY_PORT`n"
+
+            Format-EnvDocument $document $script:Example
+
+            (Get-EnvValue $document 'PLATFORM_PORT') | Should -BeExactly '8100'
+            (Get-EnvValue $document 'ES_PORT') | Should -BeExactly '9200' -Because 'the missing keys are added all the same'
+        }
+
+        It 'keeps CRLF line ends' {
+            $document = ConvertFrom-EnvText "FOO=1`r`n"
+            Format-EnvDocument $document $script:Example
+            (ConvertTo-EnvText $document) -replace "`r`n", '' | Should -Not -Match "`n"
+        }
+
+        It 'puts a key that only the scripts write beside its neighbour, not at the end: <Key>' -ForEach @(
+            @{ Key = 'COMPOSE_PROJECT_NAME'; After = 'VOLUME_PREFIX' }
+            @{ Key = 'SERVICES_NETWORK_NAME'; After = 'SERVICES_FOLDER' }
+        ) {
+            $document = ConvertFrom-EnvText ($script:ExampleText + "FOO=1`n")
+
+            Set-EnvValue $document $Key 'x'
+            $keys = @((Get-EnvTable $document).Keys)
+            $keys.IndexOf($Key) | Should -Be ($keys.IndexOf($After) + 1)
+
+            Format-EnvDocument $document $script:Example
+            $keys = @((Get-EnvTable $document).Keys)
+            $keys.IndexOf($Key) | Should -Be ($keys.IndexOf($After) + 1)
+        }
+    }
+
     It 'Add-MissingEnvKeys adds only absent keys after their template neighbour' {
         $document = Read-EnvFile -Path (Join-Path $script:FixtureFolder 'layout1-postgres.env')
         $template = ConvertFrom-EnvText $script:ExampleText
@@ -209,8 +322,8 @@ Describe 'EnvFile' -Tag 'Unit' {
         (Get-EnvValue $document 'DB_PASSWORD') | Should -BeExactly 'pgPass1'
         (Get-EnvValue $document 'PLATFORM_PORT') | Should -BeExactly '8090'
         $keys = @((Get-EnvTable $document).Keys)
-        $keys.IndexOf('SEARCH_PROVIDER') | Should -Be ($keys.IndexOf('CUSTOM_FRONTEND_URL') + 1)
-        $keys.IndexOf('BIND_ADDRESS') | Should -Be ($keys.IndexOf('VOLUME_PREFIX') + 1)
+        $keys.IndexOf('SEARCH_PROVIDER') | Should -Be ($keys.IndexOf('EXTRA_CA_CERTS') + 1)
+        $keys.IndexOf('BIND_ADDRESS') | Should -Be ($keys.IndexOf('SKIP_PLATFORM') + 1)
         (Add-MissingEnvKeys $document $template) | Should -BeNullOrEmpty
         $addedLines = (ConvertTo-EnvText $document) -split "`r?`n" | Where-Object { $_ -match '^([A-Za-z_][A-Za-z0-9_]*)=' -and $added -contains $Matches[1] }
         $addedLines | Should -HaveCount $added.Count

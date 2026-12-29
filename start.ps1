@@ -354,6 +354,7 @@ try {
     $platformUrl = ($serviceUrls | Where-Object { $_.Name -eq 'Platform' }).Url
     $platformPublicUrl = Get-PlatformPublicUrl -EnvValues $stackValues -ComposeFiles $composeFiles
     $platformReady = $false
+    $adminToken = $null
     # A services stack has no platform ('none'), and a skipped one is the user's.
     if ($platformMode -in 'docker', 'source') {
         # The script blocks below also run while a script that start calls waits for the platform. Such a script has a script
@@ -411,7 +412,8 @@ try {
         $adminPassword = [string](Get-EnvValue -Document $document -Key 'ADMIN_PASSWORD')
 
         # One sign-in per run, and its token serves every step below: Identity locks admin for 15 minutes after 5 failed
-        # sign-ins, and each refused candidate counts. Nothing below works without it, so a refused sign-in stops the run.
+        # sign-ins, and each refused candidate counts. Nothing below works without it: a refused sign-in stops a
+        # non-interactive run, and an interactive one skips the steps below.
         try {
             $adminToken = Get-AdminToken -ApiUrl $probeUrl -AdminPassword $adminPassword -Monitor $monitor
         }
@@ -421,11 +423,20 @@ try {
         }
         # Only for a token that has expired, after a long import.
         $getToken = { Get-AdminToken -ApiUrl $probeUrl -AdminPassword $adminPassword -Monitor $monitor }
-        if ([string]::IsNullOrWhiteSpace($adminToken)) {
+        # C1: the platform asks for a new password at the first sign-in, so an interactive start after it gets here until the
+        # user copies the password into .env.
+        if ([string]::IsNullOrWhiteSpace($adminToken) -and -not $isNonInteractive) {
+            $skippedSteps = if ($installSampleData) { 'the modules check and the sample data are skipped' } else { 'the modules check is skipped' }
+            $nextStart = "./start.ps1$(if ($installSampleData) { ' -installSampleData' })"
+            Write-Warning "The stack runs, but start could not sign in to the platform, so $skippedSteps. If you changed the admin password, put the new one in ADMIN_PASSWORD in $envPath and run $nextStart again. After 5 failed sign-ins in a row, of start too, the platform keeps admin locked for 15 minutes."
+            $failures.Add('the platform refused the admin password')
+        }
+        elseif ([string]::IsNullOrWhiteSpace($adminToken)) {
             Write-ScriptError "The platform at $platformUrl accepts none of the admin passwords (ADMIN_PASSWORD from .env, then the seeded one), so the modules check, the sample data and the admin password are skipped. The services keep running. After 5 failed sign-ins in a row the platform keeps admin locked for 15 minutes, the right password included: wait, then run start again. If ADMIN_PASSWORD was changed in .env after the first start, change it in the platform first."
             exit 1
         }
-
+    }
+    if ($platformReady -and $adminToken) {
         Open-OutputGroup 'Checking installed modules'
         $modulesCheckArguments = @{ ApiUrl = $probeUrl; Token = $adminToken; Monitor = $monitor }
         # The image's modules are the ones of the package manifest vc-build installed them from.

@@ -125,16 +125,16 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             @($config.services.'vc-frontend'.networks.PSObject.Properties.Name) | Should -Be @('virto')
         }
 
-        It 'has no depends_on on the services' {
+        It 'waits for none of the servers, only for its own modules' {
             $fixture = New-Fixture -ServicesFiles $script:servicesFiles.Http -PlatformFiles $script:platformFiles.Http
 
             $config = Invoke-ComposeConfigJson $fixture.PlatformFolder
 
-            $config.services.'vc-platform-web'.PSObject.Properties.Name | Should -Not -Contain 'depends_on'
+            @($config.services.'vc-platform-web'.depends_on.PSObject.Properties.Name) | Should -Be @('modules-sync')
             $config.services.PSObject.Properties.Name | Should -Not -Contain 'vc-db'
         }
 
-        It 'wires the platform to the <Provider> server with its own database and no depends_on' -ForEach @(
+        It 'wires the platform to the <Provider> server with its own database, and waits for no server' -ForEach @(
             @{ Provider = 'postgres'; DatabaseProvider = 'PostgreSql' }
             @{ Provider = 'mysql'; DatabaseProvider = 'MySql' }
             @{ Provider = 'sqlserver'; DatabaseProvider = 'SqlServer' }
@@ -148,7 +148,7 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
             $platform.environment.DatabaseProvider | Should -Be $DatabaseProvider
             $platform.environment.ConnectionStrings__VirtoCommerce | Should -BeLike '*Database=VirtoCommerce_platform*'
             $platform.environment.ConnectionStrings__VirtoCommerce | Should -BeLike '*Password=OnlyInServicesEnv1*'
-            $platform.PSObject.Properties.Name | Should -Not -Contain 'depends_on'
+            @($platform.depends_on.PSObject.Properties.Name) | Should -Be @('modules-sync')
         }
 
         It 'gets its isolation keys: database, scope, channels and Redis database' {

@@ -62,7 +62,7 @@ if ($PSBoundParameters.ContainsKey('ExpectedModuleIds')) {
     }
     # Installed from the admin UI, or a module of the platform's own: not an error, but the count would not add up.
     $extraIds = @($installedModules | ForEach-Object { $_.id } | Where-Object { -not $expectedIds.Contains($_) } | Sort-Object -Unique)
-    $extra = if ($extraIds.Count -gt 0) { "; not expected: $($extraIds -join ', ')" } else { '' }
+    $extra = if ($extraIds.Count -gt 0) { "; also installed: $($extraIds -join ', ')" } else { '' }
     $summary += " ($($expectedIds.Count) expected$extra)"
 }
 Write-OutputStep $summary

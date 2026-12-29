@@ -102,13 +102,13 @@ Describe 'check-installed-modules.ps1' -Tag 'Unit' {
         $output | Should -Match 'Modules installed: 2 \(2 expected\)'
     }
 
-    It 'names the installed modules that are not expected in the one summary line' {
+    It 'names the modules installed beside the expected ones in the one summary line' {
         $global:CheckModulesSystemInfo = ConvertTo-SystemInfoReply 'VirtoCommerce.Core', 'VirtoCommerce.Catalog', 'Custom.FromUi', 'Another.Extra'
 
         $output = & $script:CheckModulesScript -ApiUrl 'https://localhost:8090' -Token 'token' -ExpectedModuleIds 'virtocommerce.core', 'VirtoCommerce.Catalog' 6>&1 | Out-String
 
         $LASTEXITCODE | Should -Be 0
-        $output.Trim() | Should -BeExactly '➤ Modules installed: 4 (2 expected; not expected: Another.Extra, Custom.FromUi)'
+        $output.Trim() | Should -BeExactly '➤ Modules installed: 4 (2 expected; also installed: Another.Extra, Custom.FromUi)'
     }
 
     It 'passes with a single installed module: there is no minimum count' {

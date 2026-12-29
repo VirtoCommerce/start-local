@@ -336,6 +336,31 @@ $PSBoundParameters | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Pa
             $table['SERVICES_NETWORK_NAME'] | Should -BeNullOrEmpty
         }
 
+        It 'starts without asking with -start' {
+            Mock Test-NonInteractive { $false }
+            Mock Read-Host { throw 'asked' }
+            $folder = New-BuildFolder -ComposeFiles $script:ServicesFiles -Values @{ STACK_ROLE = 'services'; RELEASE_CHANNEL = '' }
+
+            $output = & (Join-Path $folder 'build.ps1') -solutionFolder $folder -start *>&1 | Out-String
+
+            $LASTEXITCODE | Should -Be 0 -Because $output
+            Join-Path $folder 'start.json' | Should -Exist
+            Get-Content -LiteralPath (Join-Path $folder 'start.json') -Raw | Should -Not -Match 'nonInteractive'
+        }
+
+        # The answer to the installer's sample data question must not get lost when the user starts later.
+        It 'names -installSampleData in the command to run later when the answer to "Start now?" is no' {
+            Mock Test-NonInteractive { $false }
+            Mock Read-Host { 'n' } -ParameterFilter { $Prompt -like 'Start now*' }
+            $folder = New-BuildFolder -ComposeFiles $script:ServicesFiles -Values @{ STACK_ROLE = 'services'; RELEASE_CHANNEL = '' }
+
+            $asked = & (Join-Path $folder 'build.ps1') -solutionFolder $folder -installSampleData *>&1 | Out-String
+            $notAsked = & (Join-Path $folder 'build.ps1') -solutionFolder $folder *>&1 | Out-String
+
+            $asked | Should -Match './start.ps1 -installSampleData'
+            $notAsked | Should -Not -Match 'installSampleData'
+        }
+
         It 'does not start a services stack when the answer to "Start now?" is no' {
             Mock Test-NonInteractive { $false }
             Mock Read-Host { 'n' } -ParameterFilter { $Prompt -like 'Start now*' }

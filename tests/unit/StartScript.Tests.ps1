@@ -457,13 +457,11 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike '*┌ Installing sample data*500 Internal Server Error*└ Failed*· Done with warnings in*'
         }
 
-        It 'stops with the lockout hint when the platform accepts no admin password (<Mode>)' -ForEach @(
-            @{ Mode = 'non-interactive'; Interactive = $false }, @{ Mode = 'interactive'; Interactive = $true }
-        ) {
+        It 'stops with the lockout hint when the platform accepts no admin password' {
             $folder = New-TestSolutionFolder
             Mock Get-AuthToken { $null }
 
-            $run = Invoke-StartScript $folder -InstallSampleData -Interactive:$Interactive
+            $run = Invoke-StartScript $folder -InstallSampleData
 
             $run.ExitCode | Should -Be 1
             $run.Output | Should -BeLike '*accepts none of the admin passwords*locked for 15 minutes*'
@@ -495,11 +493,47 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.Output | Should -BeLike '*did not become ready*'
             $run.Output | Should -Not -BeLike '*The non-interactive run failed*'
         }
+
+        # The platform asks for a new password at the first sign-in, so the next start of nearly every new user gets here.
+        It 'warns, names ADMIN_PASSWORD, prints the URLs and exits 0 when the platform refuses the admin password' {
+            $folder = New-TestSolutionFolder
+            Mock Get-AuthToken { $null }
+
+            $run = Invoke-StartScript $folder -Interactive
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -BeLike '*ADMIN_PASSWORD*locked for 15 minutes*Services:*http://localhost:8090*Done with warnings in*'
+            $run.Output | Should -Not -BeLike '*Error:*'
+            $run.Output | Should -Not -BeLike '*sample data*'
+            Should -Invoke Invoke-PlatformApi -Times 0 -Exactly
+        }
+
+        It 'says that the sample data was not imported when -installSampleData meets a refused admin password' {
+            $folder = New-TestSolutionFolder
+            Mock Get-AuthToken { $null }
+
+            $run = Invoke-StartScript $folder -Interactive -InstallSampleData
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -BeLike '*sample data*-installSampleData*'
+            Should -Invoke Invoke-PlatformApi -Times 0 -Exactly
+        }
+
+        # No answer says nothing about the password: the platform died or is stuck.
+        It 'still stops with exit 1 when the platform gives no answer to the sign-in' {
+            $folder = New-TestSolutionFolder
+            Mock Get-AuthToken { throw [System.InvalidOperationException]::new('its container restarted') }
+
+            $run = Invoke-StartScript $folder -Interactive
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*Could not sign in*its container restarted*'
+        }
     }
 
     Context 'installed modules against the expected ones' {
         It 'passes the modules the build listed: <Label>' -ForEach @(
-            @{ Label = 'all installed'; Listed = @('Module1', 'Module2'); ExitCode = 0; Output = '*Modules installed: 3 (2 expected; not expected: Module3)*' }
+            @{ Label = 'all installed'; Listed = @('Module1', 'Module2'); ExitCode = 0; Output = '*Modules installed: 3 (2 expected; also installed: Module3)*' }
             @{ Label = 'one missing'; Listed = @('Module1', 'Module9'); ExitCode = 1; Output = '*expected but not installed: Module9*' }
         ) {
             $folder = New-TestSolutionFolder
