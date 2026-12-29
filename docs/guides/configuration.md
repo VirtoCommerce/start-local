@@ -84,6 +84,8 @@ The platform in Docker gets its modules from two places: the **package** that `b
 
 `build.ps1` does not update a module that only the admin UI installed. Update it there.
 
+The modes are about the platform in Docker. With a platform from source, or with a whole `modules` folder in `MODULE_SOURCE_PATHS`, that folder holds the modules, and the mode changes nothing.
+
 **The default** is set once, when the folder gets its first release channel. Changing the channel later keeps the mode, and `build.ps1` prints one line that names the other one. A folder installed with 2.0 before the modes existed keeps `admin`.
 
 **Switching** works in both directions: `./start.ps1 -modulesManagedBy package`, or `admin`.
@@ -105,8 +107,12 @@ Find your case. `start.ps1` reports a module that you uninstalled in the admin U
 - **Other modules may need it.** The admin UI refuses to uninstall a module that another one depends on. After a removal from the package, `start.ps1` names the modules that no longer load.
 - **To get one back** that you uninstalled in the admin UI, install it there again. The same helps after an update in the admin UI that failed halfway: the platform deletes the old version first, so the module then counts as uninstalled.
 
+- **The admin UI needs a job engine.** It installs, updates and uninstalls modules only when `VirtoCommerce.BackgroundJobs` is installed. The bundles of `stable` have it; add it to a manifest of your own.
+
+**The platform no longer starts after an uninstall.** With `package`, `./stop.ps1` and `./start.ps1` bring the module back. With `admin`, the admin UI that would install it again is down too. Start from the modules of the package: run `./stop.ps1`, `docker volume rm <prefix>_platform-modules` and `./start.ps1`. The database stays; what you installed, updated or uninstalled in the admin UI has to be done again.
+
 > [!WARNING]
-> **Do not uninstall a module that runs from source in the admin UI.** The platform deletes the module's folder, and that folder is your checkout: uncommitted work in the `*.Web` folder is lost.
+> **Do not use the admin UI to uninstall a module from a whole `modules` folder of `MODULE_SOURCE_PATHS`.** The platform deletes the module's folder there for good, a source checkout with uncommitted work included. A single `*.Web` folder is safe: its files stay, and the module is back at the next start.
 
 ## Sample data
 
