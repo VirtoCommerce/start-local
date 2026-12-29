@@ -280,14 +280,52 @@ Describe 'EnvFile' -Tag 'Unit' {
             $text | Should -Not -Match '(?m)^# Elasticsearch and Kibana$'
         }
 
-        It 'keeps the order of a file whose values refer to keys above them, when the arrangement would change a value' {
-            # In the template PLATFORM_PORT is above DB_NAME: moved there, $MY_PORT would be empty.
-            $document = ConvertFrom-EnvText "MY_PORT=8100`nPLATFORM_PORT=`$MY_PORT`n"
+        It 'keeps the order of a file whose values refer to keys above them, when the arrangement would change a value or make it unreadable (<Reference>)' -ForEach @(
+            @{ Reference = '$MY_PORT' }, @{ Reference = '${MY_PORT:?set MY_PORT}' }
+        ) {
+            # MY_PORT is no key of the template, so it would go to the last group, below PLATFORM_PORT, and be empty there.
+            $document = ConvertFrom-EnvText "MY_PORT=8100`nPLATFORM_PORT=$Reference`n"
 
             Format-EnvDocument $document $script:Example
 
             (Get-EnvValue $document 'PLATFORM_PORT') | Should -BeExactly '8100'
             (Get-EnvValue $document 'ES_PORT') | Should -BeExactly '9200' -Because 'the missing keys are added all the same'
+        }
+
+        # Compose tells them apart, and a compose file of the user's own may read either.
+        It 'keeps keys that differ only in case, each with its value' {
+            $document = ConvertFrom-EnvText "sl_url=http://a`nSL_URL=http://b`nLOWER=`$sl_url`n"
+
+            Format-EnvDocument $document $script:Example
+
+            (Get-EnvValue $document 'sl_url') | Should -BeExactly 'http://a'
+            (Get-EnvValue $document 'SL_URL') | Should -BeExactly 'http://b'
+            (Get-EnvValue $document 'LOWER') | Should -BeExactly 'http://a'
+            Set-EnvValue $document 'SL_URL' 'http://c'
+            (Get-EnvValue $document 'sl_url') | Should -BeExactly 'http://a'
+            Remove-EnvKey $document 'SL_URL' | Should -BeTrue
+            (Get-EnvValue $document 'sl_url') | Should -BeExactly 'http://a'
+        }
+
+        # PowerShell reads $table.Count as the entry of that name.
+        It 'takes a key with the name of a dictionary property: <Key>' -ForEach @(@{ Key = 'COUNT' }, @{ Key = 'KEYS' }, @{ Key = 'VALUES' }) {
+            $document = ConvertFrom-EnvText "$Key=5`nES_PORT=9201`n"
+
+            Format-EnvDocument $document $script:Example
+
+            ConvertTo-EnvText $document | Should -Match "(?s)# --- Your own keys ---\n$Key=5\n$"
+            (Get-EnvValue $document 'ES_PORT') | Should -BeExactly '9201'
+        }
+
+        It 'keeps a title of the user''s own as a comment, and the comments above the first of two lines with one key' {
+            $document = ConvertFrom-EnvText "# --- My ports ---`nMY_PORT=1`n# mine: office proxy`nES_PORT=9201`nES_PORT=9202`n"
+
+            Format-EnvDocument $document $script:Example
+
+            $text = ConvertTo-EnvText $document
+            $text | Should -Match '(?m)^# mine: office proxy\nES_PORT=9202$'
+            $text | Should -Not -Match 'ES_PORT=9201'
+            $text | Should -Match '(?m)^# --- Your own keys ---\n# --- My ports ---\nMY_PORT=1$'
         }
 
         It 'keeps CRLF line ends' {

@@ -31,6 +31,9 @@ $script:EnvKeyNeighbours = @{
 # "# --- Title ---" starts a group of .env. The section comments of 1.x mean the same.
 $script:EnvGroupPattern = '^# (--- .+ ---|PostgreSQL|MySQL|SQL Server|Shared)$'
 $script:EnvOwnGroup = '# --- Your own keys ---'
+# The titles of earlier .env.example files: with the ones of the template, the only ones that are not the user's own.
+$script:EnvEarlierGroups = '# --- Shared services ---', '# --- Solution ---', '# --- Versions, ports, limits ---',
+    '# --- Secrets: filled at install when empty, never rotated ---', '# PostgreSQL', '# MySQL', '# SQL Server', '# Shared'
 
 function ConvertFrom-EnvLine {
     param([string]$Line)
@@ -104,7 +107,8 @@ function Get-EnvTable {
     [CmdletBinding()]
     param([Parameter(Mandatory, Position = 0)][psobject]$Document)
 
-    $table = [ordered]@{}
+    # By exact name, as Compose does: http_proxy and HTTP_PROXY are two keys.
+    $table = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
     foreach ($entry in $Document.Entries) {
         if ($entry.Kind -ne 'Pair') {
             continue
@@ -184,7 +188,7 @@ function Set-EnvValue {
     $targetIndex = -1
     for ($index = 0; $index -lt $Document.Entries.Count; $index++) {
         $entry = $Document.Entries[$index]
-        if ($entry.Kind -eq 'Pair' -and $entry.Key -eq $Key) {
+        if ($entry.Kind -eq 'Pair' -and $entry.Key -ceq $Key) {
             $targetIndex = $index
         }
     }
@@ -231,7 +235,7 @@ function Remove-EnvKey {
         [Parameter(Mandatory, Position = 1)][string]$Key
     )
 
-    return $Document.Entries.RemoveAll([Predicate[object]] { param($entry) $entry.Kind -eq 'Pair' -and $entry.Key -eq $Key }) -gt 0
+    return $Document.Entries.RemoveAll([Predicate[object]] { param($entry) $entry.Kind -eq 'Pair' -and $entry.Key -ceq $Key }) -gt 0
 }
 
 function Add-MissingEnvKeys {
@@ -257,10 +261,10 @@ function Add-MissingEnvKeys {
             if ($entry.Kind -ne 'Pair') {
                 continue
             }
-            if ($entry.Key -eq $key) {
+            if ($entry.Key -ceq $key) {
                 $present = $true
             }
-            if ($null -ne $anchorKey -and $entry.Key -eq $anchorKey) {
+            if ($null -ne $anchorKey -and $entry.Key -ceq $anchorKey) {
                 $anchorIndex = $index
             }
         }
@@ -278,7 +282,7 @@ function Format-EnvDocument {
     # Arranges the document as the template: its groups, comments and order, with the keys the document lacks added. The
     # lines of the document's keys stay as written. A comment of the user goes with the key below it; the user's own keys
     # and the other comments go into a last group. When the new order would change a value (one that refers to a key above
-    # it), the document keeps its order and only gets the missing keys.
+    # it) or make one unreadable, the document keeps its order and only gets the missing keys.
     [CmdletBinding()]
     [OutputType([void])]
     param(
@@ -291,21 +295,26 @@ function Format-EnvDocument {
     $newRaw = { param([string]$Text) @{ Kind = 'Raw'; Raw = $Text } }
     $templateComments = [System.Collections.Generic.HashSet[string]]::new([string[]]@($Template.Entries | Where-Object { $_.Kind -eq 'Raw' } | ForEach-Object { $_.Raw }), [System.StringComparer]::Ordinal)
 
-    # The document's keys (of a repeated one the last, which Compose uses), each with the user's comments above it.
-    $pairs = [ordered]@{}
+    $knownTitles = @($script:EnvEarlierGroups) + $script:EnvOwnGroup
+
+    # The document's keys (of a repeated one the last, which Compose uses), each with the user's comments above it. Read its
+    # keys and count with the methods: PowerShell takes $pairs.Count for the entry of a user's key named COUNT.
+    $pairs = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
     $looseComments = [System.Collections.Generic.List[object]]::new()
     $pending = [System.Collections.Generic.List[object]]::new()
     foreach ($entry in $Document.Entries) {
         if ($entry.Kind -eq 'Pair') {
+            # The comments above an earlier line with this key stay.
+            $earlierComments = @(if ($pairs.Contains($entry.Key)) { $pairs[$entry.Key] | Where-Object { $_.Kind -eq 'Raw' } })
             $pairs.Remove($entry.Key)
-            $pairs[$entry.Key] = @($pending) + $entry
+            $pairs[$entry.Key] = $earlierComments + @($pending) + $entry
             $pending.Clear()
         }
         elseif ($entry.Raw.Trim() -eq '') {
             $looseComments.AddRange($pending)
             $pending.Clear()
         }
-        elseif ($entry.Raw -cnotmatch $script:EnvGroupPattern -and -not $templateComments.Contains($entry.Raw)) {
+        elseif ($knownTitles -cnotcontains $entry.Raw -and -not $templateComments.Contains($entry.Raw)) {
             $pending.Add($entry)
         }
     }
@@ -348,19 +357,27 @@ function Format-EnvDocument {
         }
         $comments.Clear()
     }
-    if ($pairs.Count -gt 0 -or $looseComments.Count -gt 0) {
+    $hasOwnKeys = $pairs.get_Count() -gt 0
+    if ($hasOwnKeys -or $looseComments.Count -gt 0) {
         $arranged.Add((& $newRaw ''))
         $arranged.Add((& $newRaw $script:EnvOwnGroup))
-        foreach ($key in $pairs.Keys) { $arranged.AddRange([object[]]$pairs[$key]) }
-        if ($pairs.Count -gt 0 -and $looseComments.Count -gt 0) { $arranged.Add((& $newRaw '')) }
+        foreach ($key in $pairs.get_Keys()) { $arranged.AddRange([object[]]$pairs[$key]) }
+        if ($hasOwnKeys -and $looseComments.Count -gt 0) { $arranged.Add((& $newRaw '')) }
         $arranged.AddRange($looseComments)
     }
     # The end-of-file newline.
     $arranged.Add((& $newRaw ''))
 
     $before = Get-EnvTable -Document $Document
-    $after = Get-EnvTable -Document ([pscustomobject]@{ Eol = $Document.Eol; Bom = $Document.Bom; Entries = $arranged })
-    if (@($before.Keys | Where-Object { $after[$_] -cne $before[$_] }).Count -gt 0) {
+    $after = $null
+    try {
+        $after = Get-EnvTable -Document ([pscustomobject]@{ Eol = $Document.Eol; Bom = $Document.Bom; Entries = $arranged })
+    }
+    catch [System.InvalidOperationException] {
+        # A value like ${NAME:?message}, now above NAME.
+        Write-Verbose "The arrangement of .env would make it unreadable: $($_.Exception.Message)"
+    }
+    if ($null -eq $after -or @($before.get_Keys() | Where-Object { $after[$_] -cne $before[$_] }).Count -gt 0) {
         $null = Add-MissingEnvKeys -Document $Document -Template $Template -ExcludeKeys $ExcludeKeys
         return
     }
