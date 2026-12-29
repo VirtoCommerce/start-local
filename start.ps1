@@ -300,6 +300,21 @@ try {
         Close-OutputGroup
     }
 
+    # D13: with the package in charge, its versions win over what the admin UI had installed on the modules volume.
+    $modulesMode = Get-ModulesMode $composeFiles
+    if ($platformMode -eq 'docker' -and $modulesMode -ceq 'package' -and $moduleClassification.Kind -ne 'modulesfolder') {
+        $switchArguments = @{
+            VolumeName          = "$(Get-VolumePrefix -Document $document -SolutionFolder $solutionPath)_platform-modules"
+            Image               = (Get-SolutionImageNames $projectName)[0]
+            PackageManifestPath = Get-PackageManifestPath -SolutionFolder $solutionPath
+            PackageSource       = Get-PackageSourceName -EnvValues $envValues
+            SourceModuleIds     = @($moduleClassification.Entries | ForEach-Object { $_.ModuleId } | Where-Object { $_ })
+        }
+        foreach ($switchWarning in Get-PackageSwitchWarnings @switchArguments) {
+            Write-Warning $switchWarning
+        }
+    }
+
     # Shared-services P12: a platform stack whose platform runs from source and which lists no storefront has no Compose
     # service, and `up` fails with "no service selected".
     $hasComposeServices = $role -cne 'platform' -or $features.Platform -or $features.Frontend
@@ -450,6 +465,14 @@ try {
         $expectedModuleIds = Get-ExpectedModuleIds -PackageManifestPath $manifestPath -PlatformMode $platformMode -Classification $moduleClassification -ContentRoot $platformContentRoot
         if ($null -ne $expectedModuleIds) {
             $modulesCheckArguments['ExpectedModuleIds'] = $expectedModuleIds
+            $modulesCheckArguments['PackageSource'] = Get-PackageSourceName -EnvValues $envValues
+            if ($platformMode -eq 'docker' -and $modulesMode -ceq 'admin') {
+                $modulesCheckArguments['UninstalledModuleIds'] = [string[]]@(Get-UninstalledModuleIds)
+            }
+            elseif ($platformMode -eq 'docker') {
+                # start alone keeps a running container, and with it what the admin UI removed in it.
+                $modulesCheckArguments['MissingAdvice'] = 'Run ./stop.ps1, then ./start.ps1 to get the modules of the image back.'
+            }
         }
         else {
             Write-OutputStep "No package manifest of the platform image's build ($manifestPath), so the modules are not compared with the installed ones. To have them compared, run ./build.ps1." -Style Warning

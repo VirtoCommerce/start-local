@@ -275,3 +275,52 @@ Describe 'the modules mode at start' -Tag 'Unit' {
         Get-ModulesMode $global:ModesPreflightFiles | Should -BeExactly 'admin'
     }
 }
+
+Describe 'the module lists read from the volume' -Tag 'Unit' {
+    BeforeAll {
+        function script:New-NativeAnswer {
+            param([string[]]$Output = @(), [int]$ExitCode = 0, [string[]]$ErrorOutput = @(), [string]$Problem)
+            [pscustomobject]@{ ExitCode = $ExitCode; Output = $Output; ErrorOutput = $ErrorOutput; Problem = $(if ($Problem) { $Problem }) }
+        }
+        $script:PackagePath = Join-Path $TestDrive 'package.json'
+        Set-Content -LiteralPath $script:PackagePath -Value '{ "PlatformVersion": "3.1.0", "Sources": [ { "Name": "x", "Modules": [ { "Id": "Cart", "Version": "3.2.0" }, { "Id": "Orders", "Version": "3.2.0" }, { "Id": "Quote", "Version": "3.2.0" } ] } ] }'
+        $script:SwitchArguments = @{ VolumeName = 'acme_platform-modules'; Image = 'vc-platform:acme-latest'; PackageManifestPath = $script:PackagePath; PackageSource = 'my.json (CUSTOM_PACKAGES_JSON)' }
+    }
+
+    It 'gives the ids the platform container reports, and warns when it gives no answer' {
+        Mock Invoke-NativeWithin { New-NativeAnswer 'Cart', 'Orders' }
+        Get-UninstalledModuleIds | Should -Be 'Cart', 'Orders'
+
+        Mock Invoke-NativeWithin { New-NativeAnswer -Problem 'did not answer within 20 s' }
+        Get-UninstalledModuleIds -WarningVariable warnings -WarningAction SilentlyContinue | Should -BeNullOrEmpty
+        "$warnings" | Should -BeLike '*did not answer*'
+    }
+
+    It 'warns about each older version and each unused module when the package takes over' {
+        Mock Invoke-NativeWithin { New-NativeAnswer } -ParameterFilter { $Arguments[0] -ceq 'volume' }
+        Mock Invoke-NativeWithin { New-NativeAnswer 'Cart 3.10.0', 'Orders 3.1.0', 'Quote 3.2.0', 'Extra 1.0.0', 'Mine 2.0.0' } -ParameterFilter { $Arguments[0] -ceq 'run' }
+
+        $warnings = @(Get-PackageSwitchWarnings @script:SwitchArguments -SourceModuleIds 'Mine')
+
+        $warnings | Should -HaveCount 2
+        $warnings[0] | Should -BeLike '*Cart 3.10.0 -> 3.2.0.*my.json (CUSTOM_PACKAGES_JSON)*'
+        $warnings[0] | Should -Not -BeLike '*Orders*'
+        $warnings[1] | Should -BeLike '*: Extra.*my.json (CUSTOM_PACKAGES_JSON)*-modulesManagedBy admin*'
+        Should -Invoke Invoke-NativeWithin -Times 1 -Exactly -ParameterFilter { $Arguments -contains 'acme_platform-modules:/platform-modules' -and $Arguments -contains 'vc-platform:acme-latest' }
+    }
+
+    It 'does not ask, nor create a volume, when there is none' {
+        Mock Invoke-NativeWithin { New-NativeAnswer -ExitCode 1 -ErrorOutput 'no such volume' }
+
+        Get-PackageSwitchWarnings @script:SwitchArguments | Should -BeNullOrEmpty
+
+        Should -Invoke Invoke-NativeWithin -Times 0 -ParameterFilter { $Arguments[0] -ceq 'run' }
+    }
+
+    It 'says so when the versions could not be compared' {
+        Mock Invoke-NativeWithin { New-NativeAnswer } -ParameterFilter { $Arguments[0] -ceq 'volume' }
+        Mock Invoke-NativeWithin { New-NativeAnswer -ExitCode 125 -ErrorOutput 'daemon says no' } -ParameterFilter { $Arguments[0] -ceq 'run' }
+
+        Get-PackageSwitchWarnings @script:SwitchArguments | Should -BeLike '*could not compare*daemon says no*'
+    }
+}

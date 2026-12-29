@@ -107,3 +107,79 @@ function Get-ModulesModeNote {
     }
     $null
 }
+
+# The modules in the record of modules-sync whose folder is gone or empty: the test of the sync itself. Run in the platform
+# container; a modules folder of MODULE_SOURCE_PATHS covers the volume and its record.
+$script:UninstalledModulesShell = @'
+cd /opt/virtocommerce/platform/modules && [ -f .start-local-image ] || exit 0
+tail -n +2 .start-local-image | while read -r name version; do [ -n "$(ls -A "$name" 2>/dev/null)" ] || echo "$name"; done
+'@
+
+function Get-UninstalledModuleIds {
+    # The modules of the image that the admin UI uninstalled, as the running Docker platform sees them (admin mode). A
+    # module's folder is named by its id. None, with a warning, when Docker gives no answer. Run it in the solution folder.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param()
+
+    $listed = Invoke-NativeWithin docker 'compose', 'exec', '-T', $script:PlatformServiceName, 'bash', '-c', $script:UninstalledModulesShell
+    $problem = Get-NativeProblem 'docker compose exec' $listed
+    if ($problem) {
+        Write-Warning "Could not read which modules were uninstalled in the admin UI: $problem"
+        return
+    }
+    $listed.Output
+}
+
+# "<id> <version>" of every module on the volume, once: modules-sync removes the file it leaves behind when it runs again.
+$script:VolumeVersionsShell = @'
+cd /platform-modules && [ ! -f .start-local-package ] || exit 0
+shopt -s nullglob
+for manifest in */module.manifest; do
+  number=$(sed -n '/<version>/{s:.*<version>\([^<]*\)<.*:\1:p;q}' "$manifest")
+  tag=$(sed -n '/<version-tag>/{s:.*<version-tag>\([^<]*\)<.*:\1:p;q}' "$manifest")
+  echo "${manifest%%/*} $number${tag:+-$tag}"
+done
+touch .start-local-package
+'@
+
+function Get-PackageSwitchWarnings {
+    # What the first start in package mode changes for a stack that the admin UI managed: the modules that go back to an older
+    # version, and the ones that are not used any more. The versions of the package win (D13), so these are warnings. Nothing
+    # when there is no modules volume. -SourceModuleIds: the *.Web folders mounted over the image's modules.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][string]$VolumeName,
+        [Parameter(Mandatory)][string]$Image,
+        [Parameter(Mandatory)][string]$PackageManifestPath,
+        [Parameter(Mandatory)][string]$PackageSource,
+        [string[]]$SourceModuleIds = @()
+    )
+
+    $package = Read-PackageManifest $PackageManifestPath
+    # Asked first: `docker run -v` would create a volume that does not exist.
+    if (-not $package -or (Get-NativeProblem 'docker volume inspect' (Invoke-NativeWithin docker 'volume', 'inspect', $VolumeName))) {
+        return
+    }
+    $listed = Invoke-NativeWithin docker 'run', '--rm', '--network', 'none', '-v', "${VolumeName}:/platform-modules", '--entrypoint', 'bash', $Image, '-c', $script:VolumeVersionsShell -TimeoutSeconds 60
+    $problem = Get-NativeProblem 'docker run' $listed
+    if ($problem) {
+        return "start could not compare the modules that the admin UI managed with the package, so it does not say which ones go back to an older version: $problem"
+    }
+    $installed = [ordered]@{}
+    foreach ($line in $listed.Output) {
+        $id, $version = $line -split ' ', 2
+        if ($SourceModuleIds -notcontains $id) {
+            $installed[$id] = $version
+        }
+    }
+    $downgrades = @(Get-PackageManifestDowngrades -Before ([pscustomobject]@{ PlatformVersion = $package.PlatformVersion; Modules = $installed }) -After $package)
+    if ($downgrades.Count -gt 0) {
+        "These modules go back to the older versions of the package: $($downgrades -join ', '). The database was migrated to the newer versions, and the older ones may not run on it. To keep the newer ones, set them in $PackageSource and run ./build.ps1."
+    }
+    $unused = @($installed.Keys | Where-Object { -not $package.Modules.Contains($_) })
+    if ($unused.Count -gt 0) {
+        "The package does not list these modules, so the platform does not use them any more: $($unused -join ', '). To use them, add them to $PackageSource and run ./build.ps1, or go back with ./start.ps1 -modulesManagedBy admin."
+    }
+}

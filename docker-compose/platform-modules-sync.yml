@@ -24,6 +24,8 @@ services:
         volume=/platform-modules
         record="$$volume/.start-local-image"
         journal="$$volume/.start-local-sync"
+        # Written when the package decided meanwhile (Get-PackageSwitchWarnings).
+        rm -f "$$volume/.start-local-package"
         # With a modules folder in MODULE_SOURCE_PATHS the image has no modules, and that folder is mounted over this volume.
         if [ ! -d "$$image" ]; then echo "The image has no modules"; exit 0; fi
         # "3.2.0", or "3.2.0~alpha.5" for a prerelease: sort -V puts the ~ before the release.

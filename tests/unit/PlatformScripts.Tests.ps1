@@ -95,6 +95,35 @@ Describe 'check-installed-modules.ps1' -Tag 'Unit' {
         $output | Should -Not -Match 'Custom.FromUi.*not installed'
     }
 
+    It 'reports an expected module that the admin UI uninstalled, and does not count or miss it' {
+        $output = & $script:CheckModulesScript -ApiUrl 'https://localhost:8090' -Token 'token' -PackageSource 'my.json (CUSTOM_PACKAGES_JSON)' `
+            -ExpectedModuleIds 'VirtoCommerce.Core', 'VirtoCommerce.Catalog', 'VirtoCommerce.Cart' -UninstalledModuleIds 'virtocommerce.cart', 'Not.Expected' 6>&1 | Out-String
+
+        $LASTEXITCODE | Should -Be 0 -Because $output
+        $output | Should -Match 'Uninstalled in the admin UI, so left out: VirtoCommerce.Cart\.'
+        $output | Should -BeLike '*remove it from my.json (CUSTOM_PACKAGES_JSON) and run ./build.ps1*'
+        $output | Should -Match 'Modules installed: 2 \(2 expected\)'
+        $output | Should -Not -Match 'Not.Expected'
+    }
+
+    It 'still fails on a module that is missing for another reason beside an uninstalled one, with the advice of the mode' {
+        $output = & $script:CheckModulesScript -ApiUrl 'https://localhost:8090' -Token 'token' -PackageSource 'vc-package.json' -MissingAdvice 'Do this.' `
+            -ExpectedModuleIds 'VirtoCommerce.Core', 'VirtoCommerce.Cart', 'VirtoCommerce.Orders' -UninstalledModuleIds 'VirtoCommerce.Cart' 6>&1 | Out-String
+
+        $LASTEXITCODE | Should -Be 1
+        $output | Should -Match 'expected but not installed: VirtoCommerce.Orders\. Do this\.'
+    }
+
+    It 'names the uninstalled modules before the errors of the modules that needed them' {
+        $global:CheckModulesErrors = ConvertTo-ErrorsReply @(, @{ Id = 'VirtoCommerce.Catalog'; Errors = @("Module dependency 'VirtoCommerce.Search' is missing") })
+
+        $output = & $script:CheckModulesScript -ApiUrl 'https://localhost:8090' -Token 'token' -PackageSource 'vc-package.json' `
+            -ExpectedModuleIds 'VirtoCommerce.Core', 'VirtoCommerce.Search' -UninstalledModuleIds 'VirtoCommerce.Search' 6>&1 | Out-String
+
+        $LASTEXITCODE | Should -Be 1
+        $output | Should -Match '(?s)left out: VirtoCommerce.Search.*Module VirtoCommerce.Catalog has errors'
+    }
+
     It 'passes when every expected module is installed, and counts them' {
         $output = & $script:CheckModulesScript -ApiUrl 'https://localhost:8090' -Token 'token' -ExpectedModuleIds 'VirtoCommerce.Core', 'VirtoCommerce.Catalog' 6>&1 | Out-String
 

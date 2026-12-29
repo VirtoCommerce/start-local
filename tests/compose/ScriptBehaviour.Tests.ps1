@@ -292,6 +292,16 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
                 })
         }
 
+        function script:Get-UninstalledFromVolume {
+            & bash -c $script:UninstalledModulesShell.Replace('/opt/virtocommerce/platform/modules', $volume)
+            $LASTEXITCODE | Should -Be 0
+        }
+
+        function script:Get-VersionsForSwitch {
+            & bash -c $script:VolumeVersionsShell.Replace('/platform-modules', $volume)
+            $LASTEXITCODE | Should -Be 0
+        }
+
         # The same script, killed (SIGKILL, as by `docker kill`) just before it runs <Command> with an argument that ends in <Target>.
         function script:Stop-ModuleSync {
             param([string]$Command, [string]$Target)
@@ -457,5 +467,42 @@ Describe 'modules-sync' -Tag 'Compose' -Skip:(-not $script:hasTools) {
         Remove-Item -LiteralPath $image -Recurse
 
         Invoke-ModuleSync | Should -Be 'Cart 3.1.0 first', 'Orders 3.1.0 first'
+    }
+
+    # The other shells that read this volume (modules-mode.ps1), over what the real sync left.
+    It 'lists as uninstalled exactly the modules that the sync left out' {
+        Get-UninstalledFromVolume | Should -BeNullOrEmpty
+        Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
+        Set-TestModule $volume 'Quote' '3.2.0' -Content 'admin'
+        $null = Invoke-ModuleSync
+
+        Get-UninstalledFromVolume | Should -Be 'Orders'
+    }
+
+    It 'lists nothing as uninstalled where a modules folder of MODULE_SOURCE_PATHS covers the volume' {
+        Get-ChildItem -LiteralPath $volume -Force | Remove-Item -Recurse -Force
+
+        Get-UninstalledFromVolume | Should -BeNullOrEmpty
+    }
+
+    It 'lists the versions for the switch to the package once, and again after the admin UI has decided in between' {
+        Set-TestModule $volume 'Cart' '3.10.0' 'alpha.5' -Content 'admin'
+        Get-VersionsForSwitch | Should -Be 'Cart 3.10.0-alpha.5', 'Orders 3.1.0'
+        Get-VersionsForSwitch | Should -BeNullOrEmpty
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.10.0 admin', 'Orders 3.1.0 first'
+        Get-VersionsForSwitch | Should -Be 'Cart 3.10.0-alpha.5', 'Orders 3.1.0'
+    }
+
+    # Both directions: what the admin UI did is as it was when it decides again, and the changed package applies.
+    It 'goes back to what the admin UI did after the package decided for a while' {
+        Remove-Item -LiteralPath (Join-Path $volume 'Orders') -Recurse
+        Set-TestModule $volume 'Quote' '3.2.0' -Content 'admin'
+        $null = Invoke-ModuleSync
+        $null = Get-VersionsForSwitch
+        Set-TestModule $image 'Cart' '3.3.0' -Content 'second'
+        Set-TestModule $image 'Search' '3.3.0' -Content 'second'
+
+        Invoke-ModuleSync | Should -Be 'Cart 3.3.0 second', 'Quote 3.2.0 admin', 'Search 3.3.0 second'
     }
 }

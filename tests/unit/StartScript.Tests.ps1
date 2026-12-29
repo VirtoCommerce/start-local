@@ -22,6 +22,8 @@ BeforeAll {
         Mock Invoke-DockerCompose { 'vc-db', 'vc-platform-web', 'vc-frontend'; $global:LASTEXITCODE = 0 } -ParameterFilter { $args -contains '--services' }
         Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = '2026-12-28T12:00:00Z'; Problem = $null } }
         Mock Get-DockerEngineWarning { }
+        Mock Get-UninstalledModuleIds { }
+        Mock Get-PackageSwitchWarnings { }
         Mock Wait-StartingServers { }
         Mock Watch-Url-Up { $global:StartScriptCalls.Add('platform ready'); $true }
         Mock Start-Sleep { }
@@ -546,6 +548,31 @@ Describe 'start.ps1' -Tag 'Unit' {
 
             $run.ExitCode | Should -Be $ExitCode -Because $run.Output
             $run.Output | Should -BeLike $Output
+        }
+
+        It 'passes over a module that the admin UI uninstalled, and names the manifest of the custom channel' {
+            $folder = New-TestSolutionFolder -Values @{ RELEASE_CHANNEL = 'custom'; CUSTOM_PACKAGES_JSON = '/home/me/my.json' }
+            Set-Content -LiteralPath (Join-Path $folder 'vc-package.json') -Value '{ "PlatformVersion": "3.1039.2", "Sources": [ { "Name": "x", "Modules": [ { "Id": "Module1", "Version": "3.1.0" }, { "Id": "Module9", "Version": "3.1.0" } ] } ] }'
+            Mock Get-UninstalledModuleIds { 'Module9' }
+
+            $run = Invoke-StartScript $folder
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -BeLike '*left out: Module9.*remove it from /home/me/my.json (CUSTOM_PACKAGES_JSON)*'
+            Should -Invoke Get-PackageSwitchWarnings -Times 0
+        }
+
+        It 'asks for no uninstalled module when the package decides, and says how to get a missing one back' {
+            $files = Set-ComposeFeature (Update-ComposeFileList -ComposeFiles 'docker-compose.yml', 'docker-compose/postgres.yml', 'docker-compose/platform.yml' -HasSourceModules $false) packageModules $true
+            $folder = New-TestSolutionFolder -ComposeFiles $files
+            Set-Content -LiteralPath (Join-Path $folder 'vc-package.json') -Value '{ "PlatformVersion": "3.1039.2", "Sources": [ { "Name": "x", "Modules": [ { "Id": "Module9", "Version": "3.1.0" } ] } ] }'
+            Mock Get-PackageSwitchWarnings { 'an older version' }
+
+            $run = Invoke-StartScript $folder
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*an older version*┌ Starting the Docker services*not installed: Module9. Run ./stop.ps1, then ./start.ps1*'
+            Should -Invoke Get-UninstalledModuleIds -Times 0
         }
 
         It 'says how to get the comparison when the build left no list of its modules' {

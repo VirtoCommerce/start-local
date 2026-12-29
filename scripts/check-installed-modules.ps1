@@ -5,6 +5,12 @@ Param(
     [Parameter(Mandatory)][string]$Token,
     # The modules the platform should load (Get-ExpectedModuleIds); not compared when not given.
     [string[]]$ExpectedModuleIds,
+    # The expected ones that the admin UI uninstalled (Get-UninstalledModuleIds): reported, not missed.
+    [string[]]$UninstalledModuleIds = @(),
+    # The file in which the user lists the modules (Get-PackageSourceName), for the messages.
+    [string]$PackageSource = 'vc-package.json',
+    # What to do about a missing module, when the caller knows.
+    [string]$MissingAdvice,
     # What start watches while it waits for an answer (New-PlatformMonitor).
     [pscustomobject]$Monitor
 )
@@ -39,6 +45,14 @@ if ($installedModules.Count -eq 0) {
     exit 1
 }
 
+$installedIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($installedModules | ForEach-Object { $_.id }), [System.StringComparer]::OrdinalIgnoreCase)
+$leftOutIds = @($ExpectedModuleIds | Where-Object { $UninstalledModuleIds -contains $_ -and -not $installedIds.Contains($_) } | Sort-Object -Unique)
+if ($leftOutIds.Count -gt 0) {
+    # Before the errors: a module that needs one of these fails to load. A failed update from the admin UI ends here too, since
+    # the platform removes the old version first.
+    Write-OutputStep "Uninstalled in the admin UI, so left out: $($leftOutIds -join ', '). To get one back, install it in the admin UI. To keep it out of the next builds too, remove it from $PackageSource and run ./build.ps1."
+}
+
 $failedModules = @($failedModules | Where-Object { $_ })
 foreach ($module in $failedModules) {
     Write-OutputStep "Error: Module $($module.id) has errors:" -Style Error
@@ -53,11 +67,10 @@ if ($failedModules.Count -gt 0) {
 $summary = "Modules installed: $($installedModules.Count)"
 if ($PSBoundParameters.ContainsKey('ExpectedModuleIds')) {
     # A module the platform never found (a missing folder, a mount that failed) is in neither list above.
-    $installedIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($installedModules | ForEach-Object { $_.id }), [System.StringComparer]::OrdinalIgnoreCase)
-    $expectedIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($ExpectedModuleIds), [System.StringComparer]::OrdinalIgnoreCase)
-    $missingIds = @($ExpectedModuleIds | Where-Object { -not $installedIds.Contains($_) } | Sort-Object -Unique)
+    $expectedIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($ExpectedModuleIds | Where-Object { $leftOutIds -notcontains $_ }), [System.StringComparer]::OrdinalIgnoreCase)
+    $missingIds = @($expectedIds | Where-Object { -not $installedIds.Contains($_) } | Sort-Object -Unique)
     if ($missingIds.Count -gt 0) {
-        Write-OutputStep "Error: Modules expected but not installed: $($missingIds -join ', ')" -Style Error
+        Write-OutputStep "Error: Modules expected but not installed: $($missingIds -join ', ')$(if ($MissingAdvice) { ". $MissingAdvice" })" -Style Error
         exit 1
     }
     # Installed from the admin UI, or a module of the platform's own: not an error, but the count would not add up.
