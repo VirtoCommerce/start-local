@@ -460,7 +460,9 @@ function Invoke-Preflight {
         # way.
         $projectArguments = Get-ComposeProjectArguments -EnvValues $EnvValues -SolutionFolder $SolutionFolder -ProjectName $stackProjectName
         try {
-            $ownPorts = Get-ProjectPublishedPorts -ComposeFiles $ComposeFiles -ProjectArguments $projectArguments
+            $ownPorts = Invoke-WithEnvironment (Get-StackComposeEnvironment -EnvValues $EnvValues) {
+                Get-ProjectPublishedPorts -ComposeFiles $ComposeFiles -ProjectArguments $projectArguments
+            }
         }
         catch [System.InvalidOperationException] {
             # Without the project, its own ports look foreign: report Compose's reason instead of false port conflicts.

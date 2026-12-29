@@ -127,7 +127,8 @@ try {
     if ($composeDownRan) {
         Write-Host 'Removing the Docker containers...' -ForegroundColor Yellow
         $downArguments = $plan.DownArgs
-        Invoke-DockerCompose @downArguments
+        # A platform stack whose first start stopped early has no REDIS_DATABASE yet (shared-services P15).
+        Invoke-WithEnvironment (Get-StackComposeEnvironment -EnvValues $envValues) { Invoke-DockerCompose @downArguments }
         if ($LASTEXITCODE -ne 0) {
             # Deleting files or volumes under running containers would orphan them.
             Write-ScriptError "docker compose $($plan.DownArgs -join ' ') failed with exit code $LASTEXITCODE. Nothing else was removed."

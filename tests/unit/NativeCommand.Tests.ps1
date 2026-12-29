@@ -195,3 +195,22 @@ Describe 'Invoke-NativeWithin' -Tag 'Unit' {
         }
     }
 }
+
+Describe 'Invoke-WithEnvironment' -Tag 'Unit' {
+    BeforeEach { $env:SL_TEST_SET = 'before'; $env:SL_TEST_UNSET = $null }
+    AfterEach { $env:SL_TEST_SET = $null; $env:SL_TEST_UNSET = $null }
+
+    It 'gives the variables to the block only, and returns its output' {
+        $output = Invoke-WithEnvironment @{ SL_TEST_SET = 'inside'; SL_TEST_UNSET = 'inside' } { "$env:SL_TEST_SET $env:SL_TEST_UNSET" }
+
+        $output | Should -BeExactly 'inside inside'
+        $env:SL_TEST_SET | Should -BeExactly 'before'
+        Test-Path Env:SL_TEST_UNSET | Should -BeFalse
+    }
+
+    It 'puts them back when the block throws' {
+        { Invoke-WithEnvironment @{ SL_TEST_SET = 'inside' } { throw 'failed' } } | Should -Throw 'failed'
+
+        $env:SL_TEST_SET | Should -BeExactly 'before'
+    }
+}

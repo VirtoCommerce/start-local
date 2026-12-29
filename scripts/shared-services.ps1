@@ -52,6 +52,24 @@ function Get-ComposeProjectArguments {
     , [string[]]@('-p', $ProjectName, '--project-directory', $servicesFolder, '--env-file', (Join-Path $servicesFolder '.env'), '--env-file', (Join-Path $platformFolder '.env'))
 }
 
+function Get-StackComposeEnvironment {
+    # The process environment for a Compose call that may run before the stack is registered. start writes REDIS_DATABASE to
+    # .env only with the registration (P15), but the Redis link of a platform stack requires it, so Compose cannot even
+    # read the project until then. The value is the one of -EnvValues (the index start picked), else 0: `ps` and `down` need
+    # a value and use none. Empty for the other roles.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues
+    )
+
+    if ((Get-StackRole -EnvValues $EnvValues) -cne 'platform') {
+        return @{}
+    }
+    $redisDatabase = ([string]$EnvValues['REDIS_DATABASE']).Trim()
+    @{ REDIS_DATABASE = if ($redisDatabase) { $redisDatabase } else { '0' } }
+}
+
 function Get-ServicesContainers {
     # The running containers of the services stack, as `docker compose ps` in its folder lists them, so it reads that stack's
     # own .env. Throws InvalidOperationException with Compose's message when Compose cannot list them.

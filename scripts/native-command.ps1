@@ -43,6 +43,33 @@ filter Select-NativeStderr {
     }
 }
 
+function Invoke-WithEnvironment {
+    # Runs the script block with the -Variables set in the process environment, and puts the environment back after it.
+    # For a value a native command needs and no file holds yet.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$Variables,
+        [Parameter(Mandatory, Position = 1)][scriptblock]$ScriptBlock
+    )
+
+    $previous = @{}
+    foreach ($name in $Variables.Keys) {
+        $previous[$name] = [System.Environment]::GetEnvironmentVariable($name)
+    }
+    try {
+        foreach ($name in $Variables.Keys) {
+            [System.Environment]::SetEnvironmentVariable($name, [string]$Variables[$name])
+        }
+        & $ScriptBlock
+    }
+    finally {
+        foreach ($name in $previous.Keys) {
+            # [NullString]: PowerShell passes $null as '', which would leave an empty variable behind.
+            [System.Environment]::SetEnvironmentVariable($name, $previous[$name] ?? [NullString]::Value)
+        }
+    }
+}
+
 function Invoke-NativeWithin {
     # Runs a native command in the current folder and returns [pscustomobject]@{ ExitCode; Output; ErrorOutput; Problem }
     # (Output and ErrorOutput are the lines of each stream). When it cannot be started, or it and its output have not ended

@@ -118,6 +118,21 @@ BeforeAll {
     }
 }
 
+Describe 'Get-StackComposeEnvironment' -Tag 'Unit' {
+    # P15: only a platform stack's compose files require REDIS_DATABASE, and .env stays empty until the registration.
+    It '<Label>' -ForEach @(
+        @{ Label = 'gives a platform stack the index that is set'; Values = @{ STACK_ROLE = 'platform'; REDIS_DATABASE = '3' }; Expected = '3' }
+        @{ Label = 'gives a platform stack 0 while the index is empty'; Values = @{ STACK_ROLE = 'platform'; REDIS_DATABASE = ' ' }; Expected = '0' }
+        @{ Label = 'gives a standalone stack nothing'; Values = @{ STACK_ROLE = '' }; Expected = $null }
+        @{ Label = 'gives a services stack nothing'; Values = @{ STACK_ROLE = 'services' }; Expected = $null }
+    ) {
+        $environment = Get-StackComposeEnvironment -EnvValues $Values
+
+        $environment['REDIS_DATABASE'] | Should -Be $Expected
+        $environment.Count | Should -Be $(if ($Expected) { 1 } else { 0 })
+    }
+}
+
 Describe 'Get-ComposeProjectArguments' -Tag 'Unit' {
     It 'names the services folder and both .env files for a platform stack (P3)' {
         $servicesFolder = New-ServicesFolder

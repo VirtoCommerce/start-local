@@ -278,3 +278,46 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
         }
     }
 }
+
+# P15: a first start picks REDIS_DATABASE in memory and leaves .env empty until the registration, while
+# platform-shared-redis.yml requires the key. These run the real `docker compose` over that .env. Without a daemon Compose
+# still reads the project first, so a missing value would show there too.
+Describe 'Shared stacks: Compose calls while REDIS_DATABASE is still empty in .env (P15)' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
+    BeforeEach {
+        # A project name of its own: stop.ps1 and remove.ps1 take the project down for real.
+        $project = "sl-test-$([guid]::NewGuid().ToString('N').Substring(0, 12))"
+        $fixture = New-Fixture -ServicesFiles $script:servicesFiles.Http -PlatformFiles $script:platformFiles.Http -PlatformEnv @{
+            REDIS_DATABASE = ''; COMPOSE_PROJECT_NAME = $project; VOLUME_PREFIX = $project
+        }
+        Copy-Payload -Root (Get-TestRepositoryRoot) -Destination $fixture.PlatformFolder
+        $document = Read-EnvFile (Join-Path $fixture.PlatformFolder '.env')
+    }
+
+    It 'the preflight asks Compose with the index that start picked' {
+        Set-EnvValue -Document $document -Key 'REDIS_DATABASE' -Value '3'
+        Mock Get-DockerDaemonError { }
+        Mock Get-MissingSolutionImages { }
+        Mock Get-PortBindError { }
+        Mock Get-StackPreflightErrors { }
+
+        Push-Location -LiteralPath $fixture.PlatformFolder
+        try {
+            $errors = Invoke-Preflight -EnvValues (Get-EnvTable -Document $document) -ComposeFiles (Get-EnvComposeFiles $document) -NonInteractive $true -ProjectName $project
+        }
+        finally {
+            Pop-Location
+        }
+
+        $errors -join "`n" | Should -Not -Match 'REDIS_DATABASE'
+        $env:REDIS_DATABASE | Should -BeNullOrEmpty
+    }
+
+    It '<Script> takes down a stack whose first start stopped before the registration' -ForEach @(
+        @{ Script = 'stop.ps1'; Arguments = @{} }
+        @{ Script = 'remove.ps1'; Arguments = @{ keepData = $true; nonInteractive = $true } }
+    ) {
+        $output = & (Join-Path $fixture.PlatformFolder $Script) -solutionFolder $fixture.PlatformFolder @Arguments *>&1 | Out-String
+
+        $output | Should -Not -Match 'REDIS_DATABASE'
+    }
+}
