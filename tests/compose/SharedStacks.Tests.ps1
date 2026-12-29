@@ -279,22 +279,24 @@ Describe 'Shared stacks' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
     }
 }
 
-# P15: a first start picks REDIS_DATABASE in memory and leaves .env empty until the registration, while
-# platform-shared-redis.yml requires the key. These run the real `docker compose` over that .env. Without a daemon Compose
-# still reads the project first, so a missing value would show there too.
-Describe 'Shared stacks: Compose calls while REDIS_DATABASE is still empty in .env (P15)' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
+# The links of a platform stack require its isolation keys, which .env may hold empty: start fills the defaults in memory
+# (P11), and leaves REDIS_DATABASE empty until the registration (P15). These run the real `docker compose` over such a .env.
+# Without a daemon Compose still reads the project first, so a missing value would show there too.
+Describe 'Shared stacks: Compose calls while the isolation keys are empty in .env (P11, P15)' -Tag 'Compose' -Skip:(-not $script:hasDocker) {
     BeforeEach {
         # A project name of its own: stop.ps1 and remove.ps1 take the project down for real.
         $project = "sl-test-$([guid]::NewGuid().ToString('N').Substring(0, 12))"
         $fixture = New-Fixture -ServicesFiles $script:servicesFiles.Http -PlatformFiles $script:platformFiles.Http -PlatformEnv @{
-            REDIS_DATABASE = ''; COMPOSE_PROJECT_NAME = $project; VOLUME_PREFIX = $project
+            REDIS_DATABASE = ''; DB_NAME = ''; SEARCH_SCOPE = ''; REDIS_CHANNEL = ''; PLATFORM_HOSTNAME = ''
+            COMPOSE_PROJECT_NAME = $project; VOLUME_PREFIX = $project
         }
         Copy-Payload -Root (Get-TestRepositoryRoot) -Destination $fixture.PlatformFolder
         $document = Read-EnvFile (Join-Path $fixture.PlatformFolder '.env')
     }
 
-    It 'the preflight asks Compose with the index that start picked' {
-        Set-EnvValue -Document $document -Key 'REDIS_DATABASE' -Value '3'
+    It 'the preflight asks Compose with the values that start has in memory only' {
+        $inMemory = @{ REDIS_DATABASE = '3'; DB_NAME = 'Test'; SEARCH_SCOPE = 'test'; REDIS_CHANNEL = 'test'; PLATFORM_HOSTNAME = 'test.dev.internal' }
+        foreach ($key in $inMemory.Keys) { Set-EnvValue -Document $document -Key $key -Value $inMemory[$key] }
         Mock Get-DockerDaemonError { }
         Mock Get-MissingSolutionImages { }
         Mock Get-PortBindError { }
@@ -308,7 +310,7 @@ Describe 'Shared stacks: Compose calls while REDIS_DATABASE is still empty in .e
             Pop-Location
         }
 
-        $errors -join "`n" | Should -Not -Match 'REDIS_DATABASE'
+        $errors -join "`n" | Should -Not -Match 'required variable'
         $env:REDIS_DATABASE | Should -BeNullOrEmpty
     }
 
@@ -318,6 +320,8 @@ Describe 'Shared stacks: Compose calls while REDIS_DATABASE is still empty in .e
     ) {
         $output = & (Join-Path $fixture.PlatformFolder $Script) -solutionFolder $fixture.PlatformFolder @Arguments *>&1 | Out-String
 
-        $output | Should -Not -Match 'REDIS_DATABASE'
+        $output | Should -Not -Match 'required variable'
+        # Compose was reached: it took the project down, or says that there is no daemon.
+        $output | Should -Match '(?s)(Stopping VC solution|Removing the Docker containers).*(VC solution stopped|containers removed|docker API|Docker daemon)'
     }
 }

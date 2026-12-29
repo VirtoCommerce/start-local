@@ -57,8 +57,8 @@ try {
     Write-Host 'Stopping VC solution...' -ForegroundColor Yellow
     $downError = $null
     try {
-        # A platform stack whose first start stopped early has no REDIS_DATABASE yet (shared-services P15).
-        Invoke-WithEnvironment (Get-StackComposeEnvironment -EnvValues $envValues) { Invoke-DockerCompose down --remove-orphans }
+        # A platform stack's .env may hold keys empty that its compose files require (shared-services P11, P15).
+        Invoke-WithEnvironment (Get-StackComposeEnvironment -EnvValues $envValues -SolutionFolder $solutionPath) { Invoke-DockerCompose down --remove-orphans }
         if ($LASTEXITCODE -ne 0) {
             $downError = "docker compose down failed with exit code $LASTEXITCODE."
         }

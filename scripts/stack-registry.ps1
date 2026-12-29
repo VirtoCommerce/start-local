@@ -512,3 +512,29 @@ function Get-RemovalOwnershipErrors {
     }
     , $messages.ToArray()
 }
+
+function Get-RemovalMismatchErrors {
+    # Why a platform stack's full remove would miss its own data: the DB_NAME or the SEARCH_SCOPE that its .env means (an
+    # empty one means the project's default) is not the one of its own Live registration, which start wrote when it used
+    # them. One sentence each, with the line that puts it right; none without such a registration. -IndexScope empty: the
+    # stack drops no index.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][pscustomobject[]]$Registrations,
+        [Parameter(Mandatory, Position = 1)][string]$ProjectName,
+        [Parameter(Mandatory, Position = 2)][string]$DbName,
+        [Parameter(Position = 3)][AllowEmptyString()][AllowNull()][string]$IndexScope
+    )
+
+    $own = $Registrations | Where-Object { $_.State -ceq 'Live' -and $_.project -ceq $ProjectName } | Select-Object -First 1
+    $messages = @(
+        if ($own -and -not (Test-IsolationValueEqual 'DB_NAME' $DbName $own.dbName)) {
+            "DB_NAME in .env means the database '$DbName', but this stack is registered with '$($own.dbName)', which holds its data. Set DB_NAME=$($own.dbName) in .env."
+        }
+        if ($own -and $own.usesElasticsearch -and $IndexScope -and -not (Test-IsolationValueEqual 'SEARCH_SCOPE' $IndexScope $own.searchScope)) {
+            "SEARCH_SCOPE in .env means the search scope '$IndexScope', but this stack is registered with '$($own.searchScope)', which holds its indexes. Set SEARCH_SCOPE=$($own.searchScope) in .env."
+        }
+    )
+    , [string[]]$messages
+}

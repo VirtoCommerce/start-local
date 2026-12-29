@@ -53,21 +53,27 @@ function Get-ComposeProjectArguments {
 }
 
 function Get-StackComposeEnvironment {
-    # The process environment for a Compose call that may run before the stack is registered. start writes REDIS_DATABASE to
-    # .env only with the registration (P15), but the Redis link of a platform stack requires it, so Compose cannot even
-    # read the project until then. The value is the one of -EnvValues (the index start picked), else 0: `ps` and `down` need
-    # a value and use none. Empty for the other roles.
+    # The process environment for a Compose call that reads a .env which start has not written yet: `ps` in the preflight, and
+    # `down`. The links of a platform stack require its isolation keys, but .env may hold them empty: start fills their
+    # defaults in memory (P11), and writes REDIS_DATABASE only with the registration (P15). -EnvValues is the stack's own
+    # table: an empty key gets the project's default, and REDIS_DATABASE 0, which neither call uses. Empty for the other roles.
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
-        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues
+        [Parameter(Mandatory, Position = 0)][System.Collections.IDictionary]$EnvValues,
+        [Parameter(Mandatory, Position = 1)][string]$SolutionFolder
     )
 
     if ((Get-StackRole -EnvValues $EnvValues) -cne 'platform') {
         return @{}
     }
+    $projectName = Get-ProjectNameValue -EnvValues $EnvValues -SolutionFolder $SolutionFolder
     $redisDatabase = ([string]$EnvValues['REDIS_DATABASE']).Trim()
-    @{ REDIS_DATABASE = if ($redisDatabase) { $redisDatabase } else { '0' } }
+    $environment = @{ REDIS_DATABASE = if ($redisDatabase) { $redisDatabase } else { '0' } }
+    foreach ($key in 'DB_NAME', 'SEARCH_SCOPE', 'REDIS_CHANNEL', 'PLATFORM_HOSTNAME') {
+        $environment[$key] = Get-IsolationValue -EnvValues $EnvValues -ProjectName $projectName -Key $key
+    }
+    $environment
 }
 
 function Get-ServicesContainers {
@@ -929,8 +935,8 @@ function Get-PlatformRemovalBlockers {
     # servers, checked before anything is removed: [pscustomobject]@{ ServicesInfo; Error; Warning }. Error is the first
     # refusal, in this order: SERVICES_FOLDER empty, a services .env that can't be used, a folder that is no services
     # stack, no database provider, a DB_NAME that is no database name, a registration of another stack that can't be read,
-    # a DB_NAME, SEARCH_SCOPE or VOLUME_PREFIX of another registered stack, and last (it asks Docker) servers that don't
-    # run. The caller puts its own "Nothing was removed." before it; each refusal ends with the -keepData way out.
+    # a DB_NAME, SEARCH_SCOPE or VOLUME_PREFIX of another registered stack, a DB_NAME or SEARCH_SCOPE other than the one this
+    # stack is registered with, and last (it asks Docker) servers that don't run. The caller puts its own "Nothing was removed." before it; each refusal ends with the -keepData way out.
     # Warning: the services folder no longer exists, or holds neither .env nor stacks/ (what a services remove leaves
     # around the platform folders it keeps), so the data went with it and the remove goes on. ServicesInfo
     # (Get-ServicesStackInfo) is set when the drop will run. -Plan is Get-RemovalPlan's of a full remove; -EnvValues the
@@ -996,6 +1002,11 @@ function Get-PlatformRemovalBlockers {
     $ownershipErrors = Get-RemovalOwnershipErrors -Registrations $registrations -ProjectName $Plan.ProjectName -SolutionFolder $SolutionFolder -VolumePrefix $volumePrefix -DbName $Plan.DropDatabase -IndexScope $Plan.DropIndexScope
     if ($ownershipErrors.Count -gt 0) {
         return & $blocked "$($ownershipErrors -join ' ') A full remove would drop another stack's data. Set this stack's own DB_NAME, SEARCH_SCOPE and VOLUME_PREFIX in .env, or run $keepData."
+    }
+    # Assigned first: the function returns its array wrapped (unary comma), and the assignment unwraps it.
+    $mismatches = Get-RemovalMismatchErrors -Registrations $registrations -ProjectName $Plan.ProjectName -DbName $Plan.DropDatabase -IndexScope $Plan.DropIndexScope
+    if ($mismatches.Count -gt 0) {
+        return & $blocked "$($mismatches -join ' ') Or run $keepData."
     }
     $servers = @('vc-db') + @(if ($Plan.DropIndexScope) { 'es' })
     try {

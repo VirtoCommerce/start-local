@@ -119,17 +119,28 @@ BeforeAll {
 }
 
 Describe 'Get-StackComposeEnvironment' -Tag 'Unit' {
-    # P15: only a platform stack's compose files require REDIS_DATABASE, and .env stays empty until the registration.
-    It '<Label>' -ForEach @(
-        @{ Label = 'gives a platform stack the index that is set'; Values = @{ STACK_ROLE = 'platform'; REDIS_DATABASE = '3' }; Expected = '3' }
-        @{ Label = 'gives a platform stack 0 while the index is empty'; Values = @{ STACK_ROLE = 'platform'; REDIS_DATABASE = ' ' }; Expected = '0' }
-        @{ Label = 'gives a standalone stack nothing'; Values = @{ STACK_ROLE = '' }; Expected = $null }
-        @{ Label = 'gives a services stack nothing'; Values = @{ STACK_ROLE = 'services' }; Expected = $null }
-    ) {
-        $environment = Get-StackComposeEnvironment -EnvValues $Values
+    # The compose files of a platform stack require these keys, and .env may hold them empty: start fills the defaults in
+    # memory (P11), and REDIS_DATABASE stays empty until the registration (P15).
+    It 'gives a platform stack every isolation key: the value that is set, else the default of the project' {
+        $values = @{ STACK_ROLE = 'platform'; COMPOSE_PROJECT_NAME = 'tenant'; DB_NAME = 'mine'; SEARCH_SCOPE = ' '; REDIS_DATABASE = '3' }
 
-        $environment['REDIS_DATABASE'] | Should -Be $Expected
-        $environment.Count | Should -Be $(if ($Expected) { 1 } else { 0 })
+        $environment = Get-StackComposeEnvironment -EnvValues $values -SolutionFolder $TestDrive
+
+        $environment['DB_NAME'] | Should -BeExactly 'mine'
+        $environment['SEARCH_SCOPE'] | Should -BeExactly 'tenant'
+        $environment['REDIS_CHANNEL'] | Should -BeExactly 'VirtoCommerceChannel-tenant'
+        $environment['PLATFORM_HOSTNAME'] | Should -BeExactly 'tenant.dev.internal'
+        $environment['REDIS_DATABASE'] | Should -BeExactly '3'
+    }
+
+    It 'gives 0 while no Redis database is picked' {
+        $values = @{ STACK_ROLE = 'platform'; COMPOSE_PROJECT_NAME = 'tenant'; REDIS_DATABASE = ' ' }
+
+        (Get-StackComposeEnvironment -EnvValues $values -SolutionFolder $TestDrive)['REDIS_DATABASE'] | Should -BeExactly '0'
+    }
+
+    It 'gives another stack nothing (role "<Role>")' -ForEach @(@{ Role = '' }, @{ Role = 'services' }) {
+        (Get-StackComposeEnvironment -EnvValues @{ STACK_ROLE = $Role } -SolutionFolder $TestDrive).Count | Should -Be 0
     }
 }
 

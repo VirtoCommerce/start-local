@@ -360,6 +360,28 @@ Describe 'remove.ps1 in a stack role' -Tag 'Unit' {
             Should -Invoke Stop-SourcePlatform -Times 0
         }
 
+        # An emptied key means the project's default, which is not where this stack's data is.
+        It 'refuses, before anything is removed, when <Key> in .env (<Case>) is not what this stack is registered with; -keepData still works' -ForEach @(
+            @{ Key = 'DB_NAME'; Case = 'emptied'; PlatformEnv = @{ DB_NAME = '' }; Registered = @{ dbName = 'tenant_prod' }; Expected = "*Nothing was removed*DB_NAME in .env means the database 'VirtoCommerce_tenant'*registered with 'tenant_prod'*Set DB_NAME=tenant_prod*./remove.ps1 -keepData*" }
+            @{ Key = 'SEARCH_SCOPE'; Case = 'changed'; PlatformEnv = @{ SEARCH_SCOPE = 'other' }; Registered = @{ usesElasticsearch = $true }; Expected = "*Nothing was removed*SEARCH_SCOPE in .env means the search scope 'other'*registered with 'tenant'*Set SEARCH_SCOPE=tenant*./remove.ps1 -keepData*" }
+        ) {
+            $stacks = New-RoleStacks -PlatformEnv $PlatformEnv
+            $registrationPath = Join-Path $stacks.ServicesFolder 'stacks/tenant.json'
+            $registration = Get-Content -LiteralPath $registrationPath -Raw | ConvertFrom-Json
+            foreach ($name in $Registered.Keys) { $registration.$name = $Registered[$name] }
+            $registration | ConvertTo-Json | Set-Content -LiteralPath $registrationPath
+            $before = Get-FolderListing $stacks.Root
+
+            $run = Invoke-RoleRemove $stacks.PlatformFolder
+
+            Assert-NothingRemoved $run $stacks.Root $before
+            $run.Output | Should -BeLike $Expected
+
+            $keep = Invoke-RoleRemove $stacks.PlatformFolder -Switches keepData
+            $keep.ExitCode | Should -Be 0 -Because $keep.Output
+            @($global:RemoveCalls | Where-Object { $_ -match '^(database|indexes)' }) | Should -HaveCount 0
+        }
+
         It 'refuses, before anything is removed, while another stack''s registration cannot be read, and names the file' {
             # mgmt holds this stack's DB_NAME too: only the unreadable file's refusal shows, so that check comes first.
             $stacks = New-RoleStacks -PlatformEnv @{ DB_NAME = 'VirtoCommerce_mgmt' }

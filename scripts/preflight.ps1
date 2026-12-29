@@ -460,7 +460,7 @@ function Invoke-Preflight {
         # way.
         $projectArguments = Get-ComposeProjectArguments -EnvValues $EnvValues -SolutionFolder $SolutionFolder -ProjectName $stackProjectName
         try {
-            $ownPorts = Invoke-WithEnvironment (Get-StackComposeEnvironment -EnvValues $EnvValues) {
+            $ownPorts = Invoke-WithEnvironment (Get-StackComposeEnvironment -EnvValues $EnvValues -SolutionFolder $SolutionFolder) {
                 Get-ProjectPublishedPorts -ComposeFiles $ComposeFiles -ProjectArguments $projectArguments
             }
         }
