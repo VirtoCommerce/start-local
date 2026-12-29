@@ -17,8 +17,9 @@ BeforeAll {
     function script:Mock-StartScriptPlatform {
         $global:StartScriptCalls = [System.Collections.Generic.List[string]]::new()
         Mock Invoke-Preflight { }
-        Mock Invoke-DockerCompose { $global:StartScriptCalls.Add("compose $($args -join ' ')"); $global:LASTEXITCODE = 0 }
-        Mock Get-ComposeServiceNames { 'vc-db', 'vc-platform-web', 'vc-frontend' }
+        # An argument with a space is recorded in brackets: several services in one argument are an error to Compose.
+        Mock Invoke-DockerCompose { $global:StartScriptCalls.Add("compose $(@($args | ForEach-Object { if ("$_" -match ' ') { "[$_]" } else { $_ } }) -join ' ')"); $global:LASTEXITCODE = 0 }
+        Mock Invoke-DockerCompose { 'vc-db', 'vc-platform-web', 'vc-frontend'; $global:LASTEXITCODE = 0 } -ParameterFilter { $args -contains '--services' }
         Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = '2026-12-28T12:00:00Z'; Problem = $null } }
         Mock Get-DockerEngineWarning { }
         Mock Wait-StartingServers { }
@@ -389,6 +390,29 @@ Describe 'start.ps1' -Tag 'Unit' {
             $run.ExitCode | Should -Be 0 -Because $run.Output
             $run.Output | Should -BeLike '*already running*Applied ADMIN_PASSWORD*'
             Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/autoinstall' }
+        }
+
+        It 'does not set the admin password, and says why, when the platform does not say whether an import runs' {
+            Mock Get-SampleDataState { throw [System.InvalidOperationException]::new('The platform gave no answer to GET /state: x') }
+
+            $run = Invoke-StartScript (New-TestSolutionFolder)
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -BeLike '*no answer to GET /state*ADMIN_PASSWORD is not applied*Services:*'
+            Should -Invoke Invoke-PlatformApi -Times 0 -ParameterFilter { "$Uri" -like '*/resetpassword' }
+        }
+
+        It 'applies the admin password and succeeds when an import of an earlier run was interrupted' {
+            $global:StartScriptPolls = 0
+            Mock Get-SampleDataState { 'Processing' }
+            # The throw ends a wait that does not end by itself.
+            Mock Invoke-PlatformApi { if ($global:StartScriptPolls++ -gt 20) { throw 'waits for ever' } } -ParameterFilter { "$Uri" -like '*/pushnotifications' }
+
+            $run = Invoke-StartScript (New-TestSolutionFolder)
+
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            $run.Output | Should -BeLike '*was interrupted*Applied ADMIN_PASSWORD*'
+            Remove-Variable -Name StartScriptPolls -Scope Global
         }
 
         It 'prints the warning about an old Docker Engine' {

@@ -95,8 +95,9 @@ function Get-PlatformServerNeeds {
 
 function Wait-StartingServers {
     # Waits while Docker still checks a needed server that has just started. There is no time limit here: Docker ends
-    # "starting" itself, with healthy, or with unhealthy after the health check's own retries. When Docker does not answer it
-    # returns at once: the preflight reports that, and what is wrong with a server.
+    # "starting" itself, with healthy, or with unhealthy after the health check's own retries. Only a restart sets a server
+    # back to starting, so the wait ends when one has restarted three times meanwhile. It also ends, or does not begin, when
+    # Docker does not answer or another needed server is down or unhealthy. The preflight then reports what is wrong.
     [CmdletBinding()]
     [OutputType([void])]
     param(
@@ -105,6 +106,7 @@ function Wait-StartingServers {
     )
 
     $isAnnounced = $false
+    $firstRestartCounts = @{}
     while ($true) {
         try {
             $containers = Get-ServicesContainers -ServicesFolder $ServicesFolder
@@ -112,12 +114,25 @@ function Wait-StartingServers {
         catch [System.InvalidOperationException], [System.Management.Automation.CommandNotFoundException], [System.Management.Automation.ApplicationFailedException] {
             return
         }
-        $starting = @($containers | Where-Object { $_.Service -cin $Needs -and $_.Health -ceq 'starting' } | ForEach-Object { $_.Service })
-        if ($starting.Count -eq 0) {
+        $needed = @($containers | Where-Object { $_.Service -cin $Needs })
+        $starting = @($needed | Where-Object { $_.Health -ceq 'starting' })
+        if ($starting.Count -eq 0 -or $needed.Count -lt $Needs.Count -or $needed.Health -ccontains 'unhealthy') {
             return
         }
+        foreach ($container in $starting | Where-Object { $_.ID }) {
+            $restartCount = (Get-ContainerState $container.ID).RestartCount
+            if ($null -eq $restartCount) {
+                continue
+            }
+            if (-not $firstRestartCounts.ContainsKey($container.ID)) {
+                $firstRestartCounts[$container.ID] = $restartCount
+            }
+            elseif ($restartCount -ge $firstRestartCounts[$container.ID] + 3) {
+                return
+            }
+        }
         if (-not $isAnnounced) {
-            Write-OutputStep "The services stack in '$ServicesFolder' is still starting ($($starting -join ', ')). Waiting until Docker has checked it."
+            Write-OutputStep "The services stack in '$ServicesFolder' is still starting ($($starting.Service -join ', ')). Waiting until Docker has checked it."
             $isAnnounced = $true
         }
         Start-Sleep -Seconds 3

@@ -153,7 +153,16 @@ Describe 'Calls to the platform' -Tag 'Unit' {
             Get-SampleDataState -ApiUrl $script:platform.Url | Should -BeExactly $Expected
         }
 
-        It 'is nothing when the platform does not say' {
+        It 'throws when the platform only answers errors: that is not the end of an import' {
+            Mock Start-Sleep { }
+            $script:platform = Start-FakePlatform @{ '/api/platform/sampledata/state' = @{ Status = 503 } }
+
+            { Get-SampleDataState -ApiUrl $script:platform.Url } | Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage '*503*'
+
+            $script:platform.Requests | Should -HaveCount 6
+        }
+
+        It 'is nothing for a platform that cannot import sample data' {
             $script:platform = Start-FakePlatform @{ '/api/platform/sampledata/state' = @{ Status = 404 } }
 
             Get-SampleDataState -ApiUrl $script:platform.Url | Should -BeNullOrEmpty

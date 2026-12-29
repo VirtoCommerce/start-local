@@ -169,11 +169,35 @@ Describe 'Wait-StartingServers' -Tag 'Unit' {
         $script:healthReplies = [System.Collections.Generic.Queue[string]]::new([string[]]@('starting', 'starting', $Verdict))
         function docker { "{`"Service`":`"es`",`"State`":`"running`",`"Health`":`"$($script:healthReplies.Dequeue())`"}"; $global:LASTEXITCODE = 0 }
 
-        Wait-StartingServers -ServicesFolder (New-ServicesFolder) -Needs 'vc-db', 'es'
+        Wait-StartingServers -ServicesFolder (New-ServicesFolder) -Needs 'es'
 
         $script:healthReplies.Count | Should -Be 0
         Should -Invoke Start-Sleep -Times 2 -Exactly
         Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { "$Object" -like '*es*start*' }
+    }
+
+    It 'stops waiting for a server that keeps crashing: each restart sets it back to starting' {
+        function docker { '{"ID":"abc","Service":"es","State":"running","Health":"starting"}'; $global:LASTEXITCODE = 0 }
+        $script:restarts = 4
+        Mock Get-ContainerState { [pscustomobject]@{ Id = $Id; RestartCount = ($script:restarts++); Problem = $null } }
+        # The throw ends a wait that does not end by itself.
+        $script:waits = 0
+        Mock Start-Sleep { if ($script:waits++ -gt 20) { throw 'waits for ever' } }
+
+        Wait-StartingServers -ServicesFolder (New-ServicesFolder) -Needs 'es'
+
+        $script:waits | Should -Be 3
+    }
+
+    It 'does not wait when another needed server is <Case>: the preflight refuses the stack anyway' -ForEach @(
+        @{ Case = 'unhealthy'; Other = '{"Service":"vc-db","State":"running","Health":"unhealthy"}' }
+        @{ Case = 'not running'; Other = $null }
+    ) {
+        $script:Other = $Other
+        Mock Start-Sleep { throw 'waited' }
+        function docker { $script:Other; '{"Service":"es","State":"running","Health":"starting"}'; $global:LASTEXITCODE = 0 }
+
+        { Wait-StartingServers -ServicesFolder (New-ServicesFolder) -Needs 'vc-db', 'es' } | Should -Not -Throw
     }
 
     It 'does not wait for a server this stack does not use' {

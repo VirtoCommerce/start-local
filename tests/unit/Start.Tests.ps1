@@ -26,7 +26,6 @@ BeforeAll {
         $global:StartTestPlatform = @{ Password = 'store' }
         Mock Invoke-Preflight { }
         Mock Invoke-DockerCompose { $global:LASTEXITCODE = 0 }
-        Mock Get-ComposeServiceNames { 'vc-db', 'vc-platform-web' }
         Mock Get-ServiceState { [pscustomobject]@{ Id = 'abc'; RestartCount = 0; Status = 'running'; StartedAt = '2026-12-28T12:00:00Z'; Problem = $null } }
         Mock Get-DockerEngineWarning { }
         Mock Watch-Url-Up { $true }

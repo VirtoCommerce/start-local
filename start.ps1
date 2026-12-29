@@ -451,7 +451,17 @@ try {
 
         # An import of an earlier run counts too when this run sets the admin password: the import would overwrite it.
         $sampleDataExitCode = 0
-        if ($installSampleData -or ($isNonInteractive -and (Get-SampleDataState -ApiUrl $probeUrl -Monitor $monitor) -eq 'Processing')) {
+        $followsImport = $installSampleData
+        if ($isNonInteractive -and -not $installSampleData) {
+            try {
+                $followsImport = (Get-SampleDataState -ApiUrl $probeUrl -Monitor $monitor) -eq 'Processing'
+            }
+            catch [System.InvalidOperationException] {
+                Write-Warning $_.Exception.Message
+                $sampleDataExitCode = 2
+            }
+        }
+        if ($followsImport) {
             Open-OutputGroup 'Installing sample data'
             $global:LASTEXITCODE = 0
             & (Join-Path $PSScriptRoot 'scripts/setup-sampledata.ps1') -ApiUrl $probeUrl -Token $adminToken -GetToken $getToken -Monitor $monitor
@@ -459,7 +469,10 @@ try {
             Close-OutputGroup -Failed:($sampleDataExitCode -ne 0)
             if ($sampleDataExitCode -eq 1) {
                 Write-Warning 'Sample data setup failed; the solution is running anyway.'
-                $failures.Add('the sample data setup failed')
+                # What became of an earlier run's import is no failure of this one.
+                if ($installSampleData) {
+                    $failures.Add('the sample data setup failed')
+                }
             }
         }
 

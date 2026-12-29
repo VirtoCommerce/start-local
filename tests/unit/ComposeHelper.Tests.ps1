@@ -174,6 +174,20 @@ Describe 'Compose helper' -Tag 'Unit' {
     }
 }
 
+Describe 'Get-ComposeServiceNames' -Tag 'Unit' {
+    It 'gives the services one by one, without what Compose writes to stderr' {
+        Mock Invoke-DockerCompose { 'vc-db'; [System.Management.Automation.ErrorRecord]::new([System.Exception]::new('a warning'), 'NativeCommandError', 'NotSpecified', $null); 'vc-frontend'; $global:LASTEXITCODE = 0 }
+
+        @(Get-ComposeServiceNames | Where-Object { $_ -cne 'vc-frontend' }) | Should -Be @('vc-db')
+    }
+
+    It 'throws with Compose''s message when Compose cannot read the project' {
+        Mock Invoke-DockerCompose { 'no configuration file provided'; $global:LASTEXITCODE = 1 }
+
+        { Get-ComposeServiceNames } | Should -Throw -ExceptionType ([System.InvalidOperationException]) -ExpectedMessage '*no configuration file provided*'
+    }
+}
+
 Describe 'The container of a service' -Tag 'Unit' {
     BeforeAll {
         # What Invoke-NativeWithin returns: an answer, or the reason there is none.

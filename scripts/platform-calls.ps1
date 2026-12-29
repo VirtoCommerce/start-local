@@ -193,7 +193,7 @@ function Invoke-PlatformRequest {
 function Invoke-PlatformApi {
     # Invoke-PlatformRequest for the platform's JSON API: returns the parsed reply, or nothing for an empty one. Throws
     # HttpRequestException, which has the StatusCode, for an error status; one is retried -MaximumRetryCount times, for a call
-    # that is safe to repeat, except a 401, which only a new sign-in helps. A call that gets no answer is not retried
+    # that is safe to repeat, except a 401, which only a new sign-in helps, and a 404. A call that gets no answer is not retried
     # (InvalidOperationException).
     [CmdletBinding()]
     param(
@@ -211,7 +211,7 @@ function Invoke-PlatformApi {
         if ($response.StatusCode -lt 400) {
             break
         }
-        if ($attempt -ge $MaximumRetryCount -or $response.StatusCode -eq 401) {
+        if ($attempt -ge $MaximumRetryCount -or $response.StatusCode -in 401, 404) {
             $status = [System.Net.HttpStatusCode]$response.StatusCode
             throw [System.Net.Http.HttpRequestException]::new("The platform answered with status $($response.StatusCode) ($status).", $null, $status)
         }
@@ -224,7 +224,8 @@ function Invoke-PlatformApi {
 
 function Get-SampleDataState {
     # What the platform says about its sample data: Undefined (never imported), Processing or Completed (which says nothing
-    # about errors). It needs no sign-in. Nothing when the platform does not say.
+    # about errors). It needs no sign-in. Nothing when the platform cannot import any (a 404: it has no such module). Throws
+    # InvalidOperationException when the platform does not say: a caller must not take that for "no import runs".
     [CmdletBinding()]
     [OutputType([string])]
     param(
@@ -233,10 +234,13 @@ function Get-SampleDataState {
     )
 
     try {
-        $state = Invoke-PlatformApi "$ApiUrl/api/platform/sampledata/state" -Monitor $Monitor
+        $state = Invoke-PlatformApi "$ApiUrl/api/platform/sampledata/state" -MaximumRetryCount 5 -Monitor $Monitor
     }
     catch [System.Net.Http.HttpRequestException] {
-        return $null
+        if ($_.Exception.StatusCode -eq [System.Net.HttpStatusCode]::NotFound) {
+            return $null
+        }
+        throw [System.InvalidOperationException]::new("The platform does not say whether a sample data import runs. $($_.Exception.Message)", $_.Exception)
     }
     switch ("$state") {
         '0' { 'Undefined' }

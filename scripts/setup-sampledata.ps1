@@ -32,8 +32,8 @@ $headers = @{ Authorization = "Bearer $Token" }
 $mayBeRunning = 'The import may still be running. Once it has ended, run start again.'
 
 function Get-ImportNotification {
-    # The import's push notification: by -Id, else the one of an import that has not finished. Nothing when the platform has
-    # none (it keeps them in memory, so a restart loses them).
+    # The import's push notification: by -Id, else the newest one of an import, which may have finished meanwhile (the platform
+    # imports once per database). Nothing when the platform has none (it keeps them in memory, so a restart loses them).
     param([string]$Id)
 
     $query = if ($Id) { @{ Ids = @($Id); start = 0; count = 1 } } else { @{ start = 0; count = 50 } }
@@ -41,7 +41,7 @@ function Get-ImportNotification {
     $reply = Invoke-PlatformApi $sdStateUrl -Method Post -Body ($query | ConvertTo-Json) -Headers $headers -MaximumRetryCount 5 -Monitor $Monitor
     $imports = @($reply.notifyEvents | Where-Object { $_ })
     if (-not $Id) {
-        $imports = @($imports | Where-Object { $_.notifyType -eq 'SampleDataImportPushNotification' -and -not $_.finished })
+        $imports = @($imports | Where-Object { $_.notifyType -eq 'SampleDataImportPushNotification' })
     }
     $imports | Select-Object -First 1
 }
@@ -49,19 +49,20 @@ function Get-ImportNotification {
 $notificationId = $null
 try {
     $isRunning = (Get-SampleDataState -ApiUrl $ApiUrl -Monitor $Monitor) -eq 'Processing'
-    if ($isRunning) {
-        Write-OutputStep 'A sample data import is already running. Waiting for it to end.'
-    }
-    else {
+    if (-not $isRunning) {
         # Not repeated on an error status: the platform has refused it.
         $installResult = Invoke-PlatformApi $sdInstallUrl -Method Post -Headers $headers -Monitor $Monitor
         $notificationId = [string]$installResult.id
-        if (-not $notificationId) {
-            # The platform answers with an empty 200 when it has nothing to install: sample data is installed already, or none
-            # is available. There is no import job to wait for.
+        # The platform answers with an empty 200 when it has nothing to install: sample data is installed already, or none is
+        # available. It does so too for an import that has started since the question above.
+        $isRunning = -not $notificationId -and (Get-SampleDataState -ApiUrl $ApiUrl -Monitor $Monitor) -eq 'Processing'
+        if (-not $notificationId -and -not $isRunning) {
             Write-OutputStep 'The platform reports nothing to install (sample data is installed already, or none is available).'
             exit 0
         }
+    }
+    if ($isRunning) {
+        Write-OutputStep 'A sample data import is already running. Waiting for it to end.'
     }
 }
 catch [System.InvalidOperationException] {
@@ -79,6 +80,7 @@ $import = $null
 $lastProgress = $null
 $lastDescription = $null
 $isRenewed = $false
+$missing = 0
 $idle = [System.Diagnostics.Stopwatch]::StartNew()
 while ($true) {
     Start-Sleep -Seconds 3
@@ -91,15 +93,33 @@ while ($true) {
         }
     }
     catch {
+        $failure = $_.Exception.Message
         if ($_.Exception.StatusCode -eq [System.Net.HttpStatusCode]::Unauthorized -and $GetToken -and -not $isRenewed) {
-            $headers = @{ Authorization = "Bearer $(& $GetToken)" }
-            $isRenewed = $true
-            continue
+            try {
+                $newToken = & $GetToken
+                if ($newToken) {
+                    $headers = @{ Authorization = "Bearer $newToken" }
+                    $isRenewed = $true
+                    continue
+                }
+                $failure = 'The token has expired, and the platform refused the new sign-in.'
+            }
+            catch [System.InvalidOperationException] {
+                $failure = $_.Exception.Message
+            }
         }
         Write-OutputStep "Error: Failed to query sample data installation state at $sdStateUrl" -Style Error
-        Write-OutputStep $_.Exception.Message -Style Error
+        Write-OutputStep $failure -Style Error
         Write-OutputStep $mayBeRunning -Style Error
         exit 2
+    }
+
+    # The state is stored in the database, but the job and its notification live in the platform's memory: when the platform
+    # dies during an import, the state stays Processing for good. A few polls, since the notification may come a moment later.
+    $missing = if ($import) { 0 } else { $missing + 1 }
+    if ($missing -ge 5) {
+        Write-OutputStep 'Error: The sample data import was interrupted: the platform restarted while it ran, and does not continue it. The sample data is incomplete, and the platform imports it only into a database that never had it, so a full import needs a new database.' -Style Error
+        exit 1
     }
 
     if ($import) {

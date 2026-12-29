@@ -114,7 +114,7 @@ function Get-ContainerEndReason {
 }
 
 function Get-ComposeServiceNames {
-    # The services of the solution folder's Compose project. Throws InvalidOperationException with Compose's message.
+    # The services of the solution folder's Compose project, one by one. Throws InvalidOperationException with Compose's message.
     [CmdletBinding()]
     [OutputType([string[]])]
     param()
@@ -123,7 +123,7 @@ function Get-ComposeServiceNames {
     if ($LASTEXITCODE -ne 0) {
         throw [System.InvalidOperationException]::new("'docker compose config --services' failed: $(ConvertTo-NativeMessage $output "exit code $LASTEXITCODE")")
     }
-    , [string[]]@($output | Select-NativeStdout | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $output | Select-NativeStdout | ForEach-Object { "$_".Trim() } | Where-Object { $_ }
 }
 
 function Get-DockerEngineWarning {

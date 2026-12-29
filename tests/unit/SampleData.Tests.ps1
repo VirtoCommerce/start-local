@@ -108,6 +108,56 @@ Describe 'setup-sampledata.ps1' -Tag 'Unit' {
         $run.Output | Should -Match 'has ended.*errors'
     }
 
+    It 'reports an import that a restart of the platform cut off, instead of waiting for it: jobs and notifications are in its memory' {
+        $global:SampleDataState = 'Processing'
+        Mock Invoke-PlatformApi { [pscustomobject]@{ notifyEvents = @() } } -ParameterFilter { $Uri -like '*/pushnotifications' }
+
+        # Only a loop that does not end by itself reaches the backstop.
+        $run = Invoke-SampleData @{ Monitor = (New-PlatformMonitor -ApiUrl 'https://localhost:8090' -GiveUpSeconds 5) }
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -Match 'was interrupted'
+        $run.Output | Should -Not -Match 'may still be running'
+        Should -Invoke Start-Sleep -Times 5 -Exactly
+    }
+
+    It 'reports the errors of a running import that ended before the first poll' {
+        $global:SampleDataState = 'Processing'
+        $global:SampleDataPolls.Enqueue((New-ImportReply -ImportErrors 'Catalog: a broken product' -Finished '2026-11-19T10:00:00Z'))
+
+        $run = Invoke-SampleData @{ Monitor = (New-PlatformMonitor -ApiUrl 'https://localhost:8090' -GiveUpSeconds 5) }
+
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -Match 'a broken product'
+    }
+
+    It 'follows an import that started between the question and the request, which the platform then ignores' {
+        $global:SampleDataStates = [System.Collections.Generic.Queue[string]]::new([string[]]@('Undefined', 'Processing'))
+        Mock Get-SampleDataState { $global:SampleDataStates.Dequeue() }
+        Mock Invoke-PlatformApi { } -ParameterFilter { $Uri -like '*/sampledata/autoinstall' }
+        $global:SampleDataPolls.Enqueue((New-ImportReply -Finished '2026-11-19T10:00:00Z'))
+
+        $run = Invoke-SampleData
+
+        $run.ExitCode | Should -Be 0
+        $run.Output | Should -Match 'already running'
+        $run.Output | Should -Not -Match 'nothing to install'
+        Remove-Variable -Name SampleDataStates -Scope Global
+    }
+
+    It 'exits 2 when the new sign-in <Case>: the import may still be running' -ForEach @(
+        @{ Case = 'gets no answer'; GetToken = { throw [System.InvalidOperationException]::new('The platform gave no answer to POST /connect/token: x') }; Expected = 'no answer to POST /connect/token' }
+        @{ Case = 'is refused'; GetToken = { $null }; Expected = 'refused the new sign-in' }
+    ) {
+        Mock Invoke-PlatformApi { throw [System.Net.Http.HttpRequestException]::new('401', $null, [System.Net.HttpStatusCode]::Unauthorized) } -ParameterFilter { $Uri -like '*/pushnotifications' }
+
+        $run = Invoke-SampleData @{ GetToken = $GetToken }
+
+        $run.ExitCode | Should -Be 2
+        $run.Output | Should -Match $Expected
+        $run.Output | Should -Match 'may still be running'
+    }
+
     It 'exits 2 when the import shows no progress for the backstop: it may still be running' {
         $global:SampleDataPolls.Enqueue((New-ImportReply -Processed 3))
 
