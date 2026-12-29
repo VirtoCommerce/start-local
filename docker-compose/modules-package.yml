@@ -1,0 +1,3 @@
+# Marker, maintained by the scripts: the package manifest decides about the modules (-modulesManagedBy package, D13). It declares nothing.
+# Without modules-admin.yml there is no modules volume: the platform uses the modules of its image.
+x-start-local: {}

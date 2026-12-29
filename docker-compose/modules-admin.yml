@@ -1,0 +1,3 @@
+# Marker, maintained by the scripts: the admin UI decides about the modules (-modulesManagedBy admin, D13). It declares nothing.
+# With it, platform-modules-sync.yml puts the modules of a platform in Docker on a volume.
+x-start-local: {}

@@ -1,284 +1,79 @@
 # 🚀 Run Virto Commerce Locally with Docker
 
-Set up a complete Virto Commerce environment on your local machine with a single PowerShell script. The solution includes:
-- Virto Commerce Backend
-- Virto Commerce Frontend
-- Database (PostgreSQL, MySQL, or SQL Server)
-- Redis
-- Elasticsearch
-- Kibana
-- Mailpit (test mailbox for e-mails the platform sends)
+One PowerShell script sets up a complete Virto Commerce environment on your machine: the backend (platform), the storefront, a database (PostgreSQL, MySQL or SQL Server), Redis, Elasticsearch, and Mailpit, a test mailbox for the e-mails the platform sends. Kibana is optional.
 
 > [!IMPORTANT]
-> This setup is for local development and testing only. Not for production use!
->
-> Elasticsearch and Kibana run with security features disabled (`xpack.security.enabled=false`, both HTTP and transport TLS off) to match the default `basic` self-generated license used in this local setup. There is no authentication on the search cluster — anyone with network access to the published ports can read or modify the indexes. **Do not expose these ports beyond your local machine.**
->
-> For production deployments, enable security and consult the official documentation for [Elasticsearch](https://www.elastic.co/guide/en/elasticsearch/reference/current/secure-cluster.html) and [Kibana](https://www.elastic.co/guide/en/kibana/current/using-kibana-with-security.html).
+> For local development and testing only, not for production. The ports are open to your machine only; before you change `BIND_ADDRESS` or run over plain HTTP, read [HTTPS and trust](docs/guides/https.md).
 
-## 💻 System Requirements
-- ~5 GB available disk space
-- [.NET SDK](https://dotnet.microsoft.com/download) (Required for `vc-build` installation)
-- [vc-build tool](https://github.com/VirtoCommerce/vc-build) (Install with: `dotnet tool install VirtoCommerce.GlobalTool -g`)
-- [Docker](https://www.docker.com/) (On Linux/MacOS, configure Docker to run without sudo)
-- Compatible with Windows (Requires PowerShell v.7)
-- For Linux/MacOS: Requires PowerShell v.7 ([Linux install](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux), [macOS install](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-macos))
+## 💻 What you need
 
-## 🏃‍♀️ Getting Started
+- [PowerShell 7.4 or later](https://learn.microsoft.com/powershell/scripting/install/installing-powershell), on Windows, Linux or macOS
+- [Docker](https://www.docker.com/) with Docker Compose **2.24.6 or later** (on Linux, set up to run without sudo)
+- [.NET SDK 10](https://dotnet.microsoft.com/download)
+- About 10 GB of free disk space, and 4 GB of memory for Docker
 
-### Initial Setup
-Run this command to create a local `VirtoLocal` directory with all required files:
+## 🏃‍♀️ Install
+
+Run this in the folder where `VirtoLocal` should be created, and press Enter at each question to take the default:
 
 ```pwsh
-$installSCript = Invoke-WebRequest -Uri "https://raw.githubusercontent.com/VirtoCommerce/start-local/dev/VirtoLocal_create_local_files.ps1" -UseBasicParsing; Set-Content -Path ".\VirtoLocal_create_local_files.ps1" -Value $installSCript.Content; .\VirtoLocal_create_local_files.ps1
+Invoke-WebRequest https://github.com/VirtoCommerce/start-local/releases/latest/download/install.ps1 -OutFile install.ps1; ./install.ps1
 ```
 
-### Database Provider Selection
+The installer asks for the database, the version, and whether to install sample data, a demo store with a catalog. It also offers to trust the development certificate, so that the browser opens the stack without a warning. Then it builds the images and starts everything.
 
-During initial setup, you'll be prompted to choose a database provider:
-
-| Provider   | Default Version | Default Port |
-|------------|-----------------|--------------|
-| PostgreSQL | 18.3            | 5432         |
-| MySQL      | 9.3             | 3306         |
-| SQL Server | 2022-latest     | 1433         |
-
-You can also pass the provider via parameter: `.\VirtoLocal_create_local_files.ps1 -dbProvider mysql`
-
-#### Switching Database Providers
-
-To switch providers after initial setup:
-1. Edit `.env` and change `DB_PROVIDER` to `postgres`, `mysql`, or `sqlserver`
-2. Run `stop-VC-solution.ps1` (if currently running)
-3. Run `start-VC-solution.ps1`
-
-Each provider stores its data in a separate Docker volume. Switching providers does **not** remove the previous provider's data. When you switch back, your data is still there. Only `remove-VC-solution.ps1` removes all volumes.
-
-### Sample Data Installation
-
-After the build completes and the solution starts, you'll be prompted to install sample data (catalogs, products, etc.). Installation is enabled by default — press Enter or `Y` to install, or `N` to skip.
-
-You can also control sample data installation via parameter when running scripts directly:
-- `.\build-VC-solution.ps1 -skipSampleData $true` — build and start without installing sample data (default: `$false`, sample data is installed)
-- `.\start-VC-solution.ps1 -skipSampleData $false` — re-run the start step **and** install sample data. If the solution is running, run `stop-VC-solution.ps1` first. Direct `start-VC-solution.ps1` invocations default to **skipping** sample data, since `start` is most commonly used to restart an existing install that already has data.
-
-### Created Files and Folders
-
-The following files and folders will be created:
-- `docker-compose.yml`: Docker Compose configuration for VirtoCommerce solution
-- `backend` folder: Dockerfile and script(s) for the backend
-- `frontend` folder: Dockerfile and config file(s) for the frontend
-- `scripts` folder: Scripts in the build solution process
-- `build-VC-solution.ps1`: Script to build docker images for backend and frontend
-- `start-VC-solution.ps1`: Script to start a solution using built by `build-VC-solution.ps1` script
-- `stop-VC-solution.ps1`: Script stops VC solution but does NOT remove the volumes associated with the docker containers
-- `remove-VC-solution.ps1`: Script removes docker volumes associated with the containers, removes backend and frontend docker images from local docker storage
-
-By default `build-VC-solution` script is executed automatically after the files are created and `start-VC-solution` script is executed automatically after the build is complete. However, the execution can be skipped.
-
-You have three options for installing Virto Commerce: the latest stable release, the edge release, or a user-supplied custom package manifest. Learn more about our release strategy by [following this link](https://docs.virtocommerce.org/platform/developer-guide/Updating-Virto-Commerce-Based-Project/release-strategy-overview/).
-
-### Endpoints
-After running the script:
-* **Virto Commerce Frontend** will be running at http://localhost:80
-* **Virto Commerce Backed** will be running at http://localhost:8090
-* **Mailpit** (all e-mails the platform sends) will be running at http://localhost:8025
-
-`start-VC-solution.ps1` prints these addresses, plus Kibana, when it finishes.
-
-### Initial Configuration
-1. Open the **Virto Commerce Backend** and sign in using the default credentials:
-    * Username: **admin**
-    * Password: **store**
-1. You will be prompted to change the password upon first login.
-1. Review or install the sample data set to populate the system with example products and catalogs.
-1. Navigate to the Search Index section and ensure that all indexes are built successfully.
-1. Open the Virto Commerce Frontend to view and explore the sample data.
-
-Please take a look at [Virto Commerce Documentation](https://docs.virtocommerce.org/) for additional configuration and customisation guidance.
-
-### Manual Installation
-The manual installation steps are as follows:
-1. First run `build-VC-solution.ps1` with these parameters:
-- `vcSolutionVersion`:
-    - `latest-stable`: Installs the latest stable backend bundle with compatible frontend
-    - `edge`: Installs the newest backend and frontend releases
-    - `custom`: Installs a user-supplied backend package manifest. Requires `-customPackagesJson`. Optionally accepts `-customFrontendUrl`; if omitted, the script prompts for it and falls back to the latest `vc-frontend` GitHub release when left blank.
-- `customPackagesJson` (used only with `-vcSolutionVersion custom`): Path to a local `package.json` manifest **or** an `http(s)://` URL. Auto-detected. The file is copied/downloaded to `<targetFolder>\backend\custom-packages.json` and passed to `vc-build install --package-manifest-path`.
-- `customFrontendUrl` (used only with `-vcSolutionVersion custom`, optional): Direct URL to a frontend ZIP artifact. If not provided, the script prompts; leaving the prompt empty falls back to the latest `vc-frontend` GitHub release.
-- `skipSampleData` (optional, default `$false`): pass `$true` to skip sample data installation when the start step is invoked automatically
-
-Custom-mode examples:
+To install without questions, for example in CI:
 
 ```pwsh
-# Local manifest, frontend from GitHub release fallback
-.\build-VC-solution.ps1 -vcSolutionVersion custom -customPackagesJson .\my-packages.json
-
-# Remote manifest + explicit frontend ZIP URL (no prompts)
-.\build-VC-solution.ps1 -vcSolutionVersion custom `
-    -customPackagesJson https://example.com/my-bundle/package.json `
-    -customFrontendUrl https://example.com/my-frontend.zip
+./install.ps1 -nonInteractive -dbProvider postgres -releaseChannel stable -installSampleData
 ```
 
-2. Then run `start-VC-solution.ps1` to launch:
-- Virtocommerce backend/frontend
-- Database (PostgreSQL, MySQL, or SQL Server — configured in .env)
-- Redis
-- Elasticsearch
-- Kibana
-- Mailpit
+## 👋 First steps
 
-`start-VC-solution.ps1` accepts a `skipSampleData` parameter. When invoked directly (not via `build-VC-solution.ps1`), it defaults to `$true` — sample data is **not** installed on a bare `start` run. Pass `-skipSampleData $false` if you want to install sample data on a direct start.
+| Open | At | Sign in |
+|------|----|---------|
+| Storefront | https://localhost | |
+| Backend (admin UI) | https://localhost:8090 | `admin` / `store` |
+| Mailpit (test e-mails) | http://localhost:8025 | |
 
-Use `stop-VC-solution.ps1` to pause containers while preserving your data.
+1. Sign in to the backend. It asks you to choose a new password. If it then offers sample data, choose **Empty**: the installer has imported it already.
+2. Put the new password in `ADMIN_PASSWORD` in `VirtoLocal/.env`. `start.ps1` signs in to check the modules; without the password it skips the check and warns.
+3. Open the storefront. Products appear once the search index is built, up to 5 minutes after the sample data import. To build it right away, open **Search Index** in the backend.
 
-### Version Configuration
-Customize versions and ports in the `.env` file. Default settings:
+A run without questions sets the admin password itself, and saves it in `ADMIN_PASSWORD`.
 
-```
-DB_PROVIDER=postgres
+## 🔄 Daily use
 
-# PostgreSQL
-PGSQL_VERSION=18.3
-PGSQL_PORT=5432
-
-# MySQL
-MYSQL_VERSION=9.3
-MYSQL_PORT=3306
-
-# SQL Server
-MSSQL_VERSION=2022-latest
-MSSQL_PORT=1433
-
-# Shared
-DB_PASSWORD=$(New-RandomPassword)   # auto-generated at setup; do not edit manually unless you also reset the DB volume
-STACK_VERSION=8.18.0
-PLATFORM_PORT=8090
-ES_PORT=9200
-KIBANA_PORT=5601
-REDIS_PASSWORD=$(New-RandomPassword)
-ELASTIC_PASSWORD=$(New-RandomPassword)
-KIBANA_PASSWORD=$(New-RandomPassword)
-REDIS_PORT=6379
-FRONTEND_PORT=80
-MAILPIT_VERSION=v1.35.1
-MAILPIT_PORT=8025
-MAILPIT_SMTP_PORT=1025
-ES_CLUSTER_NAME=elasticsearch
-ES_LICENSE=basic
-ES_MEM_LIMIT=1g
-```
-
-> [!IMPORTANT]
-> After changing the `.env` file, restart the services using `stop-VC-solution.ps1` and `start-VC-solution.ps1`
-
-`.env` files created before Mailpit was added work as they are: compose uses the default Mailpit version and ports.
-
-### 📧 Test E-mails (Mailpit)
-The platform sends every notification (registration and e-mail verification, password reset, invitations, order notifications, MFA codes) to [Mailpit](https://github.com/axllent/mailpit). Mailpit is a test mailbox: it accepts all messages and never delivers them to real recipients.
-
-- **Web UI:** http://localhost:8025 (`MAILPIT_PORT`)
-- **SMTP:** `mailpit:1025` inside Docker. From the host, use `localhost:1025` (`MAILPIT_SMTP_PORT`), for example to point a platform you run from an IDE at the same mailbox.
-- **Platform settings:** the `Notifications:*` variables of `vc-platform-web` in `docker-compose.yml`. The login and password are placeholders, because Mailpit accepts any credentials.
-- Messages are kept in the `virto_mailpitdata` volume (latest 5000) and survive `stop`/`start`. `remove-VC-solution.ps1` deletes them.
-
-The REST API lets tests, scripts and AI agents read the messages:
-
-```powershell
-# Find messages by recipient and subject
-Invoke-RestMethod 'http://127.0.0.1:8025/api/v1/search?query=to:"user@example.com" subject:"password"'
-
-# Read one message: HTML, Text, headers, attachments
-Invoke-RestMethod 'http://127.0.0.1:8025/api/v1/message/<ID>'
-
-# Delete all messages
-Invoke-RestMethod -Method Delete 'http://127.0.0.1:8025/api/v1/messages'
-```
-
-See the [Mailpit API documentation](https://mailpit.axllent.org/docs/api-v1/) for the full list of endpoints.
-
-> [!NOTE]
-> Mailpit has no authentication. Its ports are published on `127.0.0.1` only, so they are not reachable from other machines.
-
-> [!NOTE]
-> Storefront password reset e-mails are not sent while the store has no URL: the request still reports success. The `B2B-store` store from the sample data has no URL. To receive these e-mails, open the store in the Virto Commerce Backend and set both its URL and secure URL to the frontend address, for example `http://localhost`.
-
-
-## ⬆️ Upgrading from an earlier install
-
-> [!WARNING]
-> The multi-database release renames all Docker volumes with a `virto_` prefix (`virto_cms-content-data`, `virto_modules-data`, `virto_postgres_data`, `virto_esdata01`, `virto_redisdata`). If you already have a working install from an earlier version, running `start-VC-solution.ps1` after upgrading will create **new, empty** volumes — the old ones remain on disk but are no longer attached.
->
-> Recommended upgrade path:
-> 1. Start the old version and export anything you need (catalog data, modules, etc.).
-> 2. Run `remove-VC-solution.ps1` on the old version to clean up orphan volumes.
-> 3. Re-run the initial setup with the new version.
->
-> If you prefer to keep the old data in place and start fresh, the old volumes can be identified with `docker volume ls` and removed manually when you are sure they are no longer needed.
-
-## 🛠️ Troubleshooting
-
-### Clearing Docker builder cache
-
-In some cases, a failed or interrupted build can leave stale layers in the Docker builder cache, causing subsequent `build-VC-solution.ps1` runs to fail or produce unexpected results (e.g., missing files, outdated dependencies, or errors that disappear after a fresh pull). If you suspect this, inspect and clear the cache, then rebuild.
-
-Check overall Docker disk usage (images, containers, volumes, build cache):
+Run these in the `VirtoLocal` folder:
 
 ```pwsh
-docker system df
+./start.ps1      # start the stack, or apply a change in .env
+./stop.ps1       # stop it and keep all data
+./build.ps1      # build again: the newest versions of stable or edge, or what your own package manifest lists
+./remove.ps1     # delete the stack with all its data; add -keepData to keep the data
 ```
 
-For a detailed breakdown of individual build cache entries and their sizes:
+After a reboot, the stack starts again with Docker. To update the scripts themselves, run the installer again over the folder: `.env` and its passwords stay.
 
-```pwsh
-docker system df -v
-```
+Turn a part on or off with a switch, which `.env` remembers: `./start.ps1 -skipKibana:$false` adds Kibana, `./start.ps1 -skipFrontend` leaves out the storefront.
 
-Or list builder cache records directly:
+## 📚 Guides
 
-```pwsh
-docker builder du
-```
+| I want to | Guide |
+|-----------|-------|
+| create a module and see it in the platform | [My first module](docs/guides/my-first-module.md) |
+| change code and check it in the stack | [Changed the code, check it](docs/guides/change-and-check.md) |
+| look up a parameter, a key of `.env`, a release channel or the test mailbox | [Configuration](docs/guides/configuration.md) |
+| run the platform or modules from my own checkouts | [Run from source](docs/guides/run-from-source.md) |
+| trust the certificate, renew it, or use plain HTTP | [HTTPS and trust](docs/guides/https.md) |
+| run several platforms on one database and one Elasticsearch | [Shared services](docs/guides/shared-services.md) |
+| move a 1.x folder to this version | [Upgrading from 1.x](docs/guides/upgrading-from-1.x.md) |
+| remove a stack, or fix a failing build | [Removing](docs/guides/removing.md), [Troubleshooting](docs/guides/troubleshooting.md) |
 
-Remove all build cache:
-
-```pwsh
-docker builder prune -af
-```
-
-To reclaim space from unused images, containers, networks, **and** build cache in one go:
-
-```pwsh
-docker system prune -af
-```
-
-> [!WARNING]
-> These commands remove cache/data on the host globally, not just for this solution. Subsequent builds of other projects will be slower until their caches are repopulated, and `docker system prune` will also delete any stopped containers and dangling images from unrelated projects.
-
-## 🗑️ Uninstallation
-To fully uninstall and erase all data:
-1. Run `/VirtoLocal/remove-VC-solution.ps1`
-- Stops containers
-- Deletes persistent volumes
-- Removes vc-platform:local-latest and vc-frontend:local-latest images
-
-> [!WARNING]  
-> This permanently destroys all data.
-
-> [!WARNING]  
-> Database (PostgreSQL, MySQL, or SQL Server), Redis, Elasticsearch, Kibana, and Mailpit base images remain installed.
-
-## 🧪 Advanced / Testing
-
-`VirtoLocal_create_local_files.ps1` supports a `-branch` parameter (default `dev`) that controls which branch of the [start-local](https://github.com/VirtoCommerce/start-local) repository is used to fetch the management scripts and docker-compose files. Use this when testing changes from a feature branch:
-
-```pwsh
-.\VirtoLocal_create_local_files.ps1 -branch feature/my-test-branch
-```
-
-This parameter has no interactive prompt and is intended for development/testing of the `start-local` scripts themselves.
+To work on start-local itself, install a branch or a tag with `./install.ps1 -ref <branch or tag>`, and run the tests with `pwsh -NoProfile -File tests/Invoke-Tests.ps1 -Tier Unit|Compose|All` (Pester 5).
 
 ## References
+
 * [Home](https://virtocommerce.com)
 * [Community](https://www.virtocommerce.org)
 * [Documentation](https://docs.virtocommerce.org/)

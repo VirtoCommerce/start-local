@@ -1,0 +1,17 @@
+# Overlay of platform.yml: Kestrel serves TLS with the development certificate, which build or start
+# exports and copies into dev/ of the certificates volume (SPEC §10). The volume is read-only here.
+services:
+
+  vc-platform-web:
+    environment:
+      - ASPNETCORE_URLS=https://+:${PLATFORM_PORT}
+      - VirtoCommerce__AllowInsecureHttp=false
+      - Assets__FileSystem__PublicUrl=https://localhost:${PLATFORM_PORT}/assets/
+      - Content__FileSystem__PublicUrl=https://localhost:${PLATFORM_PORT}/cms-content/
+      - Kestrel__Certificates__Default__Path=/certs/dev/localhost.pem
+      - Kestrel__Certificates__Default__KeyPath=/certs/dev/localhost.key
+    volumes:
+      - certs:/certs:ro
+    healthcheck:
+      # openssl s_client speaks TLS (bash can't); the dev certificate is not verified, only "200" counts as healthy.
+      test: ["CMD", "bash", "-c", "printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' | openssl s_client -quiet -connect 127.0.0.1:${PLATFORM_PORT} -servername localhost 2>/dev/null | head -n 1 | grep -q '^HTTP/1\\.[01] 200 '"]

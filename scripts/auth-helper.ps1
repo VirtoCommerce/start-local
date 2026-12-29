@@ -1,48 +1,91 @@
 function Get-AuthToken {
+    # Returns the access token, or $null when the platform refuses the sign-in. Only a refused password is quiet, so that the
+    # caller tries its next candidate; every other refusal is a warning naming the cause. Throws InvalidOperationException
+    # when the platform gives no answer, or one that is none (a 5xx): that says nothing about the password.
     param (
-        $appAuthUrl,
-        $username,
-        $password
+        [Parameter(Mandatory, Position = 0)]
+        [string]$AppAuthUrl,
+        [Parameter(Mandatory, Position = 1)]
+        [string]$Username,
+        [Parameter(Mandatory, Position = 2)]
+        [string]$Password,
+        [AllowNull()]
+        [pscustomobject]$Monitor
     )
-    Write-Host "Get-AuthToken: appAuthUrl $appAuthUrl"
-    $grant_type = "password"
-    $content_type = "application/x-www-form-urlencoded"
 
-    $body = @{username = $username; password = $password; grant_type = $grant_type }
-    $maxAttempts = 6
-    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-        try {
-            $response = Invoke-WebRequest -Uri $appAuthUrl -Method Post -ContentType $content_type -Body $body -SkipCertificateCheck
-            break
-        }
-        catch {
-            # Do not retry a rejected login: the platform locks the account after several failed attempts.
-            if ([int]$_.Exception.Response.StatusCode -in 400, 401) {
-                Write-Host "The platform rejected the login of '$username'." -ForegroundColor Yellow
-                return $null
-            }
-            if ($attempt -eq $maxAttempts) {
-                Write-Host "Error: Failed to obtain auth token from $appAuthUrl" -ForegroundColor Red
-                Write-Host $_.Exception.Message -ForegroundColor Red
-                exit 1
-            }
-            Start-Sleep -s 5
-        }
+    # No retries: callers wait for the platform first (start.ps1 runs Watch-Url-Up before any sign-in), and a refused
+    # (400) sign-in must not be repeated, or the platform lockout could block the admin before the next candidate.
+    $body = @{ username = $Username; password = $Password; grant_type = 'password' }
+    $response = Invoke-PlatformRequest -Uri $AppAuthUrl -Method Post -ContentType 'application/x-www-form-urlencoded' -Body $body -Monitor $Monitor
+    $statusCode = $response.StatusCode
+    $replyText = [string]$response.Content
+    # The token endpoint answers 400 for every sign-in and request it refuses.
+    if ($statusCode -gt 400) {
+        throw [System.InvalidOperationException]::new("The platform answered the sign-in at $AppAuthUrl with status $statusCode ($([System.Net.HttpStatusCode]$statusCode)).")
     }
 
+    # One rule for a 400 and for a 200 that carries no token.
+    $reply = ConvertFrom-TokenReply $replyText
+    if (-not [string]::IsNullOrWhiteSpace($reply.access_token)) {
+        return [string]$reply.access_token
+    }
+
+    $oauthError = [string]$reply.error
+    $description = [string]$reply.error_description
+    if ($oauthError -ceq 'invalid_grant') {
+        # The platform answers invalid_grant for every sign-in it refuses and tells them apart by its own code
+        # (SecurityErrorDescriber): login_failed is the refused password. Any other code is a refusal no other password
+        # gets past: an expired password, or a locked account. The platform names a locked account only with
+        # PasswordLogin:DetailedErrors; by default it answers login_failed for one.
+        $refusalCode = [string]$reply.code
+        if ($refusalCode -and $refusalCode -cne 'login_failed') {
+            Write-Warning "Could not sign in at ${AppAuthUrl}: the platform refused the sign-in ($refusalCode), not the password. $description".TrimEnd()
+        }
+        else {
+            Write-Verbose "Get-AuthToken: ${AppAuthUrl} refused the password. $description".TrimEnd()
+        }
+    }
+    elseif ($oauthError) {
+        Write-Warning "Could not sign in at ${AppAuthUrl}: the platform rejected the request ($oauthError), not the password. $description".TrimEnd()
+    }
+    else {
+        # Not a reply of the token endpoint. Of JSON only the key names are shown, never the values: they may be tokens.
+        # Other text (a proxy error page) is shown from its start, on one line.
+        $shown = if ($reply -is [System.Management.Automation.PSCustomObject]) {
+            $keys = @($reply.PSObject.Properties.Name)
+            "a JSON object with $(if ($keys) { "the keys $($keys -join ', ')" } else { 'no keys' })"
+        }
+        elseif ($replyText.TrimStart() -match '^[\[{"]') {
+            'JSON that is not a token reply'
+        }
+        else {
+            $excerpt = ($replyText -replace '\s+', ' ').Trim()
+            if ($excerpt.Length -gt 200) {
+                $excerpt = $excerpt.Substring(0, 200) + '...'
+            }
+            if ($excerpt) { $excerpt } else { 'no body' }
+        }
+        Write-Warning "Could not sign in at ${AppAuthUrl}: the reply (status $statusCode) has no access token and names no OAuth error: $shown"
+    }
+    return $null
+}
+
+function ConvertFrom-TokenReply {
+    # The JSON reply of the token endpoint, or $null when ConvertFrom-Json cannot read it (a proxy error page, no body).
+    [CmdletBinding()]
+    [OutputType([psobject])]
+    param(
+        [Parameter(Position = 0)][AllowNull()][AllowEmptyString()][string]$Text
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $null
+    }
     try {
-        $responseContent = $response.Content | ConvertFrom-Json
+        $Text | ConvertFrom-Json -ErrorAction Stop
     }
-    catch {
-        Write-Host "Error: Failed to parse auth response from $appAuthUrl" -ForegroundColor Red
-        Write-Host $_.Exception.Message -ForegroundColor Red
-        exit 1
+    catch [System.ArgumentException], [System.InvalidOperationException] {
+        # ArgumentException: the text is not JSON. InvalidOperationException: an object whose keys differ only in case.
+        $null
     }
-
-    if ([string]::IsNullOrWhiteSpace($responseContent.access_token)) {
-        Write-Host "Error: Auth response from $appAuthUrl did not contain an access_token." -ForegroundColor Red
-        exit 1
-    }
-
-    return $responseContent.access_token
 }

@@ -1,0 +1,15 @@
+# Link file, maintained by the scripts: the platform sends its e-mails to the shared Mailpit, one mailbox for every
+# platform stack. No depends_on crosses projects (S4).
+services:
+
+  vc-platform-web:
+    environment:
+      - Notifications__Gateway=Smtp
+      - Notifications__DefaultSender=noreply@virtolocal.test
+      - Notifications__Smtp__SmtpServer=mailpit
+      - Notifications__Smtp__Port=1025
+      # Placeholders: the platform always signs in, and Mailpit accepts any login.
+      - Notifications__Smtp__Login=virtolocal
+      - Notifications__Smtp__Password=virtolocal
+      - Notifications__Smtp__ForceSslTls=false
+      - Notifications__Smtp__AllowInsecureConnection=true

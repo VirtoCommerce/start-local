@@ -1,0 +1,3 @@
+# Marker, maintained by the scripts: nobody decides about the modules yet (D13). It declares nothing.
+# The scripts replace it once the release channel is known: with modules-package.yml on custom, else with modules-admin.yml.
+x-start-local: {}
